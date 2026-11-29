@@ -153,6 +153,9 @@ def test_freeze_thaw_distillation_and_ensemble_end_to_end(tmp_path):
         return
     best_single = min(r["primary"] for r in lb if r["candidate"] != "ensemble")
     assert ens[0]["primary"] <= best_single + 1e-9 and len(ens[0]["members"]) >= 2
+    # the greedy start (one model) is scored exactly like that model's leaderboard row (mean over seed x fold)
+    h0 = next(t for t in st.store.trials() if t["stage"] == "ensemble")["result"]["history"][0]
+    assert abs(h0["primary"] - next(r["primary"] for r in lb if r["trial"] == h0["add"])) < 1e-6
     man = st.freeze(ens[0]["trial"])
     assert man["ensemble"]["members"] and man["calibration"]["method"] == "split_conformal"
     res = st.evaluate_sealed()
@@ -204,6 +207,9 @@ def test_warm_start_tries_past_winners_first_and_stores_no_data(tmp_path):
     best_a = {(c["candidate"], json.dumps(c["config"], sort_keys=True)) for c in pf[0]["configs"]}
     assert ws and all((t["candidate"], json.dumps(t["config"], sort_keys=True)) in best_a or t["candidate"] == "cnn1d"
                       for t in ws)
+    keys = [(t["candidate"], json.dumps(t["config"], sort_keys=True)) for t in b.store.trials()
+            if t["stage"] in ("defaults", "warmstart", "random")]
+    assert len(keys) == len(set(keys))                     # a past winner equal to a default is not re-run
     assert portfolio.suggest(tmp_path / "portfolio.json", {**pf[0]["meta"], "task": "tabular_regression"}, 3) == []
 
 

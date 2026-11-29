@@ -479,6 +479,9 @@ class Study:
                 c = registry.get(sug["candidate"])
                 names = {p_.name for p_ in self.space(c).params}
                 cfg_ = {**self.space(c).defaults(ctx), **{k: v for k, v in sug["config"].items() if k in names}}
+                tried = {(t["candidate"], json.dumps(t["config"], sort_keys=True)) for t in self.store.trials()}
+                if (c.id, json.dumps(cfg_, sort_keys=True)) in tried:      # e.g. a past winner that was the default
+                    continue
                 if self.space(c).valid(cfg_) or not screen("warmstart", c, cfg_)[0]:
                     continue
                 tid = self.store.add("warmstart", c.id, cfg_, seed0, 1.0)
@@ -692,9 +695,9 @@ class Study:
                 oofs[r["trial"]] = E.load_oof(f, "pred_int8" if str(r.get("metric_basis", "")).startswith("int8") else "pred")
         if len(oofs) < 2:
             return note("ensemble: fewer than two models share the front end and have out-of-fold predictions")
-        ids = sorted(set.intersection(*[set(o) for o in oofs.values()]))
+        ids = sorted(set.intersection(*[set(o) for o in oofs.values()]), key=lambda k: (str(k[0]), str(k[1])))
         if not ids:
-            return note("ensemble: the models' out-of-fold predictions share no example")
+            return note("ensemble: the models' out-of-fold predictions share no (seed, example)")
         first = next(iter(oofs.values()))
         meta = json.loads((self.dir / "data" / "dev.npz.json").read_text())
         n_cls = len(meta["classes"])
@@ -704,7 +707,8 @@ class Study:
         rul = self.primary == "rul_score" or "rul" in str(self.cfg["data"].get("target", "")).lower()
         task = self.cfg["task"]
         preds = {tid: np.asarray([o[i][0] for i in ids], np.float64) for tid, o in oofs.items()}
-        score = lambda p, yy=y: M.value(M.compute(task, yy, p, n_cls, rul), self.primary)  # noqa: E731
+        cells = np.asarray([[str(k[0]), str(first[k][3])] for k in ids], dtype=object)
+        score, cell_idx = E.cell_score(lambda p, i: M.value(M.compute(task, y[i], p, n_cls, rul), self.primary), cells)
         res_by = {r["trial"]: r["resources"] for r in rows}
         prof = PR.get(self.cfg["deployment"].get("profiler")) if self.cfg["deployment"].get("profiler") else None
         cons = self.cfg.get("constraints") or {}
@@ -717,7 +721,7 @@ class Study:
         w = out["weights"]
         blend = sum(preds[m] * c for m, c in w.items()) / sum(w.values())
         folds = np.asarray([first[i][3] for i in ids])
-        per_fold = [score(blend[folds == f], y[folds == f]) for f in sorted(set(folds.tolist()))]
+        per_fold = [M.value(M.compute(task, y[i], blend[i], n_cls, rul), self.primary) for i in cell_idx]
         per_fold = [v for v in per_fold if v is not None]
         groups = [first[i][2] for i in ids]
         g = groups if groups and groups[0] is not None else None
@@ -725,16 +729,18 @@ class Study:
         lb = {r["trial"]: r for r in rows}
         members = [{"trial": m, "candidate": lb[m]["candidate"], "config": lb[m]["config"], "weight": c}
                    for m, c in sorted(w.items(), key=lambda kv: -kv[1])]
-        tid = self.store.add("ensemble", "ensemble", {"members": members}, [0], 1.0, "COMPLETED")
+        tid = self.store.add("ensemble", "ensemble", {"members": members}, sorted({k[0] for k in ids}), 1.0,
+                             "COMPLETED")
         tdir = self.dir / "trials" / str(tid)
         tdir.mkdir(parents=True, exist_ok=True)
         (tdir / "predictions_dev.json").write_text(json.dumps(
-            {"id": ids, "y": y.tolist(), "pred": blend.tolist(), "group": groups, "fold": folds.tolist(),
-             "seed": [0] * len(ids), "time": [first[i][4] for i in ids]}, default=float))
+            {"id": [k[1] for k in ids], "y": y.tolist(), "pred": blend.tolist(), "group": groups, "fold": folds.tolist(),
+             "seed": [k[0] for k in ids], "time": [first[i][4] for i in ids]}, default=float))
         basis = {str(lb[m].get("metric_basis", "float")) for m in w}
         res = {"status": "COMPLETED", "primary": out["primary"], "primary_std": float(np.std(per_fold)) if per_fold else 0.0,
                "metric_basis": "blend of out-of-fold predictions (" + ", ".join(sorted(basis)) + ")",
-               "seeds": [0], "folds": len(per_fold), "per_group": pg,
+               "seeds": sorted({k[0] for k in ids}), "folds": len({k[3] for k in (first[i] for i in ids)}),
+               "per_group": pg, "cells": len(per_fold),
                "worst_group": M.worst_group(pg, self.primary, self.lower_better) if pg else None,
                "history": out["history"], "n_examples": len(ids),
                "cost": {"wall_s": sum(((lb[m].get("cost") or {}).get("wall_s") or 0) for m in w)}}

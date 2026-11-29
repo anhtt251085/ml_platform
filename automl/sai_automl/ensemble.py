@@ -95,12 +95,22 @@ class EnsembleModel:
 
 
 def load_oof(path: Path, key: str = "pred") -> dict:
-    """{example id: prediction} of a trial's out-of-fold predictions (first seed) plus y / group / fold / time."""
+    """{(seed, example id): (prediction, y, group, fold, time)} of a trial's out-of-fold predictions, every seed."""
     o = json.loads(Path(path).read_text())
     k = key if o.get(key) else "pred"
-    s0 = o["seed"][0] if o["seed"] else None
-    out = {}
-    for i, (eid, s) in enumerate(zip(o["id"], o["seed"])):
-        if s == s0:
-            out[eid] = (o[k][i], o["y"][i], o["group"][i], o["fold"][i], (o.get("time") or [None] * len(o["id"]))[i])
-    return out
+    tm = o.get("time") or [None] * len(o["id"])
+    return {(s, eid): (o[k][i], o["y"][i], o["group"][i], o["fold"][i], tm[i])
+            for i, (eid, s) in enumerate(zip(o["id"], o["seed"]))}
+
+
+def cell_score(metric, cells: np.ndarray):
+    """The trial's own estimator: mean over (seed, fold) cells of the metric on that cell's examples, so a blend
+    and a single model are compared exactly as the leaderboard compares trials."""
+    keys = sorted(set(map(tuple, cells.tolist())))
+    idx = [np.flatnonzero((cells == np.asarray(k)).all(1)) for k in keys]
+
+    def score(p):
+        vals = [metric(p[i], i) for i in idx]
+        vals = [v for v in vals if v is not None]
+        return float(np.mean(vals)) if vals else None
+    return score, idx
