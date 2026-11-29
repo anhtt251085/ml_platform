@@ -1,0 +1,122 @@
+# Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
+"""Classical adapters: scikit-learn families and gradient-boosting libraries (XGBoost, LightGBM, CatBoost).
+
+Inputs are the fold-local pipeline's float matrices (tabular features, or window features for sequences).
+Checkpoints are pickles of our own estimators; their SHA-256 is recorded at save and verified before load, so an
+artifact that was replaced is refused (never unpickle an unverified file)."""
+
+from __future__ import annotations
+
+import pickle
+from pathlib import Path
+
+import numpy as np
+
+from .base import Unsupported, file_hash, read_meta, write_meta
+
+
+def _make(family: str, classification: bool, cfg: dict, seed: int, threads: int):
+    if family == "dummy":
+        from sklearn.dummy import DummyClassifier, DummyRegressor
+        return DummyClassifier(strategy="prior") if classification else DummyRegressor(strategy="mean")
+    if family == "linear":
+        from sklearn.linear_model import LogisticRegression, Ridge
+        return (LogisticRegression(C=cfg.get("C", 1.0), max_iter=2000) if classification
+                else Ridge(alpha=cfg.get("alpha", 1.0)))
+    if family == "elastic_net":
+        from sklearn.linear_model import ElasticNet, LogisticRegression
+        if classification:
+            return LogisticRegression(penalty="elasticnet", solver="saga", C=cfg.get("C", 1.0),
+                                      l1_ratio=cfg.get("l1_ratio", 0.5), max_iter=3000)
+        return ElasticNet(alpha=cfg.get("alpha", 0.01), l1_ratio=cfg.get("l1_ratio", 0.5), max_iter=5000)
+    if family in ("random_forest", "extra_trees"):
+        from sklearn import ensemble as E
+        cls = {("random_forest", True): E.RandomForestClassifier, ("random_forest", False): E.RandomForestRegressor,
+               ("extra_trees", True): E.ExtraTreesClassifier, ("extra_trees", False): E.ExtraTreesRegressor}[(family, classification)]
+        return cls(n_estimators=cfg.get("n_estimators", 200), max_depth=cfg.get("max_depth"),
+                   min_samples_leaf=cfg.get("min_samples_leaf", 1), max_features=cfg.get("max_features", "sqrt"),
+                   random_state=seed, n_jobs=threads)
+    if family == "hist_gb":
+        from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+        cls = HistGradientBoostingClassifier if classification else HistGradientBoostingRegressor
+        return cls(learning_rate=cfg.get("learning_rate", 0.1), max_leaf_nodes=cfg.get("max_leaf_nodes", 31),
+                   l2_regularization=cfg.get("l2", 0.0), max_iter=cfg.get("max_iter", 200), random_state=seed)
+    if family == "mlp":
+        from sklearn.neural_network import MLPClassifier, MLPRegressor
+        cls = MLPClassifier if classification else MLPRegressor
+        return cls(hidden_layer_sizes=(cfg.get("width", 64),) * cfg.get("layers", 2), alpha=cfg.get("alpha", 1e-4),
+                   learning_rate_init=cfg.get("lr", 1e-3), max_iter=cfg.get("max_iter", 300), early_stopping=True,
+                   random_state=seed)
+    if family == "xgboost":
+        import xgboost as xgb
+        cls = xgb.XGBClassifier if classification else xgb.XGBRegressor
+        return cls(n_estimators=cfg.get("n_estimators", 300), max_depth=cfg.get("max_depth", 6),
+                   learning_rate=cfg.get("learning_rate", 0.1), subsample=cfg.get("subsample", 1.0),
+                   random_state=seed, n_jobs=threads)
+    if family == "lightgbm":
+        import lightgbm as lgb
+        cls = lgb.LGBMClassifier if classification else lgb.LGBMRegressor
+        return cls(n_estimators=cfg.get("n_estimators", 300), num_leaves=cfg.get("num_leaves", 31),
+                   learning_rate=cfg.get("learning_rate", 0.1), random_state=seed, n_jobs=threads, verbose=-1)
+    if family == "catboost":
+        import catboost as cb
+        cls = cb.CatBoostClassifier if classification else cb.CatBoostRegressor
+        return cls(iterations=cfg.get("iterations", 300), depth=cfg.get("depth", 6),
+                   learning_rate=cfg.get("learning_rate", 0.1), random_seed=seed, thread_count=threads, verbose=False)
+    raise Unsupported(f"unknown classical family {family}")
+
+
+class ClassicalAdapter:
+    def __init__(self, family: str, classification: bool, n_classes: int = 0):
+        self.family, self.classification, self.n_classes = family, classification, n_classes
+        self.model = None
+
+    def fit(self, train, valid, config: dict, budget: dict, callbacks=None) -> dict:
+        X, y = train
+        seed = int(budget.get("seed", 0))
+        self.model = _make(self.family, self.classification, config, seed, int(budget.get("threads", 1)))
+        if X.shape[0] == 0:
+            raise ValueError("empty training partition")
+        self.model.fit(X, y)
+        if callbacks:
+            callbacks(step=1, fidelity=1.0)
+        return {"params": self._n_params()}
+
+    def _n_params(self):
+        m = self.model
+        if hasattr(m, "coef_"):
+            return int(np.size(m.coef_) + np.size(getattr(m, "intercept_", 0)))
+        if hasattr(m, "estimators_") and isinstance(m.estimators_, list):
+            return int(sum(e.tree_.node_count for e in m.estimators_ if hasattr(e, "tree_")))
+        return None
+
+    def predict(self, X, *, output_kind: str = "auto") -> np.ndarray:
+        if self.classification:
+            p = self.model.predict_proba(X)
+            classes = list(getattr(self.model, "classes_", range(p.shape[1])))
+            if self.n_classes and len(classes) != self.n_classes:         # a class absent from the fold's training data
+                full = np.zeros((len(X), self.n_classes))
+                for j, c in enumerate(classes):
+                    full[:, int(c)] = p[:, j]
+                p = full
+            return p
+        if output_kind == "probabilities":
+            raise Unsupported("a regressor has no probabilities")
+        return np.asarray(self.model.predict(X), np.float64)
+
+    def save(self, path: Path) -> dict:
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        f = path / "model.pkl"
+        f.write_bytes(pickle.dumps(self.model, protocol=5))
+        meta = {"adapter": "classical", "family": self.family, "classification": self.classification,
+                "n_classes": self.n_classes, "sha256": file_hash(f)}
+        write_meta(path, meta)
+        return meta
+
+    def load(self, path: Path):
+        meta = read_meta(path)
+        f = Path(path) / "model.pkl"
+        if file_hash(f) != meta["sha256"]:
+            raise RuntimeError(f"checkpoint {f} does not match its recorded hash; refusing to load it")
+        self.model = pickle.loads(f.read_bytes())

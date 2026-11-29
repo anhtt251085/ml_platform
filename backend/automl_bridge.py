@@ -1,0 +1,230 @@
+# Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
+"""The SaaS side of the AutoML engine (automl/sai_automl, a separate package; docs/AUTOML_SPEC_v1.0.md).
+
+* runs an engine study on a platform dataset as an `automl` job (windows + recordings as groups -> the engine's
+  grouped split; the engine never sees the test rows until the sealed evaluation);
+* registers the "sai" DeploymentProfiler: SAI-deployable candidates (cnn1d, tcn, mlp / linear on tabular inputs:
+  SAI Core; gru, lstm, transformer_small: SAI's front end / XModels) are mapped to the platform's architecture
+  spec, exported with random INT8 weights (resources do not depend on trained weights) and planned by SAI on the
+  chosen boards: RAM, flash, latency with SAI's evidence labels. Families SAI cannot lower yet (tree ensembles,
+  window-feature models whose feature extraction has no MCU implementation) are reported "unsupported" and
+  tracked as ongoing; a constraint on them is never assumed to pass;
+* turns a frozen SAI-deployable selection into a platform project (custom architecture), which trains, compiles
+  and packages through the normal pipeline.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+
+import numpy as np
+
+from . import archspec, config, data, sai_engine
+
+_ENGINE = Path(__file__).resolve().parents[1] / "automl"
+
+
+def engine():
+    """The engine package: installed (pip install ./automl), or from this repository's automl/ directory."""
+    try:
+        import sai_automl
+    except ImportError:
+        sys.path.insert(0, str(_ENGINE))
+        import sai_automl
+    return sai_automl
+
+
+ROOT = lambda: config.DATA_DIR / "automl"           # noqa: E731
+
+
+# ---- mapping engine candidates -> platform architecture spec --------------------------------------------------
+def to_spec(candidate: str, cfg: dict, input_spec: dict) -> dict:
+    """Architecture spec (backend/archspec) of an engine candidate, or raise ValueError('unsupported: ...')."""
+    n_out = int(input_spec.get("n_out") or 1)
+    kind = input_spec["kind"]
+    w, L = int(cfg.get("width", 32)), int(cfg.get("layers", 2))
+    if kind == "tabular":
+        F = len(input_spec["features"])
+        inp = {"channels": 1, "height": 1, "width": F}
+        if candidate in ("linear", "elastic_net"):
+            return archspec.normalize({"input": inp, "layers": [], "outputs": n_out})
+        if candidate == "mlp":
+            return archspec.normalize({"input": inp, "layers": [{"op": "fc", "out": w, "relu": True}] * L,
+                                       "outputs": n_out})
+        raise ValueError(f"unsupported: {candidate} has no SAI lowering yet (ongoing)")
+    C, T = int(input_spec["channels"]), int(input_spec["window"])
+    inp = {"channels": C, "height": 1, "width": T}
+    if candidate == "cnn1d":
+        k = int(cfg.get("kernel", 5))
+        layers = []
+        for i in range(L):
+            layers.append({"op": "conv", "out": w, "k": k, "relu": True})
+            if i < L - 1:
+                layers.append({"op": "maxpool", "k": 2})
+        return archspec.normalize({"input": inp, "layers": layers + [{"op": "gap"}], "outputs": n_out})
+    if candidate == "tcn":
+        k = int(cfg.get("kernel", 3))
+        layers = [{"op": "pwconv", "out": w, "relu": False}]
+        layers += [{"op": "conv", "out": w, "k": k, "dilation": 2 ** i, "relu": True} for i in range(L)]
+        return archspec.normalize({"input": inp, "layers": layers + [{"op": "gap"}], "outputs": n_out})
+    if candidate in ("gru", "lstm"):
+        layers = [{"op": candidate, "units": w, "sequences": i < L - 1} for i in range(L)]
+        return archspec.normalize({"input": inp, "layers": layers, "outputs": n_out})
+    if candidate == "transformer_small":
+        heads = int(cfg.get("heads", 2))
+        layers = [{"op": "fc", "out": w, "relu": False}] + [{"op": "attention", "heads": heads}, {"op": "layernorm"}] * L
+        return archspec.normalize({"input": inp, "layers": layers, "outputs": n_out})
+    if candidate in ("linear", "elastic_net", "mlp"):
+        raise ValueError("unsupported: window features are computed in Python; their extraction has no MCU "
+                         "implementation yet (ongoing) - use cnn1d / tcn / gru / lstm for deployable sequence models")
+    raise ValueError(f"unsupported: {candidate} has no SAI lowering yet (ongoing)")
+
+
+class SaiProfiler:
+    """DeploymentProfiler backed by the SAI compiler (random-weight INT8 graph -> SAI plan per board)."""
+    name = "sai"
+
+    def __init__(self, workdir: Path):
+        self.workdir = Path(workdir)
+
+    def evaluate(self, candidate_id: str, cfg: dict, input_spec: dict, targets: list[str]) -> dict:
+        targets = [t for t in (targets or sai_engine.MCU_TARGETS) if t in sai_engine.MCU_TARGETS]
+        try:
+            spec = to_spec(candidate_id, cfg, input_spec)
+        except (ValueError, archspec.SpecError) as e:
+            return {t: {"status": "unsupported", "reason": str(e)} for t in targets}
+        if not sai_engine.available():
+            return {t: {"status": "unknown", "reason": "SAI compiler not available on this server"} for t in targets}
+        summ = archspec.summary(spec)
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        name = f"{candidate_id}_{abs(hash(str(sorted(cfg.items())))) % 10 ** 8}"
+        if spec.get("layout") == "sequence":
+            from . import archlib
+            plans = archlib.random_plans(spec, targets, self.workdir, "min-ram", None, name=name)
+        else:
+            import torch
+
+            from . import boards, qexport
+            torch.manual_seed(0)
+            net = archspec.SpecNet(spec)
+            net.eval()
+            net.fold_bn()
+            i = spec["input"]
+            calib = np.random.default_rng(0).normal(0, 1, (32, i["channels"], i["height"], i["width"])).astype(np.float32)
+            path = self.workdir / f"{name}.onnx"
+            qexport.export_qdq(net, calib, path)
+            plans = sai_engine.plan_search(path, summ["macs"], summ["spatial_axes"], targets, "min-ram", None,
+                                           boards.calibration(), explore_seconds=3, measurements=boards.measurements(),
+                                           explore_builds=0)
+            path.unlink(missing_ok=True)
+        out = {}
+        for t in targets:
+            cands = [c for c in plans.get("candidates", []) if c["target"] == t]
+            fit = [c for c in cands if c.get("fits")]
+            best = min(fit or cands, key=lambda c: c["ram"]) if cands else None
+            if not best:
+                out[t] = {"status": "unknown", "reason": "; ".join(plans.get("errors") or ["no plan"])[:300]}
+                continue
+            out[t] = {"ram_bytes": best["ram"], "flash_bytes": best["flash"],
+                      "latency_ms": (best.get("latency") or {}).get("ms"), "params": summ["params"],
+                      "macs": summ["macs"], "fits_board": bool(best.get("fits")), "schedule": best.get("schedule"),
+                      "backend": "xmodels" if spec.get("layout") == "sequence" else "core",
+                      "evidence": {"ram_bytes": best.get("workspace_evidence") or "compiled_artifact",
+                                   "flash_bytes": best.get("flash_evidence") or "compiled_artifact",
+                                   "latency_ms": (best.get("latency") or {}).get("evidence") or "unknown",
+                                   "kind": "compiled_artifact (random weights; SAI plan)"}}
+            if candidate_id == "tcn":
+                out[t]["note"] = "TCN mapped to dilated convolutions; residual adds not modelled"
+        return out
+
+
+# ---- datasets -> engine handle ---------------------------------------------------------------------------------
+def handle_for(dataset_id: str, meta: dict) -> tuple[dict, str]:
+    X, y, labels, _ = data.load(dataset_id)
+    groups = data.load_groups(dataset_id)
+    task = meta.get("task", "classification")
+    if task == "anomaly":
+        raise ValueError("anomaly detection is an ongoing AutoML feature (spec P0 anomaly suite not built yet)")
+    if X.shape[2] != 1:
+        raise ValueError("2-D inputs (images, spectrograms) are an ongoing AutoML feature (spec P1)")
+    names = None
+    h = {"X": X[:, :, 0, :].astype(np.float32), "y": y, "name": dataset_id}
+    if groups is not None:
+        h["groups"] = np.array([str(g) for g in groups])
+    if task == "classification":
+        h["classes"] = np.array(labels)
+    if names:
+        h["feature_names"] = names
+    return h, ("sequence_classification" if task == "classification" else "sequence_regression")
+
+
+def study_config(job_id: str, p: dict, task: str) -> dict:
+    eng = engine()  # noqa: F841 - ensures the package is importable before validation
+    cfg = {"schema_version": 1, "study": job_id, "task": task,
+           "data": {"handle": True, "window": 64, "hop": 32},
+           "protocol": {"split": "auto", "test": p.get("test", "group_holdout"), "inner_folds": int(p.get("inner_folds", 3)),
+                        "seeds": [int(s) for s in (p.get("seeds") or [17])], "causal": True,
+                        "primary_metric": p.get("primary_metric") or ("macro_f1" if task.endswith("classification") else "rmse")},
+           "models": p.get("models") or "auto",
+           "search": {"preset": p.get("preset", "smoke"), "sampler": p.get("sampler", "tpe")},
+           "execution": {"backend": "local", "cpu_threads_per_trial": int(p.get("threads", 2))},
+           "selection": {"shortlist": int(p.get("shortlist", 3)), "refit": True},
+           "constraints": {k: v for k, v in (p.get("constraints") or {}).items() if v},
+           "deployment": {"profiler": "sai" if p.get("targets") else None, "targets": p.get("targets") or [],
+                          "deployable_only": bool(p.get("deployable_only", True))}}
+    if p.get("max_trials"):
+        cfg["search"]["max_trials"] = int(p["max_trials"])
+    if p.get("max_minutes"):
+        cfg["search"]["max_wall_seconds"] = int(float(p["max_minutes"]) * 60)
+    return cfg
+
+
+def run_job(ctx, p: dict):
+    """Pipeline job `automl`: create (or resume) the engine study for this job and run it."""
+    eng = engine()
+    from sai_automl import profiler as eng_profiler
+    from sai_automl.study import Study
+    ctx.stage("data")
+    meta = (data.load(p["dataset_id"])[3])
+    h, task = handle_for(p["dataset_id"], meta)
+    cfg = study_config(ctx.id, p, task)
+    eng_profiler.register("sai", SaiProfiler(ROOT() / ctx.id / "_profile"))
+    st = Study.create(cfg, ROOT(), handle=h)
+    sp = (st.dir / "splits.json").read_text()
+    import json
+    spj = json.loads(sp)
+    ctx.log(f"engine {eng.__version__}: {spj['scheme']} folds, {spj['test_scheme']} test "
+            f"({spj['n_test']} test / {spj['n_dev']} development windows; split hash {spj['hash'][:12]})")
+    for n in spj.get("notes") or []:
+        ctx.log("note: " + n)
+    ctx.stage("data", "done")
+    ctx.stage("search")
+    stop = threading.Event()
+
+    def on_trial(t):
+        pr = f"{t['primary']:.4g}" if isinstance(t.get("primary"), (int, float)) else "-"
+        ctx.log(f"trial {t['id']} [{t['stage']}] {t['candidate']}: {t['status']} {cfg['protocol']['primary_metric']} {pr}"
+                + (f" ({t['reason']})" if t.get("reason") else ""))
+        if ctx.cancelled():
+            stop.set()
+
+    res = st.run(stop=stop, on_trial=on_trial)
+    if stop.is_set():
+        raise InterruptedError("cancelled")
+    ctx.stage("search", "done")
+    ctx.stage("profile")
+    lb = st.leaderboard()
+    for r in lb[:5]:
+        ctx.log(f"#{r['rank']} {r['candidate']} {cfg['protocol']['primary_metric']} {r['primary']:.4g} ± "
+                f"{r['primary_std']:.2g} feasible={r['feasible']}" + (f" ({'; '.join(r['violations'])})" if r["violations"] else ""))
+    ctx.stage("profile", "done")
+    ctx.result({"study_dir": str(st.dir), "status": res, "leaderboard": lb[:20], "task": task,
+                "engine_version": eng.__version__})
+
+
+def open_study(job_id: str):
+    engine()
+    from sai_automl.study import Study
+    return Study(ROOT() / job_id)

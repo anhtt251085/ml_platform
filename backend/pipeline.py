@@ -39,6 +39,8 @@ STAGES = {
     "regression": [("plans", "Pool x boards plan check"), ("hil", "Emulated HIL smoke"), ("compare", "Compare with last run")],
     "benchmark": [("build", "Build corpus graphs"), ("plan", "SAI on every board"), ("compare", "Compare with last run")],
     "devboard": [("prepare", "Prepare inputs"), ("run", "Run on the virtual board")],
+    "automl": [("data", "Data checks and split plan"), ("search", "Search + shortlist (AutoML engine)"),
+               ("profile", "SAI deployment profile")],
 }
 KINDS = tuple(STAGES)
 STALE_RUNNING_S = 30 * 60          # no heartbeat (log/save) for this long = the worker is gone
@@ -304,7 +306,7 @@ def _run(jid: str, kind: str, params: dict):
         {"train": run_train, "fitcheck": run_fitcheck, "analyze": run_analyze, "rebuild": run_rebuild,
          "basetrain": run_basetrain, "regression": _regression, "ingest": run_ingest,
          "recommend": run_recommend, "archverify": run_archverify, "multimodel": run_multimodel,
-         "benchmark": run_benchmark, "devboard": run_devboard}[kind](ctx, params)
+         "benchmark": run_benchmark, "devboard": run_devboard, "automl": run_automl}[kind](ctx, params)
         ctx._save(status="succeeded", progress=1.0)
         ctx.log("job finished")
     except InterruptedError:
@@ -921,6 +923,12 @@ def run_benchmark(ctx: Ctx, p: dict):
     corpus = [{k: e[k] for k in ("id", "suite", "task", "reference", "deviation", "summary")} for e in entries]
     ctx.result({"rows": rows, "corpus": corpus, "targets": targets, "sai_version": ver, "alerts": alerts,
                 "previous_job": prev and prev.get("job_id"), "job_id": ctx.id})
+
+
+def run_automl(ctx: Ctx, p: dict):
+    """AutoML engine study (automl/sai_automl) on a platform dataset; see backend/automl_bridge.py."""
+    from . import automl_bridge
+    automl_bridge.run_job(ctx, p)
 
 
 def run_devboard(ctx: Ctx, p: dict):
