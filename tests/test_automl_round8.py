@@ -133,12 +133,14 @@ def test_a_local_model_that_always_falls_back_fails_loudly(tmp_path, monkeypatch
 def test_local_trials_are_terminated_at_the_study_budget(tmp_path):
     h = bench.synthetic("sequence_classification", 0, 300)
     aml = AutoML("sequence_classification", study="dl", root=str(tmp_path), models=["gru"],
-                 search={"max_trials": 3, "sampler": "random", "startup_random_trials": 3, "total_seconds": 4},
+                 search={"max_trials": 3, "sampler": "random", "startup_random_trials": 3, "total_seconds": 1},
                  execution={"backend": "local"}, quantization={"mode": "none"}, protocol={"seeds": [1]})
     t0 = time.time()
     aml.fit(h["X"], h["y"], classes=h["classes"], groups=h["groups"])
     tr = aml.study.store.trials()
     assert time.time() - t0 < 60
+    # a budget shorter than any fit: the first search trial still runs to the end, later ones are terminated
+    assert tr[0]["stage"] == "defaults" and tr[0]["status"] == "COMPLETED"
     killed = [t for t in tr if t["status"] == "FAILED" and "study budget" in (t["reason"] or "")]
     assert killed and all(t["stage"] in ("random", "tpe", "defaults") for t in killed)
     assert any(t["stage"] == "shortlist" and t["status"] == "COMPLETED" for t in tr)   # the best is re-evaluated

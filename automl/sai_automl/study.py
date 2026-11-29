@@ -379,8 +379,10 @@ class Study:
                 "folds": json.loads((self.dir / "data" / "folds.json").read_text()), "seeds": seeds,
                 "fidelity": fidelity, "stage": stage, "dev_data": str(self.dir / "data" / "dev.npz"),
                 "budget": {"threads": e["cpu_threads_per_trial"], "device": dev,
-                           # search trials end at the study budget; the shortlist keeps its budget-adapted plan
-                           "deadline": self._trial_deadline() if stage in SEARCH_STAGES else None,
+                           # search trials end at the study budget once one has completed (a budget too tight
+                           # for any fit still yields a model); the shortlist keeps its budget-adapted plan
+                           "deadline": self._trial_deadline() if stage in SEARCH_STAGES and self._has_result()
+                           else None,
                            "max_epochs": EPOCHS.get(self.cfg["search"]["preset"], 30),
                            "trial_seconds": self.cfg["search"]["trial_timeout_seconds"]},
                 "prune": prune, **(extra or {})}
@@ -947,6 +949,9 @@ class Study:
                 return
             tid = self.store.add("shortlist", t["candidate"], t["config"], seeds, 1.0)
             self._execute(ex, tid, t["candidate"], t["config"], seeds, 1.0, "shortlist")
+
+    def _has_result(self) -> bool:
+        return any(t["status"] == "COMPLETED" and t["stage"] in SEARCH_STAGES for t in self.store.trials())
 
     def _trial_deadline(self) -> float | None:
         """Absolute time by which a trial must end under the whole-study budget (a 3x per-fit reserve is kept for the
