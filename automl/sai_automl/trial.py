@@ -82,7 +82,7 @@ def make_adapter(cand, ds, cfg):
         return AEAnomaly()
     if cand.adapter == "rocket":
         from .adapters.rocket import RocketAdapter
-        return RocketAdapter(ds.classification, n_classes)
+        return RocketAdapter(ds.classification, n_classes, cand.family)
     if cand.adapter == "pretrained_anomaly":
         from .adapters.pretrained_anomaly import PretrainedAnomaly
         return PretrainedAnomaly(cand.family)

@@ -23,7 +23,7 @@ import numpy as np
 from xml.etree.ElementTree import ParseError as ET_ERRORS
 
 from . import (approvals, archlib, archspec, auth, baselines, boards, commercial, config, connectors, data, db,
-               devboard, insight, mlperf, opgaps, physics, pipeline, recordings, sai_engine, store, vpc)
+               devboard, features, insight, mlperf, opgaps, physics, pipeline, recordings, sai_engine, store, vpc)
 
 app = FastAPI(title=config.BRAND_NAME, version=config.PLATFORM_VERSION)
 FRONT = config.ROOT / "frontend"
@@ -1731,18 +1731,38 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
     ispec = st.input_spec(man["config"])
     params = j["params"]
     dataset_id = params["dataset_id"]
-    if man["config"].get("stft_nfft") or man["candidate"] == "rocket":
-        # a C feature front end computes the model's input on the MCU: spectrogram or ROCKET kernels
+    if man["config"].get("stft_nfft") or man["candidate"] in ("rocket", "minirocket"):
+        # a C feature front end computes the model's input on the MCU: spectrogram, ROCKET or MiniRocket kernels
         X, y, labels, meta = data.load(dataset_id)
         if X.shape[2] != 1:
             raise HTTPException(400, "C feature front ends read 1-D windows")
-        if man["candidate"] == "rocket":
-            fe = {"type": "rocket", "raw_length": int(X.shape[3]), "channels": int(X.shape[1]),
-                  "kernels": int(man["config"].get("kernels", 500)), "seed": int((man.get("refit") or {}).get("seed", 0))}
+        fdir = st.dir / "final"
+        if man["candidate"] in ("rocket", "minirocket"):
+            fe = {"type": man["candidate"], "raw_length": int(X.shape[3]), "channels": int(X.shape[1])}
+            if man["candidate"] == "rocket":
+                fe.update(kernels=int(man["config"].get("kernels", 500)),
+                          seed=int((man.get("refit") or {}).get("seed", 0)))
+            else:
+                if not (fdir / "model" / "frontend.json").exists():
+                    raise HTTPException(409, "the frozen MiniRocket model has no front-end tables: freeze it again")
+                fe["params"] = _json.loads((fdir / "model" / "frontend.json").read_text())
+            pj = fdir / "pipeline.json"             # the per-channel normalisation the kernels were trained on
+            ps = (_json.loads(pj.read_text()).get("state") or {}) if pj.exists() else {}
+            if ps.get("mean") and len(ps["mean"]) == fe["channels"]:
+                fe["norm"] = {"mean": ps["mean"], "std": ps["std"]}
         else:
             fe_cfg = automl_bridge.engine().preprocess.front_end(st.cfg, man["config"])["stft"]
             fe = {"type": "logband_stft", "raw_length": int(X.shape[3]), "n_fft": fe_cfg["n_fft"],
                   "bands": fe_cfg["bands"], "channels": int(X.shape[1])}
+        inp = (body or {}).get("input") or "int16"     # MCUs read int16 samples: half the input RAM, no float features
+        if inp not in ("int16", "float32"):
+            raise HTTPException(400, "input: int16 or float32")
+        if inp == "int16":
+            rfe = (man.get("refit") or {}).get("front_end") or {}
+            sc = (body or {}).get("input_scale") or rfe.get("input_scale")
+            if sc is not None and not (isinstance(sc, (int, float)) and sc > 0):
+                raise HTTPException(400, "input_scale: sensor units per int16 count (a positive number)")
+            fe.update(input="int16", input_scale=float(sc or features.choose_input_scale(X)))
         try:
             d2 = data.save(X, y, labels, {**{k: meta[k] for k in ("task", "template", "licence", "source", "synthetic")
                                              if k in meta},
@@ -1750,7 +1770,7 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
                                           "parent": dataset_id},
                            groups=data.load_groups(dataset_id), template={"frontend": fe})
         except data.DataError as e:
-            raise HTTPException(400, f"spectrogram front end: {e}") from None
+            raise HTTPException(400, f"{fe['type']} front end: {e}") from None
         store.add_dataset(d2, _ds(dataset_id, u).get("org_id") or u["org_id"])
         dataset_id = d2["id"]
         C_, H_, W_ = (int(v) for v in d2["shape"])

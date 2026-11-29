@@ -7,10 +7,17 @@ A template opts in with a `frontend` block, e.g.
     {"type": "band_energy", "raw_length": 256, "n_fft": 256, "bands": 64}
     {"type": "logband_stft", "raw_length": 256, "n_fft": 32, "bands": 8}   (AutoML spectrogram front end)
     {"type": "rocket", "raw_length": 256, "channels": 3, "kernels": 200, "seed": 17}  (AutoML ROCKET features)
+    {"type": "minirocket", "raw_length": 256, "channels": 3, "params": {...}}     (AutoML MiniRocket; fitted tables)
+Optional keys (AutoML front ends):
+    "input": "int16", "input_scale": s   the MCU feeds int16 samples (value = count * s): half the raw-window RAM,
+                                         and features go straight into the model's int8 input (no float buffer);
+                                         the spectrogram then streams (n_fft samples per channel held, not the window)
+    "norm": {"mean": [...], "std": [...]} per-channel normalisation the engine trained the kernels on
 Raw data is [N, C, T]; features come out in the model's input layout [N, C, H, W]:
     band_energy -> [N, C, 1, bands]      (1-D over bands)
     logband_stft -> [N, C, bands, frames] (2-D; every channel)
     rocket      -> [N, 1, 1, 2 * kernels]  (PPV and max per kernel; a dense head reads them)
+    minirocket  -> [N, 1, 1, n_features]   (PPV per bias)
     mfcc        -> [N, 1, frames, n_coef] (2-D; channel 0 of the raw data)
 """
 
@@ -43,7 +50,79 @@ class _RocketKernel(ctypes.Structure):
                 ("bias", ctypes.c_float)]
 
 
+class _MiniUnit(ctypes.Structure):
+    _fields_ = [("dilation", ctypes.c_uint16), ("pad", ctypes.c_uint16), ("taps", ctypes.c_uint8 * 3),
+                ("n_ch", ctypes.c_uint8), ("ch_off", ctypes.c_uint16), ("b_off", ctypes.c_uint16),
+                ("n_bias", ctypes.c_uint16)]
+
+
+class _Q8(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_float), ("b", ctypes.c_float)]
+
+
+class _Stream(ctypes.Structure):
+    _fields_ = [("channels", ctypes.c_int), ("n", ctypes.c_int), ("n_fft", ctypes.c_int), ("bands", ctypes.c_int),
+                ("frames", ctypes.c_int), ("edges", ctypes.POINTER(ctypes.c_int)),
+                ("a", ctypes.POINTER(ctypes.c_float)), ("b", ctypes.POINTER(ctypes.c_float)),
+                ("ring", ctypes.POINTER(ctypes.c_int16)), ("t", ctypes.c_int), ("fill", ctypes.c_int),
+                ("frame", ctypes.c_int)]
+
+
 WORK = 2 * 1024 + 64
+KERNEL_TYPES = ("rocket", "minirocket")
+
+
+def feature_affine(fe: dict) -> tuple[np.ndarray, np.ndarray] | None:
+    """MiniRocket's per-feature standardisation (value * a + b, float32), from the scaler the engine fitted."""
+    st = (fe.get("params") or {}).get("standardize")
+    if not st:
+        return None
+    sc = np.asarray(st["scale"], np.float64)
+    sc = np.where(sc > 1e-12, sc, 1.0)
+    return (1.0 / sc).astype(np.float32), (-np.asarray(st["mean"], np.float64) / sc).astype(np.float32)
+
+
+def minirocket_tables(fe: dict) -> tuple[list, list, list]:
+    """MiniRocket's fitted tables as flat C tables: (unit rows (dilation, pad, taps, n_ch, ch_off, b_off, n_bias),
+    biases, channels)."""
+    rows, bs, ch = [], [], []
+    for u in fe["params"]["units"]:
+        rows.append((int(u["dilation"]), int(u["pad"]), tuple(int(t) for t in u["taps"]), len(u["channels"]),
+                     len(ch), len(bs), len(u["biases"])))
+        bs += [float(v) for v in u["biases"]]
+        ch += [int(c) for c in u["channels"]]
+    if len(bs) > 65535 or len(ch) > 65535:
+        raise ValueError("MiniRocket tables too large for 16-bit offsets: use fewer features")
+    return rows, bs, ch
+
+
+def int16_input(fe: dict) -> bool:
+    return fe.get("input") == "int16"
+
+
+def input_affine(fe: dict, channels: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per-channel (a, b) with model value = input * a + b: the int16 scale and, for the kernel front ends, the
+    normalisation the engine trained on (the spectrogram's normalisation follows the features instead)."""
+    sc = float(fe.get("input_scale") or 1.0) if int16_input(fe) else 1.0
+    a, b = np.full(channels, sc, np.float32), np.zeros(channels, np.float32)
+    nm = fe.get("norm")
+    if nm and fe["type"] in KERNEL_TYPES:
+        sd = np.asarray(nm["std"], np.float64)
+        mu = np.asarray(nm["mean"], np.float64)
+        a = (sc / sd).astype(np.float32)
+        b = (-mu / sd).astype(np.float32)
+    return a, b
+
+
+def quantize_input(fe: dict, raw: np.ndarray) -> np.ndarray:
+    """Raw windows in sensor units -> the int16 counts the MCU would read (round, saturate)."""
+    return np.clip(np.round(np.asarray(raw, np.float64) / float(fe["input_scale"])), -32768, 32767).astype(np.int16)
+
+
+def choose_input_scale(raw: np.ndarray, headroom: float = 1.25) -> float:
+    """Units per int16 count when the firmware's ADC scale is not given: the data's peak with 25 % headroom."""
+    m = float(np.max(np.abs(raw))) if np.size(raw) else 0.0
+    return (m * headroom / 32767.0) if m > 0 else 1.0
 
 
 def rocket_tables(fe: dict) -> tuple[list, list, list]:
@@ -88,6 +167,17 @@ def lib():
                                      ctypes.POINTER(ctypes.c_uint8), fp, fp]
             L.sai_logband_stft.argtypes = [fp, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                            ctypes.POINTER(ctypes.c_int), fp, fp]
+            i16, u8, i8 = ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_int8)
+            q8 = ctypes.POINTER(_Q8)
+            L.sai_rocket_i16.argtypes = [i16, fp, fp, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                         ctypes.POINTER(_RocketKernel), fp, u8, fp, fp, i8, q8]
+            L.sai_minirocket.argtypes = [fp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(_MiniUnit), fp,
+                                         u8, fp, fp, fp, fp]
+            L.sai_minirocket_i16.argtypes = [i16, fp, fp, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                             ctypes.POINTER(_MiniUnit), fp, u8, fp, fp, fp, fp, i8, q8]
+            L.sai_logband_stream_init.argtypes = [ctypes.POINTER(_Stream), ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                                  ctypes.c_int, ctypes.POINTER(ctypes.c_int), fp, fp, i16]
+            L.sai_logband_stream_push.argtypes = [ctypes.POINTER(_Stream), i16, fp, fp, i8, q8]
             _lib = L
     return _lib
 
@@ -120,6 +210,8 @@ def work_floats(fe: dict) -> int:
         return 2 * int(fe["n_fft"])
     if fe["type"] == "rocket":
         return int(fe["raw_length"])
+    if fe["type"] == "minirocket":
+        return 2 * int(fe["raw_length"])
     return WORK
 
 
@@ -152,24 +244,41 @@ def code_bytes() -> tuple[int | None, str]:
 
 
 def resources(fe: dict, channels: int) -> dict:
-    """What a front end costs on the MCU besides the model: RAM (raw input window, work buffer, feature buffer, all
-    float32), flash (generated tables + library code) and operations per inference (for a latency estimate)."""
+    """What a front end costs on the MCU besides the model: RAM (raw input, work buffer, float feature buffer and the
+    model's int8 input buffer), flash (generated tables + library code) and operations per inference (for a latency
+    estimate). With int16 input the raw samples take 2 bytes, features are quantized straight into the int8 model
+    input (no float feature buffer), and the spectrogram streams: n_fft samples per channel instead of the window."""
     import math
     C, T = int(channels), int(fe["raw_length"])
     shape = output_shape({**fe, "channels": C}, C)
-    feat = 4 * int(np.prod(shape))
-    raw = 4 * C * T
+    n_feat = int(np.prod(shape))
+    i16 = int16_input(fe)
+    feat = 0 if i16 else 4 * n_feat
+    held = int(fe["n_fft"]) if (i16 and fe["type"] == "logband_stft") else T
+    raw = (2 if i16 else 4) * C * held
     work = 4 * work_floats(fe)
-    table = 0
+    table = 8 * C if (i16 or (fe.get("norm") and fe["type"] in KERNEL_TYPES)) else 0      # per-channel affine
+    ops = 0
     if fe["type"] == "logband_stft":
         nf = int(fe["n_fft"])
         frames = shape[2]
-        table = 4 * (shape[1] + 1)
+        table += 4 * (shape[1] + 1)
         ops = C * frames * (5 * nf * int(math.log2(nf)) + 4 * nf)
     elif fe["type"] == "rocket":
         rows, w, ch = rocket_tables({**fe, "channels": C})
-        table = 16 * len(rows) + 4 * len(w) + len(ch)
+        table += 16 * len(rows) + 4 * len(w) + len(ch)
         ops = sum(r[1] * T + r[0] * (T + 2 * r[3] - (r[0] - 1) * r[2]) for r in rows)
+    elif fe["type"] == "minirocket":
+        if not fe.get("params"):              # before training (search prescreen): the structure, biases unknown
+            from .automl_bridge import engine
+            engine()
+            from sai_automl.adapters.rocket import minirocket_fit
+            fe = {**fe, "params": minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840),
+                                                 int(fe.get("seed", 0)))}
+            shape = output_shape(fe, C)
+        rows, bs, ch = minirocket_tables(fe)
+        table += 14 * len(rows) + 12 * len(bs) + len(ch)          # + the per-feature scaler (always shipped)
+        ops = sum(r[3] * T + max(0, T + 2 * r[1] - 8 * r[0]) * (11 + r[6]) for r in rows)
     elif fe["type"] == "band_energy":
         nf = int(fe["n_fft"])
         ops = C * (5 * nf * int(math.log2(nf)) + 2 * nf)
@@ -177,9 +286,10 @@ def resources(fe: dict, channels: int) -> dict:
         nf, fr = int(fe["n_fft"]), shape[1]
         ops = fr * (5 * nf * int(math.log2(nf)) + int(fe["n_mels"]) * nf // 2 + int(fe["n_mels"]) * int(fe["n_coef"]))
     code, how = code_bytes()
-    return {"type": fe["type"], "raw_bytes": raw, "work_bytes": work, "feature_bytes": feat,
-            "ram_bytes": raw + work + feat, "table_bytes": table, "code_bytes": code,
-            "flash_bytes": table + (code or 0), "ops": int(ops),
+    return {"type": fe["type"], "input": "int16" if i16 else "float32", "raw_bytes": raw, "work_bytes": work,
+            "feature_bytes": feat, "input_bytes": n_feat, "ram_bytes": raw + work + feat + n_feat,
+            "table_bytes": table, "code_bytes": code, "flash_bytes": table + (code or 0), "ops": int(ops),
+            "streaming": bool(i16 and fe["type"] == "logband_stft"),
             "evidence": {"ram_bytes": "static (buffers of the generated example)", "code_bytes": how,
                          "ops": "operation count (estimate)"}}
 
@@ -187,6 +297,8 @@ def resources(fe: dict, channels: int) -> dict:
 def output_shape(fe: dict, channels: int) -> tuple[int, int, int]:
     if fe["type"] == "rocket":
         return 1, 1, 2 * int(fe["kernels"])
+    if fe["type"] == "minirocket":
+        return 1, 1, int(fe["params"]["n_features"]) if fe.get("params") else 84 * max(1, int(fe.get("n_features") or 840) // 84)
     if fe["type"] == "logband_stft":
         nb = int(fe["n_fft"]) // 2 + 1
         return channels, len(band_edges(nb, int(fe["bands"]))) - 1, lib().sai_logband_frames(int(fe["raw_length"]),
@@ -202,8 +314,14 @@ def output_shape(fe: dict, channels: int) -> tuple[int, int, int]:
 def apply(fe: dict, raw: np.ndarray) -> np.ndarray:
     """raw [N, C, T] (or [N, C, 1, T]) float -> features [N, C, H, W] float32, via the C front end."""
     L = lib()
-    raw = np.ascontiguousarray(raw.reshape(raw.shape[0], raw.shape[1], -1), dtype=np.float32)
+    raw = raw.reshape(raw.shape[0], raw.shape[1], -1)
     n, ch, t = raw.shape
+    a, b = input_affine(fe, ch)
+    if fe["type"] in KERNEL_TYPES:
+        return _apply_kernels(L, fe, raw, a, b)
+    if int16_input(fe):                       # the MCU's value: float(count) * a + b, in float32 like the C
+        raw = quantize_input(fe, raw).astype(np.float32) * a[None, :, None] + b[None, :, None]
+    raw = np.ascontiguousarray(raw, dtype=np.float32)
     work = np.zeros(WORK, np.float32)
     if fe["type"] == "band_energy":
         out = np.zeros((n, ch, 1, int(fe["bands"])), np.float32)
@@ -214,20 +332,6 @@ def apply(fe: dict, raw: np.ndarray) -> np.ndarray:
                 if L.sai_band_energy(_p(x), t, int(fe["n_fft"]), int(fe["bands"]), _p(work), _p(row)):
                     raise ValueError("band_energy: bad arguments (n_fft power of two >= window, bands <= n_fft/2)")
                 out[i, c, 0] = row
-        return out
-    if fe["type"] == "rocket":
-        rows, w, chs = rocket_tables({**fe, "channels": ch})
-        K = (_RocketKernel * len(rows))(*[_RocketKernel(*r) for r in rows])
-        wt = np.asarray(w, np.float32)
-        ct = (ctypes.c_uint8 * len(chs))(*chs)
-        out = np.zeros((n, 1, 1, 2 * len(rows)), np.float32)
-        buf = np.zeros(2 * len(rows), np.float32)
-        wk = np.zeros(t, np.float32)
-        for i in range(n):
-            x = np.ascontiguousarray(raw[i])
-            if L.sai_rocket(_p(x), ch, t, len(rows), K, _p(wt), ct, _p(wk), _p(buf)):
-                raise ValueError("rocket: bad arguments")
-            out[i, 0, 0] = buf
         return out
     if fe["type"] == "logband_stft":
         nfft = int(fe["n_fft"])
@@ -257,12 +361,118 @@ def apply(fe: dict, raw: np.ndarray) -> np.ndarray:
     raise ValueError(f"unknown front end {fe['type']}")
 
 
+def _apply_kernels(L, fe: dict, raw: np.ndarray, a: np.ndarray, b: np.ndarray, q8: tuple | None = None) -> np.ndarray:
+    """ROCKET / MiniRocket through the C: int16 input -> the _i16 entry point (affine inside the C); float input ->
+    normalised in float32 first (what the generated firmware does), then the float entry point. q8=(a, b) returns
+    the int8 model input instead (the firmware path that skips the float feature buffer)."""
+    n, ch, t = raw.shape
+    i16 = int16_input(fe)
+    if fe["type"] == "rocket":
+        rows, tw, chs = rocket_tables({**fe, "channels": ch})
+        units = (_RocketKernel * len(rows))(*[_RocketKernel(*r) for r in rows])
+        nf, nw = 2 * len(rows), t
+    else:
+        rows, tw, chs = minirocket_tables(fe)
+        units = (_MiniUnit * len(rows))(*[_MiniUnit(r[0], r[1], (ctypes.c_uint8 * 3)(*r[2]), *r[3:]) for r in rows])
+        nf, nw = sum(r[6] for r in rows), 2 * t
+    wt = np.asarray(tw, np.float32)
+    ct = (ctypes.c_uint8 * len(chs))(*chs)
+    wk = np.zeros(nw, np.float32)
+    out = np.zeros((n, 1, 1, nf), np.int8 if q8 else np.float32)
+    if i16:
+        xs = quantize_input(fe, raw)
+    else:
+        xs = np.asarray(raw, np.float32)
+        if fe.get("norm"):
+            xs = xs * a[None, :, None] + b[None, :, None]
+    fn = {("rocket", True): L.sai_rocket_i16, ("rocket", False): L.sai_rocket,
+          ("minirocket", True): L.sai_minirocket_i16, ("minirocket", False): L.sai_minirocket}[(fe["type"], i16)]
+    q = _Q8(*q8) if q8 else None
+    fa = feature_affine(fe) if fe["type"] == "minirocket" else None
+    extra = (_p(fa[0]), _p(fa[1])) if fa else (None, None)
+    extra = extra if fe["type"] == "minirocket" else ()
+    for i in range(n):
+        x = np.ascontiguousarray(xs[i])
+        buf = np.zeros(nf, np.int8 if q8 else np.float32)
+        if i16:
+            st = fn(x.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), _p(a), _p(b), ch, t, len(rows), units, _p(wt),
+                    ct, *extra, _p(wk), None if q8 else _p(buf),
+                    buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)) if q8 else None,
+                    ctypes.byref(q) if q8 else None)
+        else:
+            if q8:
+                raise ValueError("int8 output needs int16 input")
+            st = fn(_p(x), ch, t, len(rows), units, _p(wt), ct, *extra, _p(wk), _p(buf))
+        if st:
+            raise ValueError(f"{fe['type']}: bad arguments")
+        out[i, 0, 0] = buf
+    return out
+
+
+def stream_logband(fe: dict, raw: np.ndarray, q8: list | None = None) -> np.ndarray:
+    """The firmware's streaming spectrogram, sample by sample through sai_logband_stream_push (int16 input): used to
+    check it against the batch front end the model was trained with. q8: per-channel (a, b) -> int8 output."""
+    L = lib()
+    raw = raw.reshape(raw.shape[0], raw.shape[1], -1)
+    n, C, t = raw.shape
+    nfft = int(fe["n_fft"])
+    edges = band_edges(nfft // 2 + 1, int(fe["bands"]))
+    B, F = len(edges) - 1, L.sai_logband_frames(t, nfft)
+    ed = (ctypes.c_int * len(edges))(*edges)
+    a, b = input_affine(fe, C)
+    ring = np.zeros(C * nfft, np.int16)
+    st = _Stream()
+    if L.sai_logband_stream_init(ctypes.byref(st), C, t, nfft, B, ed, _p(a), _p(b),
+                                 ring.ctypes.data_as(ctypes.POINTER(ctypes.c_int16))):
+        raise ValueError("logband stream: bad arguments")
+    xs = quantize_input(fe, raw)
+    work = np.zeros(2 * nfft, np.float32)
+    out = np.zeros((n, C, B, F), np.int8 if q8 else np.float32)
+    qs = (_Q8 * C)(*[_Q8(*v) for v in q8]) if q8 else None
+    for i in range(n):
+        buf = np.zeros(C * B * F, np.int8 if q8 else np.float32)
+        for k in range(t):
+            smp = np.ascontiguousarray(xs[i, :, k])
+            r = L.sai_logband_stream_push(ctypes.byref(st), smp.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+                                          _p(work), None if q8 else _p(buf),
+                                          buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)) if q8 else None, qs)
+            if r < 0 or (r == 1) != (k == t - 1):
+                raise ValueError("logband stream: unexpected state")
+        out[i] = buf.reshape(C, B, F)
+    return out
+
+
 def config_header(fe: dict) -> str:
     """C header with the exact front-end parameters the model was trained with."""
     lines = ["/* Generated by SAI Platform: feature front end the model was trained with. */",
              "#ifndef SAI_FRONTEND_CONFIG_H", "#define SAI_FRONTEND_CONFIG_H", '#include "sai_features.h"', "",
              f'#define SAI_FRONTEND_TYPE "{fe["type"]}"', f"#define SAI_FRONTEND_RAW_LENGTH {int(fe['raw_length'])}"]
-    if fe["type"] == "rocket":
+    C = int(fe.get("channels") or 1)
+    if int16_input(fe) or (fe.get("norm") and fe["type"] in KERNEL_TYPES):
+        a, b = input_affine(fe, C)
+        lines += [*(["#define SAI_FRONTEND_INPUT_INT16 1",
+                     f"#define SAI_FRONTEND_INPUT_SCALE {float(fe['input_scale'])!r}f /* sensor units per count */"]
+                    if int16_input(fe) else []),
+                  "/* model value = input * a[c] + b[c] (int16 scale and the normalisation the model trained on) */",
+                  "static const float sai_frontend_in_a[] = {" + ", ".join(f"{float(v)!r}f" for v in a) + "};",
+                  "static const float sai_frontend_in_b[] = {" + ", ".join(f"{float(v)!r}f" for v in b) + "};"]
+    if fe["type"] == "minirocket":
+        rows, bs, ch = minirocket_tables(fe)
+        lines += [f"#define SAI_FRONTEND_WORK_FLOATS {2 * int(fe['raw_length'])}",
+                  f"#define SAI_FRONTEND_CHANNELS {C}", f"#define SAI_FRONTEND_UNITS {len(rows)}",
+                  f"#define SAI_FRONTEND_FEATURES {len(bs)}",
+                  "static const sai_minirocket_unit_t sai_frontend_units[] = {",
+                  *[f"    {{{r[0]}, {r[1]}, {{{r[2][0]}, {r[2][1]}, {r[2][2]}}}, {r[3]}, {r[4]}, {r[5]}, {r[6]}}},"
+                    for r in rows], "};",
+                  "static const float sai_frontend_biases[] = {" + ", ".join(f"{v!r}f" for v in bs) + "};",
+                  "static const uint8_t sai_frontend_channels[] = {" + ", ".join(map(str, ch)) + "};"]
+        fa = feature_affine(fe)
+        lines += (["/* per-feature standardisation the head was trained with: value * a + b */",
+                   "#define SAI_FRONTEND_FEAT_A sai_frontend_feat_a", "#define SAI_FRONTEND_FEAT_B sai_frontend_feat_b",
+                   "static const float sai_frontend_feat_a[] = {" + ", ".join(f"{float(v)!r}f" for v in fa[0]) + "};",
+                   "static const float sai_frontend_feat_b[] = {" + ", ".join(f"{float(v)!r}f" for v in fa[1]) + "};"]
+                  if fa else ["#define SAI_FRONTEND_FEAT_A 0", "#define SAI_FRONTEND_FEAT_B 0"])
+    elif fe["type"] == "rocket":
         rows, w, ch = rocket_tables(fe)
         lines += [f"#define SAI_FRONTEND_WORK_FLOATS {int(fe['raw_length'])}",
                   f"#define SAI_FRONTEND_CHANNELS {int(fe['channels'])}", f"#define SAI_FRONTEND_KERNELS {len(rows)}",
@@ -279,6 +489,8 @@ def config_header(fe: dict) -> str:
                   f"#define SAI_FRONTEND_N_FFT {int(fe['n_fft'])}", f"#define SAI_FRONTEND_BANDS {len(e) - 1}",
                   f"#define SAI_FRONTEND_CHANNELS {int(fe.get('channels', 1))}",
                   f"#define SAI_FRONTEND_FRAMES {1 + (int(fe['raw_length']) - int(fe['n_fft'])) // (int(fe['n_fft']) // 2)}",
+                  *([f"#define SAI_FRONTEND_RING_SAMPLES {C * int(fe['n_fft'])} /* streaming: n_fft per channel */"]
+                    if int16_input(fe) else []),
                   "static const int sai_frontend_edges[] = {" + ", ".join(map(str, e)) + "};"]
     else:
         lines += ["#define SAI_FRONTEND_WORK_FLOATS SAI_FEAT_WORK_FLOATS", "static const sai_mfcc_cfg_t sai_frontend_mfcc = {",

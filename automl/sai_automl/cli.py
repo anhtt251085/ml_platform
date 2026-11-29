@@ -28,7 +28,7 @@ def main(argv=None):
         if name == "evaluate":
             sp.add_argument("--sealed-test", action="store_true", required=True)
         if name == "export":
-            sp.add_argument("--format", default="onnx", choices=["onnx", "native"])
+            sp.add_argument("--format", default="onnx", choices=["onnx", "native", "c"])
     sp = sub.add_parser("replay")
     sp.add_argument("study")
     sp.add_argument("trial", type=int)

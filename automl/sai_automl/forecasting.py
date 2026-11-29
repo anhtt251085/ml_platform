@@ -227,6 +227,19 @@ def _lag_features(b: Batch) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate(parts, 1).astype(np.float32), sc
 
 
+ONLINE = ("ets_online", "theta_online")
+
+
+def _longest_histories(b: Batch) -> list:
+    """One history per series (the longest prefix among its training windows), for global parameter fitting."""
+    best: dict = {}
+    for h, y, s in zip(b.scale_hist, b.y_out, b.series):
+        full = np.concatenate([np.asarray(h, np.float64), np.asarray(y, np.float64)])
+        if s not in best or len(full) > len(best[s]):
+            best[s] = full
+    return list(best.values())
+
+
 class ForecastAdapter:
     def __init__(self, family: str, horizon: int, season: int | None, qlevels=QUANTILES):
         self.family, self.H, self.m, self.q = family, horizon, season, tuple(qlevels)
@@ -235,6 +248,12 @@ class ForecastAdapter:
     def fit(self, b: Batch, valid, config: dict, budget: dict, callbacks=None) -> dict:
         self.config = config
         f = self.family
+        if f in ONLINE:                              # global smoothing parameters, one recursion per series
+            from . import online
+            self.model = online.fit(_longest_histories(b), online.params_of(f, config, self.m))
+            if callbacks:
+                callbacks(step=1, fidelity=1.0)
+            return {"params": 4, "state_bytes_per_series": online.state_bytes(self.model)}
         if f in ("naive", "seasonal_naive", "ets", "arima", "theta", "comb", "auto_ets"):
             if f == "seasonal_naive" and not self.m:
                 raise ValueError("seasonal_naive needs forecast.season")
@@ -353,6 +372,11 @@ class ForecastAdapter:
     def predict(self, b: Batch):
         """-> (point [N, H], quantiles [N, H, Q] or None)."""
         f = self.family
+        if f in ONLINE:                              # the device's view: the state after the whole history
+            from . import online
+            hist = [np.asarray(h, np.float64) if h is not None and len(h) >= len(y) else np.asarray(y, np.float64)
+                    for h, y in zip(b.scale_hist, b.y_ctx)]
+            return (online.run(hist, self.model, self.H)[0] if len(b) else np.zeros((0, self.H))), None
         if f in ("naive", "seasonal_naive", "ets", "arima", "theta", "comb", "auto_ets"):
             # local models see each series' whole history (as AutoETS does), not only the model context
             hist = [np.asarray(h, np.float64) if h is not None and len(h) >= len(y) else y

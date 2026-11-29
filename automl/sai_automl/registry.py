@@ -120,6 +120,7 @@ NAS_SPACE = [I("blocks", 1, 5, default=2)] + [
 SAI_CORE = {"sai": "core", "onnx": True}
 SAI_XMODELS = {"sai": "xmodels", "onnx": True}
 NO_SAI = {"sai": None, "onnx": False}
+C_RUNTIME = {"sai": None, "onnx": False, "c": "sai_forecast"}     # engine C runtime, any MCU (no compiler needed)
 
 CANDIDATES: list[Candidate] = [
     # ---- tabular + sequence (window features) classical ----------------------------------------------------------
@@ -183,6 +184,11 @@ CANDIDATES: list[Candidate] = [
               ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
               notes="ROCKET: random dilated kernels + ridge (Dempster et al., 2020); on the MCU the kernels run in "
                     "the C front end (sai_rocket) and SAI Core compiles the dense head"),
+    Candidate("minirocket", "minirocket", SEQ, "sequence_raw", "rocket",
+              Space([C("features", [168, 420, 840, 1680, 3360, 6720], default=840)]),
+              ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
+              notes="MiniRocket: 84 fixed kernels, fitted biases, PPV features + ridge (Dempster et al., 2021); "
+                    "on the MCU the kernels run in the C front end (sai_minirocket), SAI Core compiles the dense head"),
     Candidate("nas1d", "nas1d", SEQ, "sequence_raw", "deep", Space(NAS_SPACE), ("torch",), supports_missing=False,
               fit_mode="iterative", resources=("cpu", "gpu"), license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
               opt_in=True, notes="architecture search (L1): 1-5 conv blocks, per-block width / kernel / dilation / "
@@ -251,6 +257,18 @@ CANDIDATES += [
     Candidate("auto_ets", "auto_ets", FC, "series", "forecast", Space([]), ("statsmodels",),
               license_status="BSD-3-Clause (statsmodels)", deploy=NO_SAI,
               notes="exponential smoothing with the trend / seasonal form chosen by AIC"),
+    Candidate("ets_online", "ets_online", FC, "series", "forecast",
+              Space([C("trend", ["none", "add", "damped"], default="damped"), C("seasonal", ["none", "add"], default="add"),
+                     F("alpha", 0.05, 0.9, default=0.3), F("beta", 0.0, 0.3, default=0.05),
+                     F("gamma", 0.0, 0.3, default=0.1), F("phi", 0.8, 0.99, default=0.95)]),
+              ("numpy", "scipy"), license_status="engine", prediction_type="point", deploy=C_RUNTIME,
+              notes="on-device exponential smoothing: global parameters, O(1) state update per sample; exports as C "
+                    "(runtime/sai_forecast.c, export --format c)"),
+    Candidate("theta_online", "theta_online", FC, "series", "forecast",
+              Space([C("seasonal", ["none", "add"], default="add"), F("alpha", 0.05, 0.9, default=0.3),
+                     F("gamma", 0.0, 0.3, default=0.1)]),
+              ("numpy", "scipy"), license_status="engine", prediction_type="point", deploy=C_RUNTIME,
+              notes="on-device Theta method (SES + half the running linear drift): exports as C"),
     Candidate("arima", "arima", FC, "series", "forecast",
               Space([I("p", 0, 3, default=1), I("d", 0, 1, default=0), I("q", 0, 2, default=0)]),
               ("statsmodels",), license_status="BSD-3-Clause (statsmodels)", prediction_type="point"),
@@ -345,7 +363,7 @@ def compatible(c: Candidate, task: str, kind: str, deployable_only: bool = False
         return "forecasting needs a forecasting model" if kind == "series" else "needs a forecasting task"
     if deployable_only and c.id not in BASELINES:
         ok = prof.supports(c.id, input_spec or {"kind": kind}) if prof is not None and hasattr(prof, "supports") \
-            else deployable(c, kind)
+            else (deployable(c, kind) or bool(c.deploy.get("c")))
         if not ok:
             return ("not deployable by the configured deployment path on these inputs (ongoing); deployable_only is set"
                     + (" - window features are computed in Python, no on-device feature extractor yet"

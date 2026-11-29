@@ -66,9 +66,9 @@ def to_spec(candidate: str, cfg: dict, input_spec: dict) -> dict:
     """Architecture spec (backend/archspec) of an engine candidate, or raise ValueError('unsupported: ...')."""
     n_out = int(input_spec.get("n_out") or 1)
     kind = input_spec["kind"]
-    if candidate == "rocket":                       # C ROCKET front end -> dense head (ridge-like) on 2K features
-        k = int(cfg.get("kernels", 500))
-        return archspec.normalize({"input": {"channels": 1, "height": 1, "width": 2 * k}, "layers": [],
+    if candidate in ("rocket", "minirocket"):      # C kernel front end -> dense head (ridge-like) on its features
+        nf = 2 * int(cfg.get("kernels", 500)) if candidate == "rocket" else 84 * max(1, int(cfg.get("features", 840)) // 84)
+        return archspec.normalize({"input": {"channels": 1, "height": 1, "width": nf}, "layers": [],
                                    "outputs": n_out})
     w, L = int(cfg.get("width", 32)), int(cfg.get("layers", 2))
     if kind == "tabular":
@@ -445,6 +445,7 @@ def add_frontend(rep: dict, fe: dict, target: str) -> dict:
     fr["violations"] = viol
     rep["frontend"] = fr
     rep["ram_total_bytes"] = (rep.get("ram_bytes") or 0) + fr["ram_bytes"]
+    rep["flash_total_bytes"] = (rep.get("flash_bytes") or 0) + fr["flash_bytes"]
     if rep.get("latency_ms") is not None and fr["latency_ms"] is not None:
         rep["latency_ms"] = rep["latency_ms"] + fr["latency_ms"]
     if viol:

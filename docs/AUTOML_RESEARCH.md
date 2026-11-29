@@ -217,6 +217,32 @@ Status (engine 0.4.0): built as follows.
   - The shortlist keeps its budget-adapted plan, so the best configuration is always re-evaluated.
   - M4 now stays within budget: 125 s for 120 s, within the 10% tolerance.
 
+### Round 9 (engine 0.10.0)
+
+- **int16 front-end inputs:**
+  - Front ends can read int16 sensor samples (`input: int16`, `input_scale` = sensor units per count). A per-channel affine (scale and training normalisation) turns each count into the float the model was trained on.
+  - Features are quantized straight into the model's int8 input (the `sai_app_quantize_f` formula), so there is no float feature buffer.
+  - The spectrogram streams. `sai_logband_stream_push` takes one sample per channel and keeps only n_fft samples per channel, never the window. It is bit-identical to the batch front end the model was trained with (tested).
+  - Live, bearing spectrogram model on MD6605: the front end needs 808 B of RAM (4,768 B in round 7, which did not fit), 4.3 KB of flash and about 1.9 ms. Exact on-board accuracy is 0.975.
+  - The generated firmware (SAI model C + streaming front end), fed raw int16 samples one at a time on the host, classifies 236 of 240 windows correctly. It cross-compiles for the MD6605 with 1,957 B of bss in total.
+  - The engine trains on the int16-rounded signal (`data.input_format`, `data.input_scale`, or searched with `search.front_end.input_format`). The frozen scale ships with the model.
+  - The example firmware used channel 0's quantizer for every feature. Multi-channel spectrograms now use each channel's own.
+- **Front-end cost inside the search:**
+  - Resource constraints and objectives (`max_ram_bytes`, `max_flash_bytes`, `ram_bytes`, ...) now apply to the whole deployment, model plus front end (`ram_total_bytes`, `flash_total_bytes`). Configurations whose front end does not fit are rejected before training.
+  - Any profiler gets the engine's static front-end estimate (`sai_automl.frontend`) when it does not cost the front end itself; the SAI profiler measures it.
+  - With `deployable_only`, a configuration the deployment path refuses (for example more inputs than the compiler takes) is infeasible. Before, it could win the selection.
+- **Deployable MiniRocket:**
+  - The 84 fixed kernels, dilations, channel subsets and fitted biases run in the C front end (`sai_minirocket`). On the same input it matches the engine bit for bit (tested).
+  - The front end also applies the head's per-feature standardisation before the int8 input. Without it, PPVs that move by a fraction of a percent vanish in one int8 scale.
+  - Live, bearing on Cortex-M7, 6,720 features: exact accuracy 0.95. Front end: 10.3 KB RAM, 111 KB flash (tables), about 13 ms. Generated firmware on the host: 236 of 240 windows correct. Cortex-M7 build: 107 KB text, 8.8 KB bss.
+  - **Bug found (since round 8):** a front-end hand-off whose head has no hidden layers (`custom_variants: {"small": []}`) silently trained the template's architecture instead, because an empty list is falsy. The round-8 ROCKET result (macro-F1 1.0) came from that template CNN, not the dense head. Fixed, and tested through the project log.
+- **On-device forecasting:**
+  - `ets_online` (additive Holt-Winters, trend none / additive / damped) and `theta_online` (SES plus half the running drift) update an O(1) state on every sample: 48 B + 4 B per season step per series.
+  - Global parameters are fitted on the training histories (scaled one-step error, Nelder-Mead) from the trial's configuration.
+  - `automl export --format c` writes the C runtime (no heap, no libm), the model header with conformal interval half-widths, an example, and test vectors. It compiles and runs the test on the host: the C matches the engine to within 2.3e-5 on values of about 60.
+  - The runtime builds for Cortex-M4 and RV32IMFC.
+  - Development backtests (MASE), M4 Monthly, 30 series: `ets_online` 1.025, `theta_online` 1.041. Desktop comparisons: statsmodels Theta 1.003, Comb 0.975, AutoETS 0.866 (per-series fits, not deployable as is), seasonal naive 1.319. One parameter set for every series costs accuracy against per-series fitting.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines
