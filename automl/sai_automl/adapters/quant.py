@@ -24,24 +24,27 @@ def _torch():
 
 
 class _WeightFQ:
-    """Parametrization: per-channel symmetric INT8 fake-quant of a weight (gradients pass straight through)."""
+    """Parametrization: per-channel symmetric fake-quant of a weight to `bits` bits (8, or 4 for the research-only
+    INT4 comparison, roadmap L6); gradients pass straight through."""
 
-    def __init__(self, per_channel: bool):
-        self.per_channel = per_channel
+    def __init__(self, per_channel: bool, bits: int = 8):
+        self.per_channel, self.bits = per_channel, bits
 
     def module(self):
         torch = _torch()
         per_channel = self.per_channel
+        qmax = 2 ** (self.bits - 1) - 1
+        qmin = -qmax - 1
 
         class FQ(torch.nn.Module):
             def forward(self, w):
                 if per_channel and w.dim() >= 2:
                     amax = w.detach().abs().reshape(w.shape[0], -1).amax(1).clamp_min(1e-8)
-                    scale = (amax / 127.0).float()
+                    scale = (amax / qmax).float()
                     zp = torch.zeros(w.shape[0], dtype=torch.int32, device=w.device)
-                    return torch.fake_quantize_per_channel_affine(w, scale, zp, 0, QMIN, QMAX)
+                    return torch.fake_quantize_per_channel_affine(w, scale, zp, 0, qmin, qmax)
                 amax = float(w.detach().abs().max().clamp_min(1e-8))
-                return torch.fake_quantize_per_tensor_affine(w, amax / 127.0, 0, QMIN, QMAX)
+                return torch.fake_quantize_per_tensor_affine(w, amax / qmax, 0, qmin, qmax)
         return FQ()
 
 
@@ -85,19 +88,20 @@ def _fq_output(fq):
     return hook
 
 
-def attach(net, qat: bool = False):
-    """Add INT8 fake-quant to a copy-able network in place. Returns a handle with .calibrate(X) and .freeze()."""
+def attach(net, qat: bool = False, weight_bits: int = 8):
+    """Add fake-quant (INT8 activations, `weight_bits` weights) to a network in place. Returns a handle with
+    .calibrate(X) and .freeze()."""
     torch = _torch()
     from torch.nn.utils import parametrize
     nn = torch.nn
     acts, hooks = [], []
     for mod in list(net.modules()):
         if isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Linear)):
-            parametrize.register_parametrization(mod, "weight", _WeightFQ(True).module())
+            parametrize.register_parametrization(mod, "weight", _WeightFQ(True, weight_bits).module())
         elif isinstance(mod, (nn.GRU, nn.LSTM, nn.RNN)):
             for name, _ in list(mod.named_parameters(recurse=False)):
                 if name.startswith("weight"):
-                    parametrize.register_parametrization(mod, name, _WeightFQ(False).module())
+                    parametrize.register_parametrization(mod, name, _WeightFQ(False, weight_bits).module())
         if isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Linear, nn.GRU, nn.LSTM, nn.RNN, nn.MultiheadAttention,
                             nn.LayerNorm, nn.BatchNorm1d)):
             fq = _ActFQ()
@@ -132,10 +136,11 @@ def attach(net, qat: bool = False):
     return Handle()
 
 
-def int8_copy(adapter, X_calib: np.ndarray, n: int = 256):
-    """A deep adapter's simulated INT8 twin (PTQ): copy, attach fake-quant, calibrate on up to n examples."""
+def int8_copy(adapter, X_calib: np.ndarray, n: int = 256, weight_bits: int = 8):
+    """A deep adapter's simulated quantized twin (PTQ): copy, attach fake-quant, calibrate on up to n examples.
+    weight_bits=4 gives the research-only INT4-weight twin (SAI deploys INT8 today)."""
     q = copy.deepcopy(adapter)
-    h = attach(q.net)
+    h = attach(q.net, weight_bits=weight_bits)
     h.calibrate(X_calib[:n])
     q.net.eval()
     return q, h

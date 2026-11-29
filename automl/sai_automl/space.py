@@ -63,19 +63,45 @@ class Space:
             for p in self.params:
                 if not self.active(p, cfg, ctx):
                     continue
-                if p.kind in ("categorical", "ordinal"):
-                    cfg[p.name] = p.choices[int(rng.integers(len(p.choices)))]
-                elif p.kind == "int":
-                    if p.log:
-                        cfg[p.name] = int(round(math.exp(rng.uniform(math.log(p.low), math.log(p.high)))))
-                    else:
-                        cfg[p.name] = int(rng.integers(int(p.low), int(p.high) + 1))
-                else:
-                    cfg[p.name] = float(math.exp(rng.uniform(math.log(p.low), math.log(p.high))) if p.log
-                                        else rng.uniform(p.low, p.high))
+                cfg[p.name] = _draw(p, rng)
             if not self.valid(cfg):
                 return cfg
         raise ValueError("could not sample a valid configuration (check forbidden combinations)")
+
+    def mutate(self, cfg: dict, rng: np.random.Generator, ctx: dict | None = None, tries: int = 50) -> dict:
+        """One mutation for regularized evolution (roadmap L1): re-draw one active parameter (a categorical /
+        ordinal choice, or a step of about a quarter of the (log) range for numbers); parameters that become
+        active are drawn fresh, ones that become inactive are dropped."""
+        for _ in range(tries):
+            act = [p for p in self.params if self.active(p, cfg, ctx)]
+            if not act:
+                return dict(cfg)
+            p = act[int(rng.integers(len(act)))]
+            new = dict(cfg)
+            if p.kind in ("categorical", "ordinal"):
+                others = [c for c in p.choices if c != cfg.get(p.name)] or p.choices
+                if p.kind == "ordinal" and cfg.get(p.name) in p.choices:
+                    i = p.choices.index(cfg[p.name])
+                    others = [p.choices[j] for j in (i - 1, i + 1) if 0 <= j < len(p.choices)]
+                new[p.name] = others[int(rng.integers(len(others)))]
+            else:
+                lo, hi = (math.log(p.low), math.log(p.high)) if p.log else (p.low, p.high)
+                x = cfg.get(p.name, p.default if p.default is not None else p.low)
+                x = math.log(x) if p.log else x
+                x = min(hi, max(lo, x + rng.normal(0, (hi - lo) / 4)))
+                x = math.exp(x) if p.log else x
+                new[p.name] = int(round(x)) if p.kind == "int" else float(x)
+            out = {}
+            for q in self.params:                     # re-resolve conditional parameters in declaration order
+                if not self.active(q, out, ctx):
+                    continue
+                if q.name in new:
+                    out[q.name] = new[q.name]
+                else:
+                    out[q.name] = _draw(q, rng)               # a newly active parameter is drawn at random
+            if out != cfg and not self.valid(out):
+                return out
+        return dict(cfg)
 
     def suggest(self, trial, prefix: str, ctx: dict | None = None) -> dict:
         """Optuna define-by-run suggestion; parameter names are prefixed by the candidate id (conditional
@@ -101,6 +127,16 @@ class Space:
     def to_json(self) -> dict:
         return {"version": self.version, "digest": self.digest(), "params": [asdict(p) for p in self.params],
                 "forbidden": self.forbidden}
+
+
+def _draw(p: Param, rng: np.random.Generator):
+    if p.kind in ("categorical", "ordinal"):
+        return p.choices[int(rng.integers(len(p.choices)))]
+    if p.kind == "int":
+        if p.log:
+            return int(round(math.exp(rng.uniform(math.log(p.low), math.log(p.high)))))
+        return int(rng.integers(int(p.low), int(p.high) + 1))
+    return float(math.exp(rng.uniform(math.log(p.low), math.log(p.high))) if p.log else rng.uniform(p.low, p.high))
 
 
 def C(name, choices, default=None, when=None):

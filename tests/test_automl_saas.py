@@ -64,6 +64,18 @@ def test_automl_study_through_the_platform(client):
     p = client.post(f"/api/automl/studies/{j['id']}/project", json={})
     assert p.status_code == 400 and ("ongoing" in p.text or "cannot become" in p.text)
     assert client.get(f"/api/automl/studies/{j['id']}/report").status_code == 200
+    # L5: the platform's physics model is one of the robustness perturbations of the sealed test
+    assert "physics_field_variation" in r["robustness"]["perturbed"]
+    # L3 / L4: explanation and label review on the development predictions; a corrected copy of the dataset
+    assert "Best on development data" in client.get(f"/api/automl/studies/{j['id']}/explain").json()["text"]
+    li = client.get(f"/api/automl/studies/{j['id']}/label-issues").json()
+    assert li["dataset_id"] == ds["id"] and "method" in li
+    meta = client.get(f"/api/datasets/{ds['id']}").json()
+    lab = meta["labels"]
+    cp = client.post(f"/api/datasets/{ds['id']}/relabeled-copy", json={"changes": [{"row": 0, "label": lab[-1]}]}).json()
+    new = client.get(f"/api/datasets/{cp['id']}").json()
+    assert new["parent"] == ds["id"] and new["relabeled"][0]["to"] == lab[-1] and new["n"] == meta["n"]
+    assert client.post(f"/api/datasets/{ds['id']}/relabeled-copy", json={"changes": [{"row": 10 ** 6, "label": lab[0]}]}).status_code == 400
 
 
 def test_ongoing_tasks_and_permissions(client):
@@ -142,3 +154,12 @@ def test_sai_combine_models_a_shared_workspace():
     assert c["ram_bytes"] == 5000 and c["flash_bytes"] == 13000 and c["latency_ms"] == 3.0 and c["params"] == 150
     assert "shared workspace" in c["evidence"]["ram_bytes"]
     assert automl_bridge.SaiProfiler(tempfile.mkdtemp()).combine([a, {**b, "ram_bytes": None}])["ram_bytes"] is None
+
+
+def test_later_options_reach_the_engine():
+    eng = automl_bridge.engine()
+    cfg = eng.validate(automl_bridge.study_config("job_l", {"dataset_id": "x", "advisor": True, "int4": True,
+                                                            "sampler": "evolution", "models": ["nas1d"]},
+                                                  "sequence_classification"))
+    assert cfg["search"]["advisor"] == "heuristic" and cfg["quantization"]["research_bits"] == [4]
+    assert cfg["search"]["sampler"] == "evolution" and cfg["models"] == ["nas1d"]

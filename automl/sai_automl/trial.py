@@ -250,6 +250,10 @@ def run_trial(spec: dict) -> dict:
                     from .adapters.quant import int8_copy
                     qa, _ = int8_copy(ad, Xtr, int(q.get("calibration_examples", 256)))
                     pred_q = qa.predict(Xva, output_kind="auto")
+                pred_q4 = None
+                if do_q and 4 in (q.get("research_bits") or []) and not is_anom:
+                    qa4, _ = int8_copy(ad, Xtr, int(q.get("calibration_examples", 256)), weight_bits=4)
+                    pred_q4 = qa4.predict(Xva, output_kind="auto")
                 if is_anom:
                     Xcal = pipe.transform(cal_part)
                     cal_scores = ad.predict(Xcal)
@@ -269,6 +273,8 @@ def run_trial(spec: dict) -> dict:
                        "fit": info, "time": time.time() - t0}
                 if mq is not None:
                     row["int8_" + primary] = M.value(mq, primary)
+                if pred_q4 is not None:
+                    row["int4_" + primary] = M.value(M.compute(task, ex_va.y, pred_q4, n_classes, rul), primary)
                 mlog.write(json.dumps(row, default=float) + "\n")
                 mlog.flush()
                 fold_rows.append(row)
@@ -297,6 +303,7 @@ def run_trial(spec: dict) -> dict:
         if not vals:
             return {"status": "FAILED", "reason": f"{primary} undefined on every fold", "rungs": rung_values}
         qvals = [r.get("int8_" + primary) for r in fold_rows if r.get("int8_" + primary) is not None]
+        q4 = [r["int4_" + primary] for r in fold_rows if r.get("int4_" + primary) is not None]
         agg = {}
         for k in fold_rows[0]["metrics"]:
             xs = [r["metrics"][k] for r in fold_rows if isinstance(r["metrics"].get(k), (int, float))]
@@ -315,7 +322,7 @@ def run_trial(spec: dict) -> dict:
         sel = p_int8 if use_int8 else p_float
         sd = float(np.std(qvals if use_int8 else vals))
         return {"status": "COMPLETED", "primary": sel, "primary_std": sd, "primary_float": p_float,
-                "primary_int8": p_int8, "metric_basis": "int8 (simulated PTQ" + (" + QAT)" if q.get("mode") == "qat" else ")")
+                "primary_int8": p_int8, "primary_int4": float(np.mean(q4)) if q4 else None, "metric_basis": "int8 (simulated PTQ" + (" + QAT)" if q.get("mode") == "qat" else ")")
                 if use_int8 else "float",
                 "first_fold": fold_rows[0][primary], "metrics": agg, "per_group": pg,
                 "worst_group": M.worst_group(pg, primary, lower) if pg else None, "folds": len(folds),

@@ -1552,7 +1552,9 @@ route(/^\/benchmarks$/, async (el) => {
 const DEPLOY_BADGE = (d) => d && d.sai ? `<span class="badge b-ok" title="SAI ${d.sai === "core" ? "Core" : "front end (XModels)"} compiles it">SAI ${esc(d.sai)}</span>` : `<span class="badge" title="No SAI lowering yet: runs in the engine, not deployable on the MCU (ongoing)">not deployable yet</span>`;
 const ints = (v) => { const a = String(v || "").split(/[ ,;]+/).filter(Boolean).map(Number).filter((x) => Number.isInteger(x) && x > 0); return a.length ? a : null; };
 route(/^\/automl$/, async (el) => {
-  const [cap, dsets, studies, sys] = await Promise.all([api("/api/automl/capabilities"), api("/api/datasets"), api("/api/automl/studies"), system()]);
+  const [cap, dsets, studies, sys, sites, conns] = await Promise.all([api("/api/automl/capabilities"), api("/api/datasets"), api("/api/automl/studies"), system(),
+    api("/api/automl/site-studies").catch(() => []), api("/api/connectors").catch(() => ({ connections: [] }))]);
+  const vpcConns = (conns.connections || []).filter((c) => c.config && c.config.via_worker);
   const seqCands = cap.candidates.filter((c) => c.tasks.some((t) => t.startsWith("sequence")));
   el.innerHTML = `<div class="page-h"><div><h1>AutoML</h1><p class="muted">The AutoML engine (sai_automl ${esc(cap.engine)}) searches model families and hyperparameters on your data with leakage-safe grouped splits, re-evaluates a shortlist across seeds, profiles it with SAI on your boards, and keeps the test set sealed until you freeze a selection.</p></div><a class="btn" href="#/automl/capabilities">Capability matrix</a></div>
     <div class="grid g2"><div class="card"><h2>New study</h2><div class="stack">
@@ -1573,16 +1575,29 @@ route(/^\/automl$/, async (el) => {
         <div class="grid g2"><label class="f">Window lengths to try (samples, up to the stored length)<input id="awin" placeholder="e.g. 128, 192, 256"></label><label class="f">Decimation factors<input id="adec" placeholder="e.g. 1, 2, 4"></label></div>
         <div class="small"><b>After the search</b>: <label><input type="checkbox" id="aens"> ensemble (greedy blend that still fits the board limits)</label> · <label><input type="checkbox" id="adst"> distill the best model into smaller deployable students</label></div>
         <label class="f" style="max-width:340px">Warm start: try this many winning configurations from your organisation's past studies first<input id="aws" type="number" min="0" max="20" value="0"></label>
+        <div class="grid g2"><label class="f">Search strategy<select id="asmp"><option value="tpe">TPE (model-based)</option><option value="random">random</option><option value="evolution">evolution (architecture search: tick nas1d)</option></select></label>
+          <div class="small" style="padding-top:18px"><label><input type="checkbox" id="aadv"> let the advisor propose settings</label> · <label><input type="checkbox" id="ai4"> also report INT4 (research)</label></div></div>
       </div></details>
       <button class="btn primary" id="ago">Start study</button></div></div>
-    <div class="card"><h2>Studies</h2>${studies.length ? `<table class="t"><tbody>${studies.map((j) => `<tr><td><a href="#/automl/${esc(j.id)}"><b>${esc(j.id)}</b></a><div class="small muted">${esc((dsets.find((d) => d.id === j.params.dataset_id) || {}).name || j.params.dataset_id)} · ${esc(j.params.preset)}</div></td><td>${statusBadge(j.status, j.progress)}</td><td class="muted">${ago(j.created)}</td></tr>`).join("")}</tbody></table>` : `<div class="empty small">No studies yet.</div>`}</div></div>`;
+    <div class="card"><h2>Studies</h2>${studies.length ? `<table class="t"><tbody>${studies.map((j) => `<tr><td><a href="#/automl/${esc(j.id)}"><b>${esc(j.id)}</b></a><div class="small muted">${esc((dsets.find((d) => d.id === j.params.dataset_id) || {}).name || j.params.dataset_id)} · ${esc(j.params.preset)}</div></td><td>${statusBadge(j.status, j.progress)}</td><td class="muted">${ago(j.created)}</td></tr>`).join("")}</tbody></table>` : `<div class="empty small">No studies yet.</div>`}</div></div>
+    <div class="card" style="margin-top:16px"><h2>On your site</h2><p class="small muted">The whole study runs on your VPC worker, next to the data: rows, labels and models never reach the platform. The worker sends back metrics, configurations, SAI resources and split hashes only; SAI profiles the architectures here from their description.</p>
+      ${vpcConns.length ? `<div class="grid g3"><label class="f">Connection (through a VPC worker)<select id="sc">${vpcConns.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}</select></label><label class="f">Object (CSV)<input id="sk" placeholder="plant/line7.csv"></label><label class="f">Task<select id="st"><option value="tabular_classification">tabular classification</option><option value="tabular_regression">tabular regression</option><option value="sequence_classification">sequence classification (long format)</option><option value="sequence_regression">sequence regression (long format)</option><option value="anomaly_detection">anomaly detection</option><option value="forecasting">forecasting</option></select></label></div>
+        <div class="grid g3"><label class="f">Target column<input id="stg"></label><label class="f">Entity / machine column<input id="sen"></label><label class="f">Time column<input id="sti"></label></div>
+        <div class="row"><label class="f" style="max-width:160px">Max trials<input id="smt" type="number" value="10"></label><label class="small"><input type="checkbox" id="ssai"> profile with SAI (MD6605)</label><button class="btn primary" id="sgo">Run on site</button><span id="sgoo" class="small"></span></div>`
+        : `<p class="small">Create a connection marked <i>through a VPC worker</i> in <a href="#/data">Data › Cloud &amp; database</a> first.</p>`}
+      ${sites.length ? `<div class="tbl-wrap" style="margin-top:10px"><table class="t"><thead><tr><th>Task</th><th>Status</th><th>Best (development)</th><th>Sealed test</th><th></th></tr></thead><tbody>${sites.map((x) => { const r = x.report; const b = r && r.leaderboard[0]; return `<tr><td><b>${esc(x.id)}</b><div class="small muted">${esc(x.task)}</div></td><td>${statusBadge(x.status)}${x.progress ? `<div class="small muted">${fmt(x.progress.completed)} trials · ${esc(x.progress.last_candidate || "")}</div>` : ""}${x.error ? `<div class="small" style="color:var(--bad)">${esc(x.error)}</div>` : ""}</td><td>${b ? `${esc(b.candidate)} · ${esc(r.primary_metric)} ${fmt(b.primary, 4)}` : ""}</td><td>${r && r.test ? `${esc(r.test.candidate)} · ${fmt(r.test.primary, 4)} on ${fmt(r.test.n)}` : ""}</td><td class="muted small">${ago(x.created)}</td></tr>`; }).join("")}</tbody></table></div>` : ""}</div>`;
   const drawC = () => {
     const dep = $("#adep").checked;
     // on windows, only raw-sequence models deploy: dense models there read Python window features (no MCU extractor yet)
     const seqDeploy = (c) => c.input_kind === "sequence_raw" ? c.deploy : { sai: null };
-    $("#acands").innerHTML = seqCands.map((c) => { const off = c.status !== "supported" || (dep && !seqDeploy(c).sai && c.id !== "dummy"); return `<label class="small" title="${esc(c.reason || c.notes || "")}" style="opacity:${off ? .45 : 1}"><input type="checkbox" data-ac="${esc(c.id)}" ${off ? "disabled" : "checked"}> ${esc(c.id)} ${c.id === "dummy" ? `<span class="badge">baseline</span>` : DEPLOY_BADGE(seqDeploy(c))}${c.status === "blocked" ? ` <span class="badge b-warn">blocked</span>` : ""}</label>`; }).join("");
+    $("#acands").innerHTML = seqCands.map((c) => { const off = c.status !== "supported" || (dep && !seqDeploy(c).sai && c.id !== "dummy"); return `<label class="small" title="${esc(c.reason || c.notes || "")}" style="opacity:${off ? .45 : 1}"><input type="checkbox" data-ac="${esc(c.id)}" ${off ? "disabled" : (c.opt_in || c.foundation) ? "" : "checked"}> ${esc(c.id)}${c.opt_in ? ` <span class="badge b-info">architecture search</span>` : ""} ${c.id === "dummy" ? `<span class="badge">baseline</span>` : DEPLOY_BADGE(seqDeploy(c))}${c.status === "blocked" ? ` <span class="badge b-warn">blocked</span>` : ""}</label>`; }).join("");
   };
   $("#adep").onchange = drawC; drawC();
+  if ($("#sgo")) $("#sgo").onclick = () => busy($("#sgo"), "Queuing…", async () => {
+    const t = await api("/api/automl/site-studies", { json: { connection_id: $("#sc").value, key: $("#sk").value.trim(), task: $("#st").value, target: $("#stg").value.trim(),
+      entity: $("#sen").value.trim() || null, time: $("#sti").value.trim() || null, max_trials: +$("#smt").value || null, targets: $("#ssai").checked ? ["md6605"] : [] } });
+    $("#sgoo").textContent = `${t.id} queued: your worker picks it up`;
+  });
   $("#ago").onclick = () => busy($("#ago"), "Starting…", async () => {
     const cons = { max_ram_bytes: +$("#acr").value || null, max_flash_bytes: +$("#acf").value || null, max_latency_ms: +$("#acl").value || null };
     const j = await api("/api/automl/studies", { json: { dataset_id: $("#ad").value, preset: $("#ap").value, deployable_only: $("#adep").checked,
@@ -1591,6 +1606,7 @@ route(/^\/automl$/, async (el) => {
       objectives: $$("[data-ao]").filter((x) => x.checked).map((x) => x.dataset.ao), pick: $("#apick").value, quantization: $("#aq").value,
       scheduler: $("#asch").value || null, anomaly_far: +$("#afar").value || 0.01,
       ensemble: $("#aens").checked, distill: $("#adst").checked, warm_start: +$("#aws").value || 0,
+      sampler: $("#asmp").value, advisor: $("#aadv").checked, int4: $("#ai4").checked,
       front_end: { window: ints($("#awin").value), decimate: ints($("#adec").value) } } });
     location.hash = `#/automl/${j.id}`;
   });
@@ -1619,6 +1635,13 @@ function calCard(c) {
   if (c.method === "conformal_quantile") return `<p class="small">Alarm threshold <b>${fmt(c.threshold, 5)}</b>${c.threshold_int8 != null ? ` (INT8: ${fmt(c.threshold_int8, 5)})` : ""} for a false-alarm rate of ${c.far_target} per window, from ${c.n_normal} held-out normal windows${c.note ? `. <span class="badge b-warn">${esc(c.note)}</span>` : "."}</p>`;
   return "";
 }
+function robCard(rb, prim) {
+  const rows = Object.entries(rb.perturbed || {});
+  if (!rows.length) return "";
+  return `<details style="margin-top:6px"><summary class="small"><b>Robustness</b> (${rows.length} field perturbations of the test inputs)</summary><table class="t" style="margin-top:6px"><thead><tr><th>Perturbation</th><th class="n">${esc(prim)}</th><th class="n">change</th></tr></thead><tbody>
+    <tr><td>clean</td><td class="n">${fmt(rb.clean, 4)}</td><td></td></tr>
+    ${rows.map(([k, v]) => { const d = (rb.delta || {})[k]; return `<tr><td>${esc(k.replaceAll("_", " "))}</td><td class="n">${typeof v === "number" ? fmt(v, 4) : `<span class="small muted">${esc(String(v))}</span>`}</td><td class="n">${d != null ? `<span class="badge ${Math.abs(d) > 0.1 ? "b-bad" : Math.abs(d) > 0.03 ? "b-warn" : "b-ok"}">${d > 0 ? "+" : ""}${fmt(d, 3)}</span>` : ""}</td></tr>`; }).join("")}</tbody></table></details>`;
+}
 function testCard(t, prim) {
   const m = t.metrics || {};
   const fah = m.false_alarms_per_hour;
@@ -1626,6 +1649,7 @@ function testCard(t, prim) {
   return `<div class="callout ok" style="margin-top:10px">Sealed test (${esc(t.metric_basis || "float")}): ${esc(prim)} <b>${fmt(t.primary, 4)}</b> on ${fmt(t.n)} windows · generalization gap ${fmt(t.generalization_gap, 4)}${t.worst_group != null ? ` · worst group ${fmt(t.worst_group, 4)}` : ""}${t.bootstrap_by_group && t.bootstrap_by_group.mean != null ? ` · group bootstrap ${fmt(t.bootstrap_by_group["p2.5"], 3)}–${fmt(t.bootstrap_by_group["p97.5"], 3)}` : ""}${ev}
     ${t.primary_float != null && t.int8 ? `<div class="small">float ${fmt(t.primary_float, 4)} vs simulated INT8 ${fmt(t.primary, 4)}</div>` : ""}
     ${t.calibration ? `<div class="small">ECE ${fmt(t.calibration.ece_raw, 3)} → ${fmt(t.calibration.ece_calibrated, 3)} with temperature ${fmt(t.calibration.temperature, 3)}</div>` : ""}
+    ${t.robustness ? robCard(t.robustness, prim) : ""}
     ${t.intervals ? `<div class="small">Interval coverage (target ${pct(t.intervals.target_coverage)}): static ${pct(t.intervals.static_coverage)}, adaptive ${pct(t.intervals.adaptive_coverage)}</div>` : ""}</div>`;
 }
 route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
@@ -1643,6 +1667,8 @@ route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
       ${d.leaderboard && d.leaderboard.length ? `<div class="card" style="margin-top:16px"><div class="row"><h2 style="margin:0">Leaderboard (development, mean over folds × seeds)</h2><span class="spacer"></span>${!st.frozen && j.status === "succeeded" ? `<button class="btn primary" id="afz">Freeze the best feasible</button>` : ""}</div>
         <div class="tbl-wrap"><table class="t"><thead><tr><th>#</th><th>Candidate</th><th class="n">${esc(prim)}</th><th class="n">worst group</th><th>Feasible</th><th>SAI resources</th><th>Config</th></tr></thead><tbody>
         ${d.leaderboard.map((r) => `<tr class="${d.selection_manifest && d.selection_manifest.trial === r.trial ? "rec" : ""}"><td>${r.rank}</td><td><b>${esc(r.candidate)}</b> ${DEPLOY_BADGE(r.deploy)}${r.pareto ? ` <span class="badge b-info">Pareto</span>` : ""}${r.pick ? ` <span class="badge b-acc">pick</span>` : ""}${r.teacher ? ` <span class="badge b-info" title="knowledge distillation">student of ${esc(r.teacher.candidate)}</span>` : ""}${r.members ? `<div class="small">${r.members.map((m) => `${esc(m.candidate)} ×${m.weight}`).join(" + ")}</div>` : ""}<div class="small muted">trial ${r.trial} · ${esc(r.stage)}${r.config && r.config.window ? ` · window ${r.config.window}` : ""}${r.config && r.config.decimate > 1 ? ` ÷${r.config.decimate}` : ""}</div></td><td class="n">${fmt(r.primary, 4)} <span class="small muted">± ${fmt(r.primary_std, 3)}</span><div class="small muted">${esc(r.metric_basis || "float")}${r.primary_int8 != null ? ` · float ${fmt(r.primary_float, 4)}` : ""}</div></td><td class="n">${fmt(r.worst_group, 4)}</td><td>${r.feasible ? `<span class="badge b-ok">yes</span>` : `<span class="badge b-bad" title="${esc(r.violations.join("; "))}">no</span>`}</td><td>${res(r)}</td><td class="small mono" style="word-break:break-all;max-width:320px">${r.members ? `members: trials ${r.members.map((m) => m.trial).join(", ")}` : esc(JSON.stringify(r.config))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
+      ${d.advisor && ((d.advisor.notes || []).length || Object.keys(d.advisor.accepted || {}).length || (d.advisor.rejected || []).length) ? `<div class="card" style="margin-top:16px"><h2>Advisor</h2>${(d.advisor.notes || []).map((n) => `<p class="small">• ${esc(n)}</p>`).join("")}<p class="small">Applied: ${Object.keys(d.advisor.accepted || {}).length ? Object.entries(d.advisor.accepted).map(([k, v]) => `<code>${esc(k)} = ${esc(JSON.stringify(v))}</code>`).join(" ") : "nothing"}${(d.advisor.rejected || []).length ? ` · rejected: ${esc(d.advisor.rejected.join("; "))}` : ""}</p></div>` : ""}
+      ${d.leaderboard && d.leaderboard.length && j.status === "succeeded" ? `<div class="card" style="margin-top:16px"><div class="row"><h2 style="margin:0">Review</h2><span class="spacer"></span><button class="btn sm" id="axp">Explain the results</button><button class="btn sm" id="ali">Find suspicious labels</button></div><div id="axpo" class="small" style="margin-top:8px"></div><div id="alio"></div></div>` : ""}
       ${paretoCard(d, prim)}
       ${d.selection_manifest ? `<div class="card" style="margin-top:16px"><h2>Frozen selection</h2>${calCard(d.selection_manifest.calibration)}<p class="small">Trial ${d.selection_manifest.trial}: <b>${esc(d.selection_manifest.candidate)}</b> · development ${esc(prim)} ${fmt(d.selection_manifest.dev_primary, 4)} · refit on all development data (${esc(JSON.stringify(d.selection_manifest.refit))})</p>
         <div class="row">${d.final_test_metrics ? "" : `<button class="btn primary" id="aev">Open the sealed test (once)</button>`}${d.selection_manifest.ensemble ? (d.selection_manifest.deploy.sai ? d.selection_manifest.ensemble.members.map((m, i) => `<button class="btn" data-mem="${i}">Build ${esc(m.candidate)} with SAI</button>`).join("") + `<span class="small muted">one project per member, then a multi-model package puts them on one board</span>` : `<span class="small muted">A member has no SAI lowering yet: the ensemble exports natively.</span>`) : d.selection_manifest.deploy.sai ? `<button class="btn" id="aprj">Build it with SAI (new project)</button>` : `<span class="small muted">This family has no SAI lowering yet (ongoing): it cannot become an MCU project.</span>`}</div>
@@ -1652,11 +1678,28 @@ route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
     if ($("#afz")) $("#afz").onclick = () => busy($("#afz"), "Refitting…", async () => { await api(`/api/automl/studies/${jid}/freeze`, { json: {} }); draw(); });
     if ($("#aev")) $("#aev").onclick = () => { if (!confirm("Open the sealed test set? It can be used once; later changes need a new study.")) return; busy($("#aev"), "Evaluating…", async () => { await api(`/api/automl/studies/${jid}/evaluate`, { method: "POST" }); draw(); }); };
     if ($("#aprj")) $("#aprj").onclick = () => busy($("#aprj"), "Creating…", async () => { const r = await api(`/api/automl/studies/${jid}/project`, { json: {} }); location.hash = `#/job/${r.job.id}`; });
+    if ($("#axp")) $("#axp").onclick = () => busy($("#axp"), "…", async () => { $("#axpo").textContent = (await api(`/api/automl/studies/${jid}/explain`)).text; });
+    if ($("#ali")) $("#ali").onclick = () => busy($("#ali"), "Checking…", async () => {
+      const r = await api(`/api/automl/studies/${jid}/label-issues`);
+      if (!r.issues.length) { $("#alio").innerHTML = `<p class="small muted">${esc(r.note || "No suspicious label found in the out-of-fold predictions.")}</p>`; return; }
+      $("#alio").innerHTML = `<p class="small">${fmt(r.n_flagged)} of ${fmt(r.n_examples)} development windows look mislabelled (${esc(r.method)}). Tick the ones to correct; a <b>new dataset</b> is created (the original stays, studies keep their hashes).</p>
+        <div class="tbl-wrap"><table class="t"><thead><tr><th></th><th class="n">Window</th><th>Group</th><th>Labelled</th><th>Model says</th><th class="n">confidence in label</th></tr></thead><tbody>${r.issues.map((x) => `<tr><td>${x.row != null && x.suggested ? `<input type="checkbox" data-fix="${x.row}" data-lab="${esc(x.suggested)}">` : ""}</td><td class="n">${x.row ?? esc(x.id)}</td><td>${esc(x.group ?? "")}</td><td>${esc(x.given)}</td><td><b>${esc(x.suggested ?? fmt(x.predicted, 4))}</b></td><td class="n">${x.self_confidence != null ? pct(x.self_confidence) : fmt(x.robust_z, 2) + " z"}</td></tr>`).join("")}</tbody></table></div>
+        <button class="btn" id="afix" style="margin-top:8px">Create a corrected copy of the dataset</button> <span id="afixo" class="small"></span>`;
+      $("#afix").onclick = () => busy($("#afix"), "Creating…", async () => {
+        const ch = $$("[data-fix]").filter((x) => x.checked).map((x) => ({ row: +x.dataset.fix, label: x.dataset.lab }));
+        if (!ch.length) { $("#afixo").textContent = "tick at least one window"; return; }
+        const o = await api(`/api/datasets/${r.dataset_id}/relabeled-copy`, { json: { changes: ch } });
+        $("#afixo").innerHTML = `<a href="#/data/${esc(o.id)}">${esc(o.name)}</a>: ${o.changes} label(s) changed`;
+      });
+    });
     $$("[data-mem]").forEach((b) => { b.onclick = () => busy(b, "Creating…", async () => { const r = await api(`/api/automl/studies/${jid}/project`, { json: { member: +b.dataset.mem } }); location.hash = `#/job/${r.job.id}`; }); });
-    if (["succeeded", "failed", "cancelled"].includes(j.status)) clearInterval(timer);
+    done = ["succeeded", "failed", "cancelled"].includes(j.status);
+    if (done) clearInterval(timer);
   };
+  let done = false;
   await draw();
-  timer = setInterval(() => draw().catch(() => {}), 3000); onLeave(() => clearInterval(timer));
+  if (!done) timer = setInterval(() => draw().catch(() => {}), 3000);       // a finished study is not re-rendered
+  onLeave(() => clearInterval(timer));
 });
 
 /* ------------------------------------------------------------------------------------------------ system */

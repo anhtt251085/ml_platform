@@ -103,3 +103,37 @@ class HostProfiler:
 
 
 register("host", HostProfiler())
+
+
+class HTTPProfiler:
+    """A profiler served elsewhere (roadmap L2: a search on the data owner's site asks the platform to profile).
+    POSTs {candidate, config, input_spec, targets} as JSON with a bearer token; the answer is the report map.
+    Only the architecture description travels: no data. Failures report every target as unknown."""
+
+    def __init__(self, url: str, token: str | None = None, name: str = "remote", timeout: float = 300):
+        self.url, self.token, self.name, self.timeout = url, token, name, timeout
+
+    def evaluate(self, candidate_id, config, input_spec, targets):
+        import json
+        import urllib.request
+        spec = dict(input_spec or {})
+        if "features" in spec:                                  # no column names: anonymous placeholders
+            spec["features"] = [f"f{i}" for i in range(len(spec["features"]))]
+        body = json.dumps({"candidate": candidate_id, "config": config, "input_spec": spec,
+                           "targets": targets}, default=str).encode()
+        req = urllib.request.Request(self.url, data=body, method="POST", headers={
+            "Content-Type": "application/json", **({"Authorization": f"Bearer {self.token}"} if self.token else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return json.loads(r.read())
+        except Exception as e:              # noqa: BLE001 - unknown never passes a hard limit
+            return {t: {"status": "unknown", "reason": f"remote profiler: {type(e).__name__}: {e}"[:200]}
+                    for t in (targets or ["remote"])}
+
+    def combine(self, reports):
+        out = {"evidence": {}}
+        for k, f in (("ram_bytes", max), ("flash_bytes", sum), ("latency_ms", sum), ("params", sum)):
+            v = [r.get(k) for r in reports]
+            out[k] = None if any(x is None for x in v) else f(v)
+        out["evidence"] = {"ram_bytes": "max of members (shared workspace, estimate)", "flash_bytes": "sum of members"}
+        return out

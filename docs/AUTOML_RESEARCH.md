@@ -106,6 +106,15 @@ Status (engine 0.3.0): X1-X7 are built, and the engine is target-agnostic: plugi
 
 ### Later / watch
 
+Status (engine 0.4.0): built as follows.
+
+- **L1 NAS:** `nas1d` (1-5 conv blocks with per-block width, kernel, dilation and pooling) uses SAI Core operators only and is mapped to the platform's architecture spec. It is searched by regularized evolution (aging population, tournament, one mutation per child) with train-short fidelity; each sample is pre-screened with SAI before training. It is opt-in and never part of `models: auto`.
+- **L2 on-site search:** the VPC worker runs whole studies next to the data. Only the allow-listed `sai_automl.site.share()` report comes back; SAI profiles architectures on the platform from their description alone.
+- **L3 advisor:** rule-based by default; any LLM can plug in through `LLMAdvisor(complete)`, with an optional Claude completer. Its proposals are scoped (models / search / selection only), validated and recorded. It sees meta-features only, never data or the test set. The platform registers no LLM advisor (customer metadata stays in-house unless a host opts in).
+- **L4 data-centric loop:** confident learning on out-of-fold predictions, uncertainty ranking for labelling, and a corrected dataset copy on the platform (the original stays, so study hashes hold).
+- **L5 robustness suite:** noise, gain / offset drift, a dead channel, speed change, the platform's physics model and host-registered perturbations, all run in the single opening of the sealed test.
+- **L6 INT4:** simulated INT4-weight metrics reported next to INT8 and never selected on, since SAI deploys INT8.
+
 | # | Feature | Notes |
 |---|---|---|
 | L1 | **Discrete NAS over SAI-compatible operators** (regularized evolution with SAI static cost; train-short fidelity rather than zero-cost proxies) | [1-5]; zero-cost proxies degrade on <100 KB models [3] |

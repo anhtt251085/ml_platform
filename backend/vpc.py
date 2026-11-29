@@ -22,7 +22,7 @@ from . import db
 
 LEASE_S = 300
 WAIT_S = 20.0               # how long an API call waits for the worker before answering 202 (pending)
-KINDS = ("browse", "test", "import")
+KINDS = ("browse", "test", "import", "automl")   # automl: a whole AutoML study on the customer's site (L2)
 
 
 def _th(token: str) -> str:
@@ -109,6 +109,22 @@ def finish(tid: str, ok: bool, result: dict | None = None, error: str | None = N
         c.execute("UPDATE vpc_tasks SET status=?, result=?, error=?, updated=? WHERE id=?",
                   ("succeeded" if ok else "failed", json.dumps(result) if result is not None else None,
                    (error or "")[:1000] or None, db.now(), tid))
+
+
+def progress(tid: str, info: dict):
+    """A long task's heartbeat: renews the lease and records progress (counts only)."""
+    with db.conn() as c:
+        c.execute("UPDATE vpc_tasks SET updated=?, result=? WHERE id=? AND status='running'",
+                  (db.now(), json.dumps({"progress": info})[:4000], tid))
+
+
+def list_kind(org_id: str | None, kind: str, limit: int = 50) -> list[dict]:
+    q, a = "SELECT id FROM vpc_tasks WHERE kind=?", [kind]
+    if org_id:
+        q, a = q + " AND org_id=?", a + [org_id]
+    with db.conn() as c:
+        ids = [r[0] for r in c.execute(q + " ORDER BY created DESC LIMIT ?", (*a, limit))]
+    return [get(i) for i in ids]
 
 
 def wait(tid: str, timeout: float = 20.0) -> dict:

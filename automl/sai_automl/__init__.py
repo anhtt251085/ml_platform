@@ -8,7 +8,7 @@ Python API (mirrors the CLI):
 
 Heavy libraries (scikit-learn, PyTorch, Optuna, boosting) are imported only inside adapters and trials."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 def validate(cfg: dict) -> dict:

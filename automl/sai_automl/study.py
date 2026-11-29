@@ -43,7 +43,7 @@ from .trial import asha_rungs, load_subset, make_adapter, quantizable, run_trial
 
 STATES = ("CREATED", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED")
 TRIAL_STATES = ("QUEUED", "RUNNING", "PRUNED", "COMPLETED", "FAILED", "SKIPPED", "CANCELLED")
-SEARCH_STAGES = ("defaults", "warmstart", "random", "tpe", "thaw")
+SEARCH_STAGES = ("defaults", "warmstart", "random", "tpe", "thaw", "evolution")
 LEADER_STAGES = ("shortlist", "distill", "ensemble")
 EPOCHS = {"smoke": 12, "standard": 40, "thorough": 80, "research": 60}
 
@@ -213,6 +213,19 @@ class Study:
             sp = forecasting.plan(ds, cfg)
         else:
             sp = protocol.plan(ds, cfg["protocol"], man)
+        advice = None
+        if cfg["search"].get("advisor"):          # L3: assistive proposal, validated, recorded; never sees the test
+            from . import advisor as AD
+            runnable = [c.id for c in registry.CANDIDATES if cfg["task"] in c.tasks and not c.available()]
+            cc = np.bincount(np.asarray(ds.target, np.int64)).tolist() if ds.classes else None
+            b = AD.brief(cfg, ds.manifest, ds.windows.shape if ds.windows is not None else None, runnable, cc)
+            adv = AD.get(cfg["search"]["advisor"])
+            try:
+                prop = adv.propose(b)
+            except Exception as e:                # noqa: BLE001 - an advisor failure never blocks the study
+                prop = {"changes": {}, "notes": [f"advisor failed: {type(e).__name__}: {e}"[:300]]}
+            cfg, rec = AD.apply(cfg, prop, runnable)
+            advice = {"advisor": cfg["search"]["advisor"], "brief": b, "proposal": prop, **rec}
         sdir.mkdir(parents=True, exist_ok=True)
         tmp = sdir / ".creating"
         tmp.write_text("1")
@@ -228,6 +241,8 @@ class Study:
         (sdir / "search_space.json").write_text(json.dumps(
             {c.id: c.space.to_json() for c in registry.CANDIDATES}, indent=1, default=str))
         (sdir / "study.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+        if advice is not None:
+            (sdir / "advisor.json").write_text(json.dumps(advice, indent=1, default=str))
         st = cls(sdir)
         st.store.set("config_digest", digest)
         st.store.set("state", "CREATED")
@@ -253,7 +268,8 @@ class Study:
         kind = meta["kind"] if meta["kind"] in ("tabular", "series") else "sequence"
         from . import plugins
         plugins.register_config_models(self.cfg)
-        ids = [c.id for c in registry.CANDIDATES if not c.foundation] if self.cfg["models"] == "auto" else \
+        ids = [c.id for c in registry.CANDIDATES if not c.foundation and not c.opt_in] \
+            if self.cfg["models"] == "auto" else \
             [m["id"] if isinstance(m, dict) else m for m in self.cfg["models"]]
         prof_name = self.cfg["deployment"].get("profiler")
         prof = profiler.get(prof_name) if prof_name else None
@@ -514,7 +530,9 @@ class Study:
                     break
                 if s["sampler"] == "defaults":
                     break
-                if tpe is None or n_random < s["startup_random_trials"]:
+                evo = s["sampler"] == "evolution"
+                if (tpe is None and not evo) or n_random < s["startup_random_trials"] \
+                        or (evo and not self._population(run_c)):
                     tried = {(t["candidate"], json.dumps(t["config"], sort_keys=True)) for t in self.store.trials()}
                     for _attempt in range(20):            # never re-run an identical configuration
                         c = run_c[int(rng.integers(len(run_c)))]
@@ -528,6 +546,26 @@ class Study:
                         continue
                     stage, ot = "random", None
                     n_random += 1
+                    if not screen(stage, c, cfg)[0]:
+                        continue
+                elif evo:                          # L1: regularized evolution (aging population, tournament)
+                    ev = s["evolution"]
+                    pop = self._population(run_c)[-int(ev["population"]):]
+                    pick = rng.choice(len(pop), min(int(ev["tournament"]), len(pop)), replace=False)
+                    parent = pop[int(pick[0])]
+                    for j in pick[1:]:
+                        if self._better(pop[int(j)]["result"]["primary"], parent["result"]["primary"]):
+                            parent = pop[int(j)]
+                    c = registry.get(parent["candidate"])
+                    tried = {(t["candidate"], json.dumps(t["config"], sort_keys=True)) for t in self.store.trials()}
+                    for _attempt in range(20):
+                        cfg = self.space(c).mutate(parent["config"], rng, ctx)
+                        if (c.id, json.dumps(cfg, sort_keys=True)) not in tried:
+                            break
+                    else:
+                        n_screened[0] += 1
+                        continue
+                    stage, ot = "evolution", {"parent": parent["id"]}
                     if not screen(stage, c, cfg)[0]:
                         continue
                 else:
@@ -553,6 +591,8 @@ class Study:
                         continue
                     tr.set_user_attr("constraint", [0.0])
                 fid, ext = 1.0, None
+                if s["sampler"] == "evolution" and stage in ("random", "evolution"):
+                    fid = float(s["evolution"]["fidelity"])      # train-short fidelity, the same for every member
                 if s["scheduler"] == "freeze_thaw" and c.adapter == "deep":
                     fid = min(1.0, s["freeze_thaw"]["probe_epochs"] / EPOCHS.get(s["preset"], 30))
                     ext = {"probe": True} if fid < 1.0 else None
@@ -613,6 +653,12 @@ class Study:
         return None
 
     # -- freeze-thaw (X3) ------------------------------------------------------------------------------------------
+    def _population(self, run_c) -> list:
+        """Evolution population: completed random / evolution trials of runnable candidates, oldest first."""
+        ids = {c.id for c in run_c}
+        return [t for t in self.store.trials() if t["stage"] in ("random", "evolution") and t["status"] == "COMPLETED"
+                and t["candidate"] in ids and t["result"].get("primary") is not None]
+
     def _thaw(self, ex, seed0, ok_fn, force_min: int = 0):
         from . import freeze_thaw
         s = self.cfg["search"]
@@ -745,6 +791,15 @@ class Study:
                "history": out["history"], "n_examples": len(ids),
                "cost": {"wall_s": sum(((lb[m].get("cost") or {}).get("wall_s") or 0) for m in w)}}
         self.store.update(tid, result=res, resources=E.combine([res_by[m] for m in w], prof), finished=time.time())
+
+    def explain(self, advisor: str | None = None) -> str:
+        """A plain-language reading of the development results (never the sealed test) by an advisor."""
+        from . import advisor as AD
+        lb = self.leaderboard()
+        s = {"task": self.cfg["task"], "primary_metric": self.primary, "skipped": self.status()["skipped"],
+             "leaderboard": [{k: r.get(k) for k in ("candidate", "primary", "primary_std", "worst_group", "feasible",
+                                                    "violations", "metric_basis", "stage")} for r in lb[:8]]}
+        return AD.get(advisor or self.cfg["search"].get("advisor") or "heuristic").explain(s)
 
     # -- portfolio (X6) --------------------------------------------------------------------------------------------
     def portfolio_path(self) -> Path:
@@ -929,6 +984,7 @@ class Study:
             rows.append({"trial": t["id"], "candidate": t["candidate"], "config": t["config"], "stage": t["stage"],
                          "primary": r["primary"], "primary_std": r["primary_std"], "worst_group": r.get("worst_group"),
                          "primary_float": r.get("primary_float"), "primary_int8": r.get("primary_int8"),
+                         "primary_int4": r.get("primary_int4"),
                          "metric_basis": r.get("metric_basis", "float"),
                          "seeds": r["seeds"], "folds": r["folds"], "cost": r.get("cost"), "feasible": ok,
                          "violations": viol, "resources": t["resources"],
@@ -1327,6 +1383,20 @@ class Study:
             elif not ds.classification and cal.get("q") is not None:
                 extra["intervals"] = CAL.evaluate_intervals(ex.y, base, cal, ex.groups, ex.times)
         prim = M.value(extra["int8"], self.primary) if use_q else M.value(m, self.primary)
+        rb = self.cfg.get("robustness") or {}
+        if rb.get("enabled", True) and len(ex):    # L5: shift tests in this same (single) opening
+            from . import robustness as RB
+            names = rb.get("perturbations") or (RB.DEFAULT + RB.registered())
+            if task == "anomaly_detection":
+                sc = lambda p: M.value(M.anomaly(ex.y, p, cal.get("threshold", float("inf")), **kw), self.primary)  # noqa: E731
+            else:
+                sc = lambda p: M.value(M.compute(task, ex.y, p, n_cls, rul), self.primary)                      # noqa: E731
+            rr = RB.run(ex, lambda e: ad.predict(pipe.transform(e), output_kind="auto"), sc, names,
+                        int(self.cfg["protocol"]["seeds"][0]))
+            base = M.value(m, self.primary)
+            extra["robustness"] = {"basis": "float", "clean": base, "perturbed": rr,
+                                   "delta": {k: (v - base) if isinstance(v, (int, float)) and base is not None else None
+                                             for k, v in rr.items()}}
         res = {"opened_at": time.time(), "selection": man["trial"], "candidate": man["candidate"], "n": len(ex),
                "metrics": m, "primary": prim, "metric_basis": "int8 (simulated)" if use_q else "float",
                "primary_float": M.value(m, self.primary), "dev_primary": man["dev_primary"],
