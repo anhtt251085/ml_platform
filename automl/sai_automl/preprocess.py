@@ -57,6 +57,12 @@ def build(ds: Dataset, rows: np.ndarray, cfg: dict, trial_cfg: dict | None = Non
         return Examples(num, ds.target[rows], np.array([f"r{i}" for i in rows], dtype=object), g,
                         ds.weight[rows] if ds.weight is not None else None, cat,
                         ds.time[rows] if ds.time is not None else None)
+    if ds.kind == "image":                     # frames / spectrograms: no windowing, ids are dataset rows
+        src = getattr(ds, "source_rows", None)
+        g = ds.entity[rows] if ds.entity is not None else None
+        return Examples(ds.windows[rows].astype(np.float32), ds.target[rows],
+                        np.array([f"w{i}" for i in (src[rows] if src is not None else rows)], dtype=object), g,
+                        times=(src[rows] if src is not None else rows).astype(np.float64))
     if ds.kind == "sequence_windows":
         g = ds.entity[rows] if ds.entity is not None else None
         X = ds.windows[rows].astype(np.float32)
@@ -120,6 +126,21 @@ def window_features(X: np.ndarray, bands: int = 4) -> tuple[np.ndarray, list[str
 
 
 # ---- fold-local pipeline ----------------------------------------------------------------------------------------
+def image_features(X: np.ndarray, grid: int = 4) -> np.ndarray:
+    """Per channel: mean, std, min, max, gradient energy and a grid x grid block-average map (classical models and
+    anomaly baselines on frames)."""
+    X = np.asarray(X, np.float64)
+    N, C, H, W = X.shape
+    out = [X.mean((2, 3)), X.std((2, 3)), X.min((2, 3)), X.max((2, 3)),
+           np.abs(np.diff(X, axis=2)).mean((2, 3)) + np.abs(np.diff(X, axis=3)).mean((2, 3))]
+    gh, gw = min(grid, H), min(grid, W)
+    hb, wb = np.linspace(0, H, gh + 1).astype(int), np.linspace(0, W, gw + 1).astype(int)
+    for i in range(gh):
+        for j in range(gw):
+            out.append(X[:, :, hb[i]:hb[i + 1], wb[j]:wb[j + 1]].mean((2, 3)))
+    return np.concatenate(out, 1)
+
+
 class Pipeline:
     """fit(train examples) -> state; transform(examples) -> model input. `view` = 'table' (classical models: the
     tabular matrix, or window features for sequences) or 'sequence' (deep sequence models: [N, C, T])."""
@@ -130,9 +151,17 @@ class Pipeline:
         self.state: dict = {}
 
     def _table(self, ex: Examples) -> np.ndarray:
+        if ex.X.ndim == 4:
+            return image_features(ex.X)
         return window_features(ex.X, self.bands)[0] if ex.X.ndim == 3 else ex.X
 
     def fit(self, ex: Examples) -> "Pipeline":
+        if self.view == "image":
+            if ex.X.ndim != 4:
+                raise ValueError("image models need [N, C, H, W] examples")
+            m, s = ex.X.mean(axis=(0, 2, 3)), ex.X.std(axis=(0, 2, 3))
+            self.state = {"mean": m.tolist(), "std": np.where(s < 1e-8, 1.0, s).tolist()}
+            return self
         if self.view == "sequence":
             if ex.X.ndim != 3:
                 raise ValueError("sequence models need sequence examples")
@@ -155,6 +184,10 @@ class Pipeline:
 
     def transform(self, ex: Examples) -> np.ndarray:
         st = self.state
+        if self.view == "image":
+            m = np.asarray(st["mean"], np.float32)[None, :, None, None]
+            s = np.asarray(st["std"], np.float32)[None, :, None, None]
+            return ((ex.X - m) / s).astype(np.float32)
         if self.view == "sequence":
             m = np.asarray(st["mean"], np.float32)[None, :, None]
             s = np.asarray(st["std"], np.float32)[None, :, None]

@@ -224,6 +224,11 @@ def _from_handle(task: str, h: dict) -> Dataset:
     groups = np.array([str(g) for g in h["groups"]], dtype=object) if "groups" in h else None
     if X.ndim == 4 and X.shape[2] == 1:
         X = X[:, :, 0, :]
+    if X.ndim == 4:                                    # frames / spectrograms [N, C, H, W]
+        if task not in ("image_classification", "anomaly_detection"):
+            raise DataError("2-D inputs [N, C, H, W] need task image_classification or anomaly_detection")
+        names = [str(n) for n in h["feature_names"]] if "feature_names" in h else [f"ch{i}" for i in range(X.shape[1])]
+        return Dataset("image", task, names, yy, windows=X, entity=groups, classes=classes)
     if X.ndim == 3:
         if not (task.startswith("sequence") or task == "anomaly_detection"):
             raise DataError("3-D windows need a sequence task")
@@ -297,7 +302,7 @@ def quality(ds: Dataset) -> list[dict]:
                 add("irregular_spacing", "warning", f"series {e} is not evenly spaced (models assume a fixed step)")
                 break
         return out
-    if ds.kind == "sequence_windows":
+    if ds.kind in ("sequence_windows", "image"):
         X = ds.windows
         if not np.isfinite(X).all():
             add("missing_values", "error", "windows contain NaN / inf: clean or impute before windowing")

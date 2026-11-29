@@ -74,6 +74,8 @@ class HostProfiler:
         from . import registry
         c = registry.get(candidate_id)
         C, T = int(input_spec.get("channels") or 1), int(input_spec.get("window") or 1)
+        if input_spec.get("height"):
+            T = [int(input_spec["height"]), int(input_spec["width"])]
         if c.adapter == "anomaly_ae":
             from .adapters.anomaly import build_ae
             net = build_ae(C, T, config)
@@ -81,7 +83,7 @@ class HostProfiler:
             from .adapters.deep import build_net
             net = build_net(c.family, C, T, int(input_spec.get("n_out") or 1), config, True)
         net.eval()
-        x = torch.zeros(1, C, T)
+        x = torch.zeros(1, C, *(T if isinstance(T, list) else [T]))
         times = []
         with torch.no_grad():
             for i in range(12):

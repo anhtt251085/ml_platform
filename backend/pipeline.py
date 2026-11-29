@@ -396,6 +396,10 @@ def run_train(ctx: Ctx, p: dict):
 
     # 2 train ----------------------------------------------------------------------------------------------------
     ctx.stage("train")
+    kd = None
+    if p.get("distill") and task in ("classification", "regression"):
+        from .automl_bridge import fit_teacher
+        kd = fit_teacher(p["distill"], X, y, idx["train"], labels, task, int(tcfg["seed"]), ctx.log)
     variants = []
     custom = p.get("custom_variants") or {}
     from . import seqfront
@@ -437,7 +441,7 @@ def run_train(ctx: Ctx, p: dict):
                                       cfg=run_cfg, metric=lambda d, s=series: ctx.metric(s, d),
                                       augment=pcfg["augment"], class_weights=pcfg["class_weights"],
                                       progress=lambda f, si=si: ctx.progress_within("train", (si + f) / len(sizes)),
-                                      y_stats=y_stats, net=init, **kw)
+                                      y_stats=y_stats, net=init, kd=kd, **kw)
             if len(lrs) > 1:
                 ctx.log(f"size {size}: lr {kw['lr']} -> best validation loss {net.best_val:.4f}")
             if best_net is None or net.best_val < best_net[0].best_val:

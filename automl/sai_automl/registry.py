@@ -28,6 +28,7 @@ from .space import C, F, I, Space
 
 TAB = ("tabular_classification", "tabular_regression")
 SEQ = ("sequence_classification", "sequence_regression")
+IMG = ("image_classification",)
 ANO = ("anomaly_detection",)
 
 
@@ -121,45 +122,45 @@ NO_SAI = {"sai": None, "onnx": False}
 
 CANDIDATES: list[Candidate] = [
     # ---- tabular + sequence (window features) classical ----------------------------------------------------------
-    Candidate("dummy", "dummy", TAB + SEQ, "tabular", "classical", Space([]), ("sklearn",), notes="mandatory baseline"),
-    Candidate("linear", "linear", TAB + SEQ, "tabular", "classical",
+    Candidate("dummy", "dummy", TAB + SEQ + IMG, "tabular", "classical", Space([]), ("sklearn",), notes="mandatory baseline"),
+    Candidate("linear", "linear", TAB + SEQ + IMG, "tabular", "classical",
               Space([F("C", 1e-3, 1e3, log=True, default=1.0, when={"family": "classification"}),
                      F("alpha", 1e-4, 1e3, log=True, default=1.0, when={"family": "regression"})]),
               ("sklearn",), deploy={"sai": "core", "onnx": True},
               notes="logistic / ridge; SAI Core compiles it as a fully connected layer (via the platform)"),
-    Candidate("elastic_net", "elastic_net", TAB + SEQ, "tabular", "classical",
+    Candidate("elastic_net", "elastic_net", TAB + SEQ + IMG, "tabular", "classical",
               Space([F("C", 1e-3, 1e2, log=True, default=1.0, when={"family": "classification"}),
                      F("alpha", 1e-5, 1.0, log=True, default=0.01, when={"family": "regression"}),
                      F("l1_ratio", 0.05, 0.95, default=0.5)]), ("sklearn",), deploy={"sai": "core", "onnx": True}),
-    Candidate("random_forest", "random_forest", TAB + SEQ, "tabular", "classical",
+    Candidate("random_forest", "random_forest", TAB + SEQ + IMG, "tabular", "classical",
               Space([I("n_estimators", 50, 500, log=True, default=200), C("max_depth", [None, 4, 8, 16], default=None),
                      I("min_samples_leaf", 1, 20, log=True, default=1), C("max_features", ["sqrt", 0.5, 1.0], default="sqrt")]),
               ("sklearn",), deploy=NO_SAI, notes="tree ensembles have no SAI lowering yet (ongoing)"),
-    Candidate("extra_trees", "extra_trees", TAB + SEQ, "tabular", "classical",
+    Candidate("extra_trees", "extra_trees", TAB + SEQ + IMG, "tabular", "classical",
               Space([I("n_estimators", 50, 500, log=True, default=200), C("max_depth", [None, 4, 8, 16], default=None),
                      I("min_samples_leaf", 1, 20, log=True, default=1)]), ("sklearn",), deploy=NO_SAI),
-    Candidate("hist_gb", "hist_gb", TAB + SEQ, "tabular", "classical",
+    Candidate("hist_gb", "hist_gb", TAB + SEQ + IMG, "tabular", "classical",
               Space([F("learning_rate", 0.01, 0.3, log=True, default=0.1), I("max_leaf_nodes", 4, 128, log=True, default=31),
                      F("l2", 1e-6, 10.0, log=True, default=1e-6), I("max_iter", 50, 1000, log=True, default=200),
                      I("min_samples_leaf", 2, 60, log=True, default=20)]),
               ("sklearn",), deploy=NO_SAI),
-    Candidate("xgboost", "xgboost", TAB + SEQ, "tabular", "classical",
+    Candidate("xgboost", "xgboost", TAB + SEQ + IMG, "tabular", "classical",
               Space([I("n_estimators", 50, 1500, log=True, default=300), I("max_depth", 2, 10, default=6),
                      F("learning_rate", 0.005, 0.3, log=True, default=0.1), F("subsample", 0.5, 1.0, default=1.0),
                      F("colsample_bytree", 0.4, 1.0, default=1.0), F("min_child_weight", 0.5, 20.0, log=True, default=1.0),
                      F("reg_lambda", 1e-3, 30.0, log=True, default=1.0)]),
               ("xgboost", "sklearn"), license_status="Apache-2.0", deploy=NO_SAI),
-    Candidate("lightgbm", "lightgbm", TAB + SEQ, "tabular", "classical",
+    Candidate("lightgbm", "lightgbm", TAB + SEQ + IMG, "tabular", "classical",
               Space([I("n_estimators", 50, 1500, log=True, default=300), I("num_leaves", 4, 128, log=True, default=31),
                      F("learning_rate", 0.005, 0.3, log=True, default=0.1), I("min_child_samples", 2, 60, log=True, default=20),
                      F("colsample_bytree", 0.4, 1.0, default=1.0), F("subsample", 0.5, 1.0, default=1.0),
                      F("reg_lambda", 1e-3, 30.0, log=True, default=1e-3)]),
               ("lightgbm", "sklearn"), license_status="MIT", deploy=NO_SAI),
-    Candidate("catboost", "catboost", TAB + SEQ, "tabular", "classical",
+    Candidate("catboost", "catboost", TAB + SEQ + IMG, "tabular", "classical",
               Space([I("iterations", 50, 800, log=True, default=300), I("depth", 3, 10, default=6),
                      F("learning_rate", 0.01, 0.3, log=True, default=0.1)]),
               ("catboost", "sklearn"), license_status="Apache-2.0", deploy=NO_SAI),
-    Candidate("mlp", "mlp", TAB + SEQ, "tabular", "classical",
+    Candidate("mlp", "mlp", TAB + SEQ + IMG, "tabular", "classical",
               Space([I("width", 16, 256, log=True, default=64), I("layers", 1, 4, default=2),
                      F("alpha", 1e-6, 1e-1, log=True, default=1e-4), F("lr", 1e-4, 1e-2, log=True, default=1e-3)]),
               ("sklearn",), fit_mode="iterative", deploy={"sai": "core", "onnx": True},
@@ -168,6 +169,13 @@ CANDIDATES: list[Candidate] = [
     Candidate("cnn1d", "cnn1d", SEQ, "sequence_raw", "deep", Space(DEEP_COMMON + [C("kernel", [3, 5, 7], default=5)]),
               ("torch",), supports_missing=False, fit_mode="iterative", resources=("cpu", "gpu"),
               license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE),
+    Candidate("cnn2d", "cnn2d", IMG, "image_raw", "deep",
+              Space([I("width", 8, 64, log=True, default=16), I("layers", 1, 4, default=2), C("kernel", [3, 5], default=3),
+                     F("dropout", 0.0, 0.5, default=0.1), F("lr", 1e-4, 3e-3, log=True, default=1e-3),
+                     F("weight_decay", 1e-7, 1e-2, log=True, default=1e-4), C("batch", [16, 32, 64], default=32)]),
+              ("torch",), supports_missing=False, fit_mode="iterative", resources=("cpu", "gpu"),
+              license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
+              notes="small 2-D CNN for frames / spectrograms (conv k x k SAME, max-pool 2, GAP, dense): SAI Core"),
     Candidate("nas1d", "nas1d", SEQ, "sequence_raw", "deep", Space(NAS_SPACE), ("torch",), supports_missing=False,
               fit_mode="iterative", resources=("cpu", "gpu"), license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
               opt_in=True, notes="architecture search (L1): 1-5 conv blocks, per-block width / kernel / dilation / "
@@ -298,8 +306,12 @@ def compatible(c: Candidate, task: str, kind: str, deployable_only: bool = False
     deployment profiler decides (`supports`), else the candidate's declared deployment paths."""
     if task not in c.tasks:
         return f"does not support {task}"
-    if c.input_kind == "sequence_raw" and kind == "tabular":
-        return "needs sequence windows"
+    if c.input_kind == "sequence_raw" and kind in ("tabular", "image"):
+        return "needs sequence windows" if kind == "tabular" else "needs 1-D sequence windows, not frames"
+    if c.input_kind == "image_raw" and kind != "image":
+        return "needs 2-D frames [N, C, H, W]"
+    if kind == "image" and c.adapter == "anomaly_ae":
+        return "the reconstruction autoencoder reads 1-D windows (2-D autoencoder: ongoing)"
     if kind == "tabular" and c.adapter == "deep":
         return "needs sequence windows"
     if (kind == "series") != (c.input_kind == "series" or (c.foundation and "forecasting" in c.tasks)):
@@ -319,6 +331,8 @@ def deployable(c: Candidate, kind: str, path: str = "sai") -> bool:
     only on tabular inputs (on sequences they read window features, which have no on-device implementation yet)."""
     if not c.deploy.get(path):
         return False
+    if kind == "image":
+        return c.input_kind == "image_raw"
     return c.input_kind in ("sequence_raw", "auto") or kind == "tabular"
 
 

@@ -38,7 +38,7 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | 4 | Tabular classification / regression P0 families | — | ★ dummy, linear / logistic, elastic net, RF, ExtraTrees, HistGB, MLP; ◐ XGBoost / LightGBM / CatBoost (blocked until installed) |
 | 4 | Sequence classification / regression / RUL P0 | TCN-family CNNs, LSTM/GRU via SAI front end | ★ window-feature trees / ridge, 1D CNN, TCN, GRU, LSTM, small Transformer |
 | 4 | Forecasting, anomaly detection P0 | anomaly via autoencoder model types | ★ anomaly detection (robust z / MAD, PCA, Isolation Forest, one-class SVM, reconstruction AE; normal-only fit; event metrics); ★ forecasting (naive, seasonal naive, ETS / ARIMA, direct linear / tree models on scaled lags, MQ-RNN quantile GRU, Chronos-Bolt zero-shot) |
-| 4 | Image, multimodal, NLP / detection / segmentation (P1 / P2) | thermal 2-D model type | ○ ongoing |
+| 4 | Image, multimodal, NLP / detection / segmentation (P1 / P2) | thermal 2-D model type | ★ image classification and anomaly detection on frames / spectrograms (`cnn2d` -> SAI Core; classical models on frame features); ○ 2-D autoencoder, PatchCore / PaDiM, multimodal, NLP / detection / segmentation |
 | 5 | CSV / Parquet / NumPy / HDF5 / plugins; schemas; manifests; quality checks | CSV, NPZ, WAV zip; quality report | ★ CSV, NPZ, host handle; ◐ Parquet / HDF5 (optional deps); ★ content hash, schema, duplicates, invalid targets, constant channels, time order, imbalance, identifier and target-proxy columns (errors block the study) |
 | 5 | Forecast past / known-future covariates, static covariates, validity masks | — | ★ past and known-future covariates; ○ static covariates, validity masks |
 | 5 | Feature engineering (lags, rolling, FFT, wavelets, …) | C front ends (MFCC, band energy) | ◐ window statistics + FFT band energies; ○ wavelets, cross-channel correlation, lags |
@@ -67,7 +67,7 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | 11 | Dashboard | — | ★ SaaS page *Research › AutoML* (studies, trials, leaderboard with SAI resources, freeze, sealed test, report) |
 | 12 | Optional SAI profiler, evidence classes, unknown fails hard limits | SAI is the core of the platform | ★ `DeploymentProfiler` plugin; the SaaS registers `sai` (random-weight INT8 graph → SAI plan per board); evidence labels kept |
 | 12 | Early cheap screening → compile shortlist → boards | plan search on every size | ★ every configuration pre-screened with SAI before training; ○ board runs of AutoML selections (they go through the project pipeline instead) |
-| 13 | AMLB / TabArena / GIFT-Eval / UEA-UCR / N-CMAPSS / TSB-AD / NAS-Bench suites | MLPerf Tiny resource corpus | ★ `automl bench` (suite YAML or the offline builtin suite; same split and wall budget for every system; FLAML / AutoGluon adapters); ○ public suite manifests (TabArena-lite, UCR / UEA, TSB-AD, N-CMAPSS) |
+| 13 | AMLB / TabArena / GIFT-Eval / UEA-UCR / N-CMAPSS / TSB-AD / NAS-Bench suites | MLPerf Tiny resource corpus | ★ `automl bench` (suite YAML, the offline builtin suite, or public suites: UCR / UEA with official splits, OpenML; same split and wall budget for every system; FLAML / AutoGluon adapters); ○ TSB-AD, N-CMAPSS, GIFT-Eval manifests |
 | 14 | Separate core / adapters / plugins / tests | — | ★ `automl/sai_automl/{config,data,protocol,preprocess,space,registry,trial,study,profiler,metrics,report,cli,adapters/}` |
 
 ## Acceptance gates
@@ -76,7 +76,7 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 |---|---|---|
 | A0 schema, invalid config rejection, deterministic manifests, injected leakage fails, fold-local verified | ★ | `tests/test_automl_engine.py` (config, manifest, 5 leakage injections, time split, fold-local, windows after split) |
 | A1 every P0 adapter passes fit / predict / save / load or is explicitly blocked; failures in the report | ★ tabular + sequence + anomaly + forecasting | parametrized contract test over the registry |
-| A2 three benchmark datasets per task vs external baselines | ◐ runner and FLAML / AutoGluon adapters ready; public dataset manifests not added | `tests/test_automl_next.py` (bench) |
+| A2 three benchmark datasets per task vs external baselines | ◐ public suites for sequence and tabular classification (UCR / UEA, OpenML) with FLAML; anomaly / forecasting / RUL suites not added | `tests/test_automl_next.py`, `tests/test_automl_round5.py` |
 | A3 interrupt / resume, no lost or duplicate trials, no test access by workers, timeouts | ★ (OOM classification untested without a GPU) | lifecycle + executor tests |
 | A4 repeated seeds, replay, frozen selection before the test, test once | ★ (ensembles and calibration from OOF predictions included) | lifecycle test, `tests/test_automl_next.py` |
 | A5 N-CMAPSS grouped protocol | ◐ protocol and metrics ready, dataset suite not added | — |

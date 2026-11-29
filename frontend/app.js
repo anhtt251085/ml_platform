@@ -1555,10 +1555,10 @@ route(/^\/automl$/, async (el) => {
   const [cap, dsets, studies, sys, sites, conns] = await Promise.all([api("/api/automl/capabilities"), api("/api/datasets"), api("/api/automl/studies"), system(),
     api("/api/automl/site-studies").catch(() => []), api("/api/connectors").catch(() => ({ connections: [] }))]);
   const vpcConns = (conns.connections || []).filter((c) => c.config && c.config.via_worker);
-  const seqCands = cap.candidates.filter((c) => c.tasks.some((t) => t.startsWith("sequence")));
+  const seqCands = cap.candidates.filter((c) => c.tasks.some((t) => t.startsWith("sequence") || t.startsWith("image")));
   el.innerHTML = `<div class="page-h"><div><h1>AutoML</h1><p class="muted">The AutoML engine (sai_automl ${esc(cap.engine)}) searches model families and hyperparameters on your data with leakage-safe grouped splits, re-evaluates a shortlist across seeds, profiles it with SAI on your boards, and keeps the test set sealed until you freeze a selection.</p></div><a class="btn" href="#/automl/capabilities">Capability matrix</a></div>
     <div class="grid g2"><div class="card"><h2>New study</h2><div class="stack">
-      <label class="f">Dataset<select id="ad">${dsets.filter((d) => (d.shape || [])[1] === 1).map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${fmt(d.n)} windows, ${esc((d.shape || []).join("×"))})</option>`).join("")}</select></label>
+      <label class="f">Dataset<select id="ad">${dsets.filter((d) => (d.shape || []).length === 3).map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${fmt(d.n)} windows, ${esc((d.shape || []).join("×"))})</option>`).join("")}</select></label>
       <div class="grid g3"><label class="f">Budget<select id="ap"><option value="smoke">smoke (10 trials)</option><option value="standard">standard (50 trials)</option><option value="thorough">thorough (200 trials)</option></select></label>
         <label class="f">Max trials<input id="amt" type="number" placeholder="preset"></label><label class="f">Max minutes<input id="amm" type="number" placeholder="preset"></label></div>
       <label class="small" style="display:flex;gap:6px;align-items:flex-start"><input type="checkbox" id="adep" checked> Only families SAI can deploy (uncheck to add research baselines: trees, boosting, window-feature models)</label>

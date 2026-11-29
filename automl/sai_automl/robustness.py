@@ -66,7 +66,7 @@ def augment(X: np.ndarray, names: list, rng: np.random.Generator, copies: int = 
                 continue
             if name == "dead_channel":
                 c = rng.integers(X.shape[1], size=len(m))
-                Y[m, c] = 0.0 if X.ndim == 3 else np.nan
+                Y[m, c] = 0.0 if X.ndim >= 3 else np.nan
                 continue
             got = dict(perturbations(X[m], [name], int(rng.integers(1 << 30))))
             if name in got:
@@ -83,8 +83,9 @@ def registered() -> list:
 
 
 def _axis_rms(X):
-    if X.ndim == 3:
-        return np.sqrt(np.nanmean(X ** 2, axis=2, keepdims=True)) + 1e-9
+    if X.ndim >= 3:
+        ax = tuple(range(2, X.ndim))
+        return np.sqrt(np.nanmean(X ** 2, axis=ax, keepdims=True)) + 1e-9
     return np.nanstd(X, axis=0, keepdims=True) + 1e-9
 
 
@@ -93,7 +94,7 @@ def _noise(X, rng, snr_db):
 
 
 def _per_channel(X, rng, lo, hi):
-    shape = (X.shape[0], X.shape[1], 1) if X.ndim == 3 else (1, X.shape[1])
+    shape = (X.shape[0], X.shape[1]) + (1,) * (X.ndim - 2) if X.ndim >= 3 else (1, X.shape[1])
     return rng.uniform(lo, hi, shape)
 
 
@@ -122,12 +123,12 @@ def perturbations(X: np.ndarray, names: list, seed: int = 0):
         elif name == "dead_channel":
             for c in range(min(X.shape[1], 8)):
                 Y = X.copy()
-                if seq:
-                    Y[:, c, :] = 0.0
+                if X.ndim >= 3:
+                    Y[:, c] = 0.0
                 else:
                     Y[:, c] = np.nan                       # the fitted pipeline imputes a missing feature
                 yield f"dead_channel_{c}", Y
-        elif name.startswith("speed_") and seq:
+        elif name.startswith("speed_") and seq and X.ndim == 3:
             yield name, _speed(X, rng, float(name[len("speed_"):].rstrip("pct")))
         elif name in _EXTRA:
             Y = _EXTRA[name](X.copy(), rng)

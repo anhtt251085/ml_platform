@@ -144,6 +144,23 @@ Status (engine 0.4.0): built as follows.
   - Live run (CNN + TCN, MD6605): shared RAM 2,856 B against 5,232 B separate; flash 25.2 KB.
   - This measurement corrected the ensemble RAM estimate. The larger member's RAM (1,996 B) underestimates the shared workspace, which also holds each model's static and I/O buffers. Hard limits now use the sum of members as an upper bound, and the build reports the exact figure.
 
+### Round 5 (engine 0.6.0)
+
+- **Distillation carried into projects:**
+  - A distilled AutoML selection hands its teacher's description to the platform project. The project pipeline refits the teacher on the project's training split only, so none of its validation or test windows reach it. The platform trainer then adds a distillation loss: KL divergence at temperature T for classification, blended targets for regression.
+  - Live (bearing, MD6605): a 44-wide CNN taught a 23-wide CNN, which built at 2,936 B RAM and 16.7 KB flash with bit-exact macro-F1 1.0 on the project's test split.
+  - In the AutoML comparison, distillation slightly lowered that student's development score (0.939 to 0.931). Distillation is an option to measure, not a default.
+- **Public benchmark datasets** (`automl bench ucr-lite | uea-lite | openml-lite`, or `ucr:` / `openml:` entries):
+  - UCR / UEA `.ts` files with the archive's official TRAIN / TEST split as the sealed test, and OpenML dense ARFF checked against OpenML's MD5. Downloads are cached and hashed, and parsed as text only.
+  - First run at a 30 s budget: GunPoint 0.847 and ItalyPowerDemand 0.939 macro-F1 (official splits). credit-g 0.640 against FLAML's 0.652, diabetes 0.786 against FLAML's 0.779.
+- **2-D inputs (frames, spectrograms):**
+  - `image_classification` and anomaly detection on `[N, C, H, W]` inputs.
+  - `cnn2d` (k x k SAME convolutions, max-pooling, global average pooling, dense head) maps one-to-one to SAI Core. Classical models and anomaly baselines read per-channel statistics plus a block-average map. The 1-D autoencoder is skipped on frames with a stated reason.
+  - Live (thermal presence, 24x32 frames, MD6605): AutoML 0.910 macro-F1; the project built at 3,472 B RAM and 64.5 KB flash, exactly the AutoML profile, with bit-exact accuracy 0.90.
+- **Board fit is a hard limit** (`deployment.require_board_fit`, on by default):
+  - A profile that says the plan does not fit the board (SAI: AI arena / AI ROM) makes the configuration infeasible, and the pre-screen skips it before training.
+  - Before this, a study without explicit limits could select a model no board could run. The first live image study picked a 297 KB-flash network, and its project failed.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

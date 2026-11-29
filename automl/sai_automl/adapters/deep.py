@@ -108,7 +108,25 @@ def build_net(family: str, c_in: int, T: int, n_out: int, cfg: dict, causal: boo
         def forward(self, x):
             return self.head(self.drop(self.body(x).mean(-1)))
 
-    nets = {"cnn1d": CNN, "tcn": TCN, "nas1d": NAS, "gru": lambda: RNN(nn.GRU), "lstm": lambda: RNN(nn.LSTM),
+    class CNN2D(nn.Module):
+        """Frames [N, C, H, W]: L x (conv k x k SAME -> BN -> ReLU [-> max-pool 2 except the last]) -> GAP -> dense."""
+        def __init__(self):
+            super().__init__()
+            k = int(cfg.get("kernel", 3))
+            H, W = T
+            layers, c = [], c_in
+            for i in range(L):
+                layers += [nn.Conv2d(c, w, k, padding=k // 2), nn.BatchNorm2d(w), nn.ReLU()]
+                if i < L - 1 and H >= 4 and W >= 4:
+                    layers.append(nn.MaxPool2d(2))
+                    H, W = H // 2, W // 2
+                c = w
+            self.body, self.drop, self.head = nn.Sequential(*layers), nn.Dropout(drop), nn.Linear(w, n_out)
+
+        def forward(self, x):
+            return self.head(self.drop(self.body(x).mean((-2, -1))))
+
+    nets = {"cnn1d": CNN, "tcn": TCN, "nas1d": NAS, "cnn2d": CNN2D, "gru": lambda: RNN(nn.GRU), "lstm": lambda: RNN(nn.LSTM),
             "transformer_small": Former}
     if family not in nets:
         raise Unsupported(f"unknown deep family {family}")
@@ -128,9 +146,15 @@ class DeepAdapter:
         dev = torch.device("cuda" if budget.get("device") == "cuda" and torch.cuda.is_available() else "cpu")
         X, y = train
         Xv, yv = valid if valid is not None else (X[:0], y[:0])
-        if X.ndim != 3:
+        if self.family == "cnn2d":
+            if X.ndim != 4:
+                raise Unsupported("cnn2d needs [N, C, H, W] frames")
+            N, C = X.shape[:2]
+            T = [int(X.shape[2]), int(X.shape[3])]
+        elif X.ndim != 3:
             raise Unsupported("deep sequence models need [N, C, T] windows")
-        N, C, T = X.shape
+        else:
+            N, C, T = X.shape
         n_out = self.n_classes if self.classification else 1
         self.net = build_net(self.family, C, T, n_out, config, self.causal).to(dev)
         y_mu, y_sd = (0.0, 1.0) if self.classification else (float(np.mean(y)), float(np.std(y) + 1e-8))
@@ -280,7 +304,8 @@ class DeepAdapter:
 
     def export_onnx(self, path: Path) -> Path:
         torch = _torch()
-        x = torch.zeros(1, self.meta["c_in"], self.meta["T"])
+        T = self.meta["T"]
+        x = torch.zeros(1, self.meta["c_in"], *(T if isinstance(T, list) else [T]))
         torch.onnx.export(self.net, x, str(path), input_names=["x"], output_names=["y"],
                           dynamic_axes={"x": {0: "n"}, "y": {0: "n"}}, opset_version=17, dynamo=False)
         return Path(path)

@@ -16,7 +16,7 @@ SCHEMA_VERSION = 1
 TASKS = ("tabular_classification", "tabular_regression", "sequence_classification", "sequence_regression",
          "forecasting", "anomaly_detection", "image_classification")
 P0_TASKS = ("tabular_classification", "tabular_regression", "sequence_classification", "sequence_regression",
-            "anomaly_detection", "forecasting")
+            "anomaly_detection", "forecasting", "image_classification")
 SPLITS = ("auto", "kfold", "stratified_kfold", "group_kfold", "leave_group_out", "rolling_origin")
 TESTS = ("holdout", "group_holdout", "later_interval", "manifest")
 SAMPLERS = ("random", "tpe", "defaults", "evolution")
@@ -304,6 +304,7 @@ def validate(raw: dict) -> dict:
     dep.setdefault("targets", [])
     dep.setdefault("deployable_only", False)
     dep.setdefault("prescreen", True)
+    dep.setdefault("require_board_fit", True)     # a profile that says "does not fit the board" is infeasible
     if len(obj if isinstance(obj, list) else []) > 1 and not dep.get("profiler"):
         p.append("resource objectives need a deployment profiler (deployment.profiler)")
     if p:
