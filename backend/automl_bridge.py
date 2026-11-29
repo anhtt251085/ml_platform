@@ -66,6 +66,10 @@ def to_spec(candidate: str, cfg: dict, input_spec: dict) -> dict:
     """Architecture spec (backend/archspec) of an engine candidate, or raise ValueError('unsupported: ...')."""
     n_out = int(input_spec.get("n_out") or 1)
     kind = input_spec["kind"]
+    if candidate == "rocket":                       # C ROCKET front end -> dense head (ridge-like) on 2K features
+        k = int(cfg.get("kernels", 500))
+        return archspec.normalize({"input": {"channels": 1, "height": 1, "width": 2 * k}, "layers": [],
+                                   "outputs": n_out})
     w, L = int(cfg.get("width", 32)), int(cfg.get("layers", 2))
     if kind == "tabular":
         F = len(input_spec["features"])
@@ -198,6 +202,11 @@ class SaiProfiler:
                                    "kind": "compiled_artifact (random weights; SAI plan)"}}
             if candidate_id == "tcn":
                 out[t]["note"] = "TCN mapped to dilated convolutions; residual adds not modelled"
+        fe = input_spec.get("front_end")
+        if isinstance(fe, dict):
+            for t, rep in out.items():
+                if "ram_bytes" in rep:
+                    add_frontend(rep, fe, t)
         return out
 
     def combine(self, reports: list) -> dict:
@@ -415,6 +424,33 @@ def package_hook(job_id: str, kind: str, status: str):
         tmp = f.with_suffix(".tmp")
         tmp.write_text(json.dumps(rec, indent=1))
         tmp.replace(f)
+
+
+def add_frontend(rep: dict, fe: dict, target: str) -> dict:
+    """Add a C feature front end (STFT, ROCKET, ...) to a SAI report: its RAM and flash, its time (operation count x
+    the target's cycles/MAC heuristic), and whether model + front end fit the board's application memory: the AI
+    arena, AI ROM and stack are reserved, the front end lives in the rest."""
+    from . import features
+    b = sai_engine.TARGETS[target]
+    fr = features.resources(fe, int(fe.get("channels") or 1))
+    cyc = sai_engine.CYCLES_PER_MAC.get((target, "fast"), 3.0)
+    fr["latency_ms"] = fr["ops"] * cyc / b["clock_hz"] * 1000 if b.get("clock_hz") else None
+    app_ram = b["ram_total"] - b["budget"]["workspace"] - b["budget"].get("stack", 0)
+    app_flash = b["flash_total"] - b["budget"]["flash"]
+    viol = []
+    if fr["ram_bytes"] > app_ram:
+        viol.append(f"front end needs {fr['ram_bytes']:,} B of application RAM; {target} leaves {app_ram:,} B")
+    if fr["code_bytes"] is not None and fr["flash_bytes"] > app_flash:
+        viol.append(f"front end needs {fr['flash_bytes']:,} B of application flash; {target} leaves {app_flash:,} B")
+    fr["violations"] = viol
+    rep["frontend"] = fr
+    rep["ram_total_bytes"] = (rep.get("ram_bytes") or 0) + fr["ram_bytes"]
+    if rep.get("latency_ms") is not None and fr["latency_ms"] is not None:
+        rep["latency_ms"] = rep["latency_ms"] + fr["latency_ms"]
+    if viol:
+        rep["fits_board"] = False
+        rep["note"] = "; ".join(viol)
+    return rep
 
 
 def site_report(rep: dict) -> dict | None:

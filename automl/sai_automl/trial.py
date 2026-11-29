@@ -242,7 +242,9 @@ def run_trial(spec: dict) -> dict:
                 budget = {"seed": int(seed) * 1000 + fi, "threads": spec["budget"].get("threads", 1),
                           "device": spec["budget"].get("device", "cpu"),
                           "epochs": max(1, int(round(spec["budget"].get("max_epochs", 30) * spec["fidelity"]))),
-                          "max_seconds": spec["budget"].get("trial_seconds", 1800) / max(1, len(spec["folds"]) * len(spec["seeds"])),
+                          "max_seconds": min(spec["budget"].get("trial_seconds", 1800),
+                                             max(1.0, (spec["budget"].get("deadline") or 1e18) - time.time()))
+                          / max(1, len(spec["folds"]) * len(spec["seeds"])),
                           "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" else 0}
                 first = fi == 0 and seed == spec["seeds"][0]
                 if first and spec.get("probe"):

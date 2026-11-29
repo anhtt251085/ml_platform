@@ -644,6 +644,16 @@ def run_train(ctx: Ctx, p: dict):
     eval_reason = None if deployable else (
         f"dataset licence '{meta.get('licence')}' does not allow commercial use" if not meta.get("commercial_use")
         else "the organisation has no SAI deployment rights yet (royalty or buyout)")
+    fe_res = None
+    if meta.get("frontend") and meta["frontend"]["type"] in ("logband_stft", "rocket"):
+        from .automl_bridge import add_frontend         # the C front end also needs RAM / flash on the board
+        fe_res = add_frontend({"ram_bytes": None, "latency_ms": None}, meta["frontend"], chosen["target"])["frontend"]
+        ctx.log(f"front end {fe_res['type']}: {fe_res['ram_bytes']:,} B RAM (raw {fe_res['raw_bytes']:,} + work "
+                f"{fe_res['work_bytes']:,} + features {fe_res['feature_bytes']:,}), {fe_res['flash_bytes']:,} B flash")
+        if fe_res["violations"]:
+            deployable = False
+            eval_reason = "; ".join([eval_reason] if eval_reason else []) + ("; " if eval_reason else "") + \
+                "; ".join(fe_res["violations"])
     if not deployable:
         ctx.log(f"{eval_reason}: package is EVALUATION ONLY")
     (ctx.dir / "preprocessing.json").write_text(json.dumps(pre, indent=1))
@@ -659,7 +669,7 @@ def run_train(ctx: Ctx, p: dict):
         "dataset": {k: meta.get(k) for k in ("id", "name", "source", "n", "shape", "labels", "class_counts", "synthetic",
                                              "licence", "commercial_use", "recordings", "quality", "frontend")},
         "deployable": deployable, "evaluation_reason": eval_reason, "split_mode": idx["split_mode"],
-        "goal": goal, "targets": targets, "budgets": p.get("budgets"), "metric_target": acc_target,
+        "frontend_resources": fe_res, "goal": goal, "targets": targets, "budgets": p.get("budgets"), "metric_target": acc_target,
         "training": tcfg,
         "variants": [{"size": x["size"], "summary": {k: x["summary"][k] for k in ("macs", "params", "spatial_axes")},
                       "layers": x["summary"]["layers"], "spec": x["spec"], "float": x["float"], "int8": x["int8"],
@@ -1199,6 +1209,9 @@ def _example_main_frontend(pre: dict, tpl: dict, fe: dict) -> str:
     call = ("sai_mfcc(raw, SAI_FRONTEND_RAW_LENGTH, &sai_frontend_mfcc, work, feat)" if fe["type"] == "mfcc" else
             "sai_band_energy(raw, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_N_FFT, SAI_FRONTEND_BANDS, work, feat)")
     pre_fn = ""
+    if fe["type"] == "rocket":
+        call = ("sai_rocket(raw, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_KERNELS, "
+                "sai_frontend_kernels, sai_frontend_weights, sai_frontend_channels, work, feat)")
     if fe["type"] == "logband_stft":      # every channel: raw is channel-major, feat is [channel][band][frame]
         call = "logband_all(raw)"
         pre_fn = """
@@ -1217,7 +1230,7 @@ static int logband_all(const float *raw) {
 #include "frontend/sai_frontend_config.h"
 
 static uint8_t workspace[SAI_MODEL_WORKSPACE_BYTES + 1] __attribute__((aligned(SAI_MODEL_WORKSPACE_ALIGNMENT)));
-static float work[SAI_FEAT_WORK_FLOATS];
+static float work[SAI_FRONTEND_WORK_FLOATS];
 static float feat[SAI_MODEL_INPUT0_BYTES];
 static int8_t input[SAI_MODEL_INPUT0_BYTES];
 static int8_t output[SAI_MODEL_OUTPUT0_BYTES];

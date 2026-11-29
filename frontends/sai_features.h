@@ -32,6 +32,25 @@ sai_feat_status_t sai_band_energy(const float *x, int n, int n_fft, int bands, f
 int sai_logband_frames(int n, int n_fft);
 sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, const int *edges, float *work,
                                    float *out);
+/* work for sai_logband_stft: 2 * n_fft floats (re + im of one frame) */
+#define SAI_LOGBAND_WORK_FLOATS(n_fft) (2 * (n_fft))
+
+/* ROCKET features (Dempster et al., 2020): for each random kernel, the dilated convolution of the sum of its
+   channels (zero padding `pad`), plus bias; out[2k] = proportion of positive values, out[2k+1] = maximum.
+   x is channel-major [channels][n]; weights / channel lists are flat tables generated with the model.
+   work: n floats (the channel sum). */
+typedef struct {
+    uint8_t len;        /* kernel length (7, 9 or 11) */
+    uint8_t n_ch;       /* channels summed */
+    uint16_t dilation;
+    uint16_t pad;
+    uint16_t w_off;     /* offset into the weight table */
+    uint16_t ch_off;    /* offset into the channel table */
+    float bias;
+} sai_rocket_kernel_t;
+
+sai_feat_status_t sai_rocket(const float *x, int channels, int n, int n_kernels, const sai_rocket_kernel_t *kernels,
+                             const float *weights, const uint8_t *chans, float *work, float *out);
 
 typedef struct {
     int sample_rate;   /* Hz */
