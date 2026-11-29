@@ -1,0 +1,96 @@
+# AutoML spec v1.0: compatibility with the SAI Platform and implementation status
+
+Spec: [`AUTOML_SPEC_v1.0.md`](AUTOML_SPEC_v1.0.md) (stored as received). Engine: [`automl/`](../automl) — the
+`sai-automl` package (`sai_automl`), installable on its own (`pip install ./automl[all]`, CLI `automl`), used
+by the SaaS through [`backend/automl_bridge.py`](../backend/automl_bridge.py).
+
+**How the spec maps to what existed before the engine.** The platform already had an *SAI-centred* training
+pipeline: model types with three fixed sizes, a recommender that ranks architectures by SAI cost, preprocessing
+fitted on the training split, recording-level splits, bit-exact INT8 evaluation and packaging. It was not an
+AutoML research platform: no family / hyperparameter search, no nested development protocol, no sealed test
+evaluator, no resumable trial store, no adapter contracts. Rather than bend the product pipeline, the AutoML
+machinery is a separate engine; the platform consumes it (as the spec asks: "generalize the experiment machinery,
+not the trained predictor"; "generic AutoML remains fully usable without SAI").
+
+**Compiler-unsupported features.** Families the SAI compiler cannot lower are not forced into the MCU path. They
+either run in the engine as research baselines (marked *not deployable yet*; the SaaS hides them unless the user
+unticks "only families SAI can deploy") or are listed as *ongoing*. A hard resource constraint on a family SAI
+cannot compile is never assumed to pass.
+
+Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not applicable / deliberately excluded
+
+## By spec section
+
+| § | Requirement | Before (platform) | Now (engine) |
+|---|---|---|---|
+| 1 | CPU-only execution, single-GPU execution | CPU training | ★ CPU; ◐ CUDA device selection + recording (`execution.device`), not tested on a GPU here |
+| 1 | Deterministic split manifests | seeded split, no manifest | ★ `splits.json` with per-partition / per-fold row hashes; same seed → same hash |
+| 1 | Fold-local preprocessing | normalization fit on train split | ★ every learned transform per fold (impute, scale, category vocabulary, window scaling), state saved and tested |
+| 1 | Classical, deep and pretrained adapters | deep (PyTorch spec nets) only | ★ classical + deep; ○ pretrained / foundation adapters |
+| 1 | Budgeted HPO | 3 sizes, optional 2-LR search | ★ defaults → random → Optuna TPE (conditional per family) → shortlist; trial / wall budgets, presets |
+| 1 | Recovery after interruption | jobs re-queued from scratch | ★ trials persisted QUEUED, resumed under the same id, completed ones never re-run, TPE history replayed |
+| 1 | Model comparison and failure reporting | per-size table | ★ leaderboard (feasible first, declared tie-breakers), SKIPPED / FAILED / PRUNED with reasons |
+| 2 | NumPy / pandas / Arrow, scikit-learn, XGBoost / LightGBM / CatBoost, PyTorch, Optuna | NumPy, PyTorch | ★ NumPy core; scikit-learn, PyTorch, Optuna; ◐ XGBoost / LightGBM / CatBoost adapters exist, *blocked* until installed (`[boosting]` extra); ◐ Parquet / HDF5 loaders (optional `[io]`) |
+| 2 | Ray Tune, SMAC3, CMA-ES, BoTorch, AutoGluon / FLAML / H2O, MLflow | — | ○ ongoing (P1 / M2-M4) |
+| 3 | Orchestrator, immutable manifest, registry, search controller, scheduler, isolated workers, sealed evaluator | job queue | ★ all, single machine; heavy libraries imported only inside adapters |
+| 3 | Registry fields (task, input_kind, supports_missing, …, search_space_version) | — | ★ plus `deploy.sai` (core / xmodels / none) |
+| 3 | Adapter contract tests (shape, dtype, label order, save/load parity, unsupported rejection) | — | ★ for every registered candidate, or the candidate is reported *blocked* |
+| 4 | Tabular classification / regression P0 families | — | ★ dummy, linear / logistic, elastic net, RF, ExtraTrees, HistGB, MLP; ◐ XGBoost / LightGBM / CatBoost (blocked until installed) |
+| 4 | Sequence classification / regression / RUL P0 | TCN-family CNNs, LSTM/GRU via SAI front end | ★ window-feature trees / ridge, 1D CNN, TCN, GRU, LSTM, small Transformer |
+| 4 | Forecasting, anomaly detection P0 | anomaly via autoencoder model types | ○ ongoing (task adapters and metrics not built; the config rejects them with "ongoing") |
+| 4 | Image, multimodal, NLP / detection / segmentation (P1 / P2) | thermal 2-D model type | ○ ongoing |
+| 5 | CSV / Parquet / NumPy / HDF5 / plugins; schemas; manifests; quality checks | CSV, NPZ, WAV zip; quality report | ★ CSV, NPZ, host handle; ◐ Parquet / HDF5 (optional deps); ★ content hash, schema, duplicates, invalid targets, constant channels, time order, imbalance, identifier and target-proxy columns (errors block the study) |
+| 5 | Forecast past / known-future covariates, static covariates, validity masks | — | ○ ongoing |
+| 5 | Feature engineering (lags, rolling, FFT, wavelets, …) | C front ends (MFCC, band energy) | ◐ window statistics + FFT band energies; ○ wavelets, cross-channel correlation, lags |
+| 6 | IID / new machines / future / new domain / RUL / anomaly split scenarios | recording-level split | ★ stratified K-fold, GroupKFold, leave-group-out, rolling-origin with embargo, frozen holdout / group holdout / later interval / manifest; ○ leave-domain-out by declared condition |
+| 6 | Split raw entities before windows; purge / embargo; fail closed | windows split by recording | ★ windows built after the split inside each entity; embargo for time splits; unsafe plans refused (tested with injected leakage) |
+| 6 | Nested validation default | — | ◐ fixed inner folds + sealed holdout (declared); ○ full nested CV |
+| 6 | Frozen selection manifest before the test; test opened once | — | ★ `selection_manifest.json` (config / split / data / model hashes, refit recipe, threshold policy); second evaluation refused |
+| 6 | N-CMAPSS protocol | — | ◐ grouped RUL protocol, per-engine errors and the PHM08 score are in; ○ official N-CMAPSS manifests and condition-shift suites |
+| 7 | Typed conditional spaces, forbidden combinations, versioning | — | ★ categorical / int / float / log / ordinal, `when` conditions (incl. task family), forbidden sets, digest per space |
+| 7 | Stages: defaults → random → TPE → shortlist → refit; random as comparator | — | ★ |
+| 7 | One pruning owner; pruned ≠ leaderboard | — | ★ median pruning after fold 0 (engine-owned, opt-in); pruned trials excluded |
+| 7 | SMAC / GP BO / CMA-ES / BOHB / PBT / evolution / NAS / multi-objective | — | ○ ongoing |
+| 7 | Constraints; feasible first; unknown never passes; declared tie-breakers | budgets on the selected plan | ★ |
+| 8 | Isolated workers, thread quotas, timeouts kill the process tree, OOM classified | in-process workers | ★ subprocess per trial, `OMP/MKL/OPENBLAS` quotas, process-group kill, failure kinds recorded |
+| 8 | Heartbeats, leases, atomic checkpoints, idempotent retry | job leases | ★ heartbeat file, atomic result write, coordinator lock; ○ multi-node (PostgreSQL) |
+| 8 | GPU admission / VRAM checks, mixed precision | — | ○ ongoing |
+| 9 | Classification / regression metrics, undefined = reason | accuracy, F1, R², AUC | ★ accuracy, balanced accuracy, macro F1, AUROC, log loss, Brier, confusion; MAE, RMSE, R², median AE, RUL score |
+| 9 | Forecasting / anomaly metrics | — | ○ ongoing with those tasks |
+| 9 | Per-group, worst-group, bootstrap by group | per-class recall | ★ |
+| 9 | Calibration, conformal, ensembles (OOF) | — | ○ ongoing (config refuses `ensemble: true`) |
+| 10 | `runs/<study_id>/…` artefact layout, trial provenance, environment, git commit / dirty | job folder | ★ (JSON instead of Parquet for leaderboard / predictions: no pyarrow dependency in the core) |
+| 10 | Replay within tolerance | rebuild is byte-identical (compiler) | ★ `automl replay` |
+| 10 | Export after parity on held-out development inputs | ONNX QDQ + SAI package | ★ PyTorch → ONNX with onnxruntime parity check; ◐ classical → ONNX needs skl2onnx (not installed: native export) |
+| 11 | YAML config, CLI, Python API | — | ★ `validate run status resume leaderboard freeze evaluate --sealed-test export replay report capabilities` |
+| 11 | Dashboard | — | ★ SaaS page *Research › AutoML* (studies, trials, leaderboard with SAI resources, freeze, sealed test, report) |
+| 12 | Optional SAI profiler, evidence classes, unknown fails hard limits | SAI is the core of the platform | ★ `DeploymentProfiler` plugin; the SaaS registers `sai` (random-weight INT8 graph → SAI plan per board); evidence labels kept |
+| 12 | Early cheap screening → compile shortlist → boards | plan search on every size | ◐ shortlist is profiled; ○ board runs of AutoML selections (they go through the project pipeline instead) |
+| 13 | AMLB / TabArena / GIFT-Eval / UEA-UCR / N-CMAPSS / TSB-AD / NAS-Bench suites | MLPerf Tiny resource corpus | ◐ synthetic fixtures (tests); ○ public benchmark suites |
+| 14 | Separate core / adapters / plugins / tests | — | ★ `automl/sai_automl/{config,data,protocol,preprocess,space,registry,trial,study,profiler,metrics,report,cli,adapters/}` |
+
+## Acceptance gates
+
+| Gate | Status | Evidence |
+|---|---|---|
+| A0 schema, invalid config rejection, deterministic manifests, injected leakage fails, fold-local verified | ★ | `tests/test_automl_engine.py` (config, manifest, 5 leakage injections, time split, fold-local, windows after split) |
+| A1 every P0 adapter passes fit / predict / save / load or is explicitly blocked; failures in the report | ★ for the P0 tabular + sequence tasks; ○ forecasting / anomaly | parametrized contract test over the registry |
+| A2 three benchmark datasets per task vs external baselines | ○ | needs public datasets and AutoGluon / FLAML adapters |
+| A3 interrupt / resume, no lost or duplicate trials, no test access by workers, timeouts | ★ (OOM classification untested without a GPU) | lifecycle + executor tests |
+| A4 repeated seeds, replay, frozen selection before the test, test once | ★ (ensemble / calibration OOF: ongoing) | lifecycle test |
+| A5 N-CMAPSS grouped protocol | ◐ protocol and metrics ready, dataset suite not added | — |
+| A6 advanced optimizers, NAS, foundation models, SAI profiling parity | ◐ SAI profiling only | `tests/test_automl_saas.py` (SAI-gated) |
+
+## SAI deployability of the engine's families
+
+| Family | SAI path | Notes |
+|---|---|---|
+| cnn1d, tcn | SAI Core | TCN profiled as dilated convolutions (residual adds not modelled) |
+| gru, lstm, transformer_small | SAI front end (XModels) | causal deployment keeps them unidirectional / masked |
+| mlp, linear, elastic_net on tabular inputs | SAI Core (fully connected) | profiled; a project from them needs a tabular model type (ongoing) |
+| any family on *window features* | none yet | the features are computed in Python; an MCU feature extractor is ongoing |
+| random forest, extra trees, HistGB, XGBoost, LightGBM, CatBoost | none yet | tree ensembles have no SAI lowering (ongoing) |
+| everything in the *ongoing* registry list | as listed in `automl capabilities` | — |
+
+A frozen selection with a SAI path becomes a normal platform project (*Build it with SAI*): the architecture is
+trained again by the product pipeline, compiled, verified bit-exactly and packaged.

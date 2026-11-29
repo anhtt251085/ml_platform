@@ -113,6 +113,18 @@ The SAI-dependent tests and the pool x board regression run on a machine with th
 | `frontend/` | Dependency-free SPA |
 | `docs/` | Brainstorm, implementation plan, board agent protocol |
 
+## AutoML engine (`automl/`, package `sai-automl`)
+
+A separate, installable engine implementing the P0 core of [`docs/AUTOML_SPEC_v1.0.md`](docs/AUTOML_SPEC_v1.0.md):
+validated study configs, leakage-checked grouped / time splits (windows cut after the split), fold-local
+preprocessing, a candidate registry with contract-tested adapters (scikit-learn, boosting when installed, PyTorch
+1D CNN / TCN / GRU / LSTM / Transformer), defaults → random → Optuna TPE → shortlist across seeds, a resumable
+SQLite trial store with subprocess workers, a frozen selection and a sealed test opened once, ONNX export with
+parity checks, replay, and a CLI (`automl run | resume | freeze | evaluate --sealed-test | export | replay`).
+The SaaS runs it as the `automl` job (*Research › AutoML*), profiles the shortlist with SAI through the
+`DeploymentProfiler` plugin, and turns a SAI-deployable winner into a normal project. Families SAI cannot lower
+run as research baselines or are tracked as ongoing: see [`docs/AUTOML_COMPATIBILITY.md`](docs/AUTOML_COMPATIBILITY.md).
+
 ## Honesty rules the platform follows
 
 * Every number carries an evidence label. SAI's labels (`static_exact`, `linked_exact`, `proven_upper_bound`,

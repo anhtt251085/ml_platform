@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sai-automl"
+version = "0.1.0"
+description = "AutoML research engine (local-first, reproducible, leakage-safe) used by the SAI Platform"
+license = {text = "Proprietary - TLA Lab. All rights reserved."}
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "PyYAML>=6"]
+
+[project.optional-dependencies]
+classical = ["scikit-learn>=1.4"]
+deep = ["torch>=2.2", "onnx>=1.15", "onnxruntime>=1.17"]
+search = ["optuna>=3.6"]
+boosting = ["xgboost>=2", "lightgbm>=4", "catboost>=1.2"]
+io = ["pyarrow>=14", "h5py>=3.10"]
+all = ["scikit-learn>=1.4", "torch>=2.2", "onnx>=1.15", "onnxruntime>=1.17", "optuna>=3.6"]
+
+[project.scripts]
+automl = "sai_automl.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sai_automl*"]

@@ -1383,6 +1383,150 @@ def partner_board_delete(bid: str, u: dict = Depends(auth.require("farm_admin"))
     return {"ok": True}
 
 
+# ---- AutoML engine ------------------------------------------------------------------------------------------------
+@app.get("/api/automl/capabilities")
+def automl_capabilities(u: dict = Depends(auth.require("research"))):
+    from . import automl_bridge
+    eng = automl_bridge.engine()
+    return {"engine": eng.__version__, **eng.capabilities(), "sai": sai_engine.available()}
+
+
+class AutoMLIn(BaseModel):
+    dataset_id: str
+    preset: str = "smoke"
+    models: list[str] | None = None
+    deployable_only: bool = True
+    targets: list[str] = []
+    constraints: dict = {}
+    max_trials: int | None = None
+    max_minutes: float | None = None
+    seeds: list[int] = [17]
+    primary_metric: str | None = None
+    sampler: str = "tpe"
+
+
+@app.post("/api/automl/studies")
+def automl_start(body: AutoMLIn, u: dict = Depends(auth.require("research"))):
+    from . import automl_bridge
+    d = _ds(body.dataset_id, u)
+    try:
+        h, task = automl_bridge.handle_for(body.dataset_id, d)
+    except (ValueError, data.DataError) as e:
+        _bad(e)
+    if body.preset not in ("smoke", "standard", "thorough"):
+        raise HTTPException(400, "preset: smoke, standard or thorough")
+    targets = [t for t in body.targets if t in sai_engine.MCU_TARGETS]
+    p = body.model_dump()
+    p["targets"] = targets
+    try:
+        automl_bridge.engine().validate(automl_bridge.study_config("job_validation", p, task))
+    except Exception as e:                    # noqa: BLE001 - ConfigError lists every problem
+        _bad(e)
+    _busy(pipeline.active_jobs("automl", lambda q: q.get("dataset_id") == body.dataset_id, u["org_id"]),
+          "an AutoML study on this dataset")
+    j = pipeline.create("automl", {**p, "template_id": d.get("template")}, org_id=u["org_id"], user_id=u["id"])
+    auth.audit(u, "automl_started", j["id"], {"dataset": body.dataset_id, "preset": body.preset})
+    return j
+
+
+def _automl_job(jid: str, u: dict) -> dict:
+    j = _job(jid, u)
+    if j["kind"] != "automl":
+        raise HTTPException(404, "not an AutoML study")
+    return j
+
+
+@app.get("/api/automl/studies")
+def automl_list(u: dict = Depends(auth.require("research"))):
+    return [j for j in pipeline.list_jobs("automl", org_id=auth.scope(u))]
+
+
+@app.get("/api/automl/studies/{jid}")
+def automl_get(jid: str, u: dict = Depends(auth.require("research"))):
+    from . import automl_bridge
+    j = _automl_job(jid, u)
+    out = {"job": {k: j.get(k) for k in ("id", "status", "stage", "progress", "error", "params", "created")}}
+    try:
+        st = automl_bridge.open_study(jid)
+    except Exception:                         # noqa: BLE001 - not created yet (queued) or failed before the split
+        return out
+    import json as _json
+    out.update(status=st.status(), leaderboard=st.leaderboard(),
+               trials=[{k: t[k] for k in ("id", "stage", "candidate", "config", "status", "reason")}
+                       | {"primary": (t["result"] or {}).get("primary"), "primary_std": (t["result"] or {}).get("primary_std"),
+                          "cost": (t["result"] or {}).get("cost")} for t in st.store.trials()],
+               splits=_json.loads((st.dir / "splits.json").read_text()),
+               dataset=_json.loads((st.dir / "dataset_manifest.json").read_text()),
+               environment=_json.loads((st.dir / "environment.json").read_text()))
+    for f in ("selection_manifest.json", "final_test_metrics.json"):
+        if (st.dir / f).exists():
+            out[f.split(".")[0]] = _json.loads((st.dir / f).read_text())
+    return out
+
+
+@app.post("/api/automl/studies/{jid}/freeze")
+def automl_freeze(jid: str, body: dict | None = None, u: dict = Depends(auth.require("research"))):
+    from . import automl_bridge
+    j = _automl_job(jid, u)
+    if j["status"] != "succeeded":
+        raise HTTPException(409, "the study is still running")
+    st = automl_bridge.open_study(jid)
+    try:
+        man = st.freeze((body or {}).get("trial"))
+    except Exception as e:                    # noqa: BLE001 - StudyError with the reason
+        _bad(e)
+    auth.audit(u, "automl_frozen", jid, {"trial": man["trial"], "candidate": man["candidate"]})
+    return man
+
+
+@app.post("/api/automl/studies/{jid}/evaluate")
+def automl_evaluate(jid: str, u: dict = Depends(auth.require("research"))):
+    """Open the sealed test set once, for the frozen selection."""
+    from . import automl_bridge
+    _automl_job(jid, u)
+    st = automl_bridge.open_study(jid)
+    try:
+        res = st.evaluate_sealed()
+    except Exception as e:                    # noqa: BLE001
+        raise HTTPException(409, str(e)) from None
+    auth.audit(u, "automl_test_opened", jid, {"primary": res.get("primary")})
+    return res
+
+
+@app.get("/api/automl/studies/{jid}/report")
+def automl_report(jid: str, u: dict = Depends(auth.require("research"))):
+    from . import automl_bridge
+    _automl_job(jid, u)
+    st = automl_bridge.open_study(jid)
+    st.write_report()
+    return FileResponse(st.dir / "report.html", media_type="text/html")
+
+
+@app.post("/api/automl/studies/{jid}/project")
+def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.require("research"))):
+    """A platform project from the frozen selection: the winning architecture trains, compiles with SAI and is
+    packaged by the normal pipeline (SAI-deployable families only)."""
+    from . import automl_bridge
+    j = _automl_job(jid, u)
+    st = automl_bridge.open_study(jid)
+    if not (st.dir / "selection_manifest.json").exists():
+        raise HTTPException(409, "freeze the selection first")
+    import json as _json
+    man = _json.loads((st.dir / "selection_manifest.json").read_text())
+    try:
+        spec = automl_bridge.to_spec(man["candidate"], man["config"], st.input_spec())
+    except (ValueError, archspec.SpecError) as e:
+        raise HTTPException(400, f"{man['candidate']} cannot become a SAI project: {e}") from None
+    params = j["params"]
+    targets = (body or {}).get("targets") or params.get("targets") or ["md6605"]
+    pin = ProjectIn(name=f"AutoML {man['candidate']} ({jid})", template_id=params["template_id"],
+                    dataset_id=params["dataset_id"], targets=targets, sizes=["small"], goal="balanced",
+                    custom_variants={"small": spec["layers"]},
+                    training={"lr": man["config"].get("lr", 1e-3), "batch_size": man["config"].get("batch", 64),
+                              "weight_decay": man["config"].get("weight_decay", 1e-4)})
+    return project_create(pin, u)
+
+
 @app.get("/api/admin/operator-gaps")
 def operator_gaps(days: int = 365, u: dict = Depends(auth.current)):
     """Operators SAI refused: all organisations for SAI researchers / platform admins, own organisation for an

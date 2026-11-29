@@ -12,3 +12,5 @@ cryptography>=42      # package signing (Ed25519)
 jsonschema>=4.20   # runtime dependencies of the SAI compiler, which runs in place from SAI_REPO
 flatbuffers>=23
 PyYAML>=6,<7          # multi-model workload manifests (backend/multimodel.py)
+scikit-learn>=1.4    # AutoML engine (automl/sai_automl): classical candidates
+optuna>=3.6          # AutoML engine: TPE search

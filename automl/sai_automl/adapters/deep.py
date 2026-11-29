@@ -1,0 +1,218 @@
+# Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
+"""PyTorch sequence adapters: 1-D CNN, TCN, GRU, LSTM and a small Transformer over [N, C, T] windows.
+
+Causal deployment (protocol.causal) is respected: TCN convolutions are causal, recurrent models are
+unidirectional and the Transformer uses a causal mask and reads the last position. Training: AdamW, early
+stopping on the validation loss, an epoch budget (the trial's fidelity) and a wall-clock budget; every epoch is
+reported to the trial callback (pruning, heartbeats). Checkpoints are state dicts loaded with weights_only=True."""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+
+from .base import Unsupported, file_hash, read_meta, write_meta
+
+
+def _torch():
+    import torch
+    return torch
+
+
+def build_net(family: str, c_in: int, T: int, n_out: int, cfg: dict, causal: bool):
+    torch = _torch()
+    nn = torch.nn
+    w, L, drop = int(cfg.get("width", 32)), int(cfg.get("layers", 2)), float(cfg.get("dropout", 0.1))
+
+    class CNN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            k = int(cfg.get("kernel", 5))
+            layers, c = [], c_in
+            for i in range(L):
+                layers += [nn.Conv1d(c, w, k, padding=k // 2), nn.BatchNorm1d(w), nn.ReLU()]
+                if i < L - 1:
+                    layers.append(nn.MaxPool1d(2))
+                c = w
+            self.body, self.drop, self.head = nn.Sequential(*layers), nn.Dropout(drop), nn.Linear(w, n_out)
+
+        def forward(self, x):
+            return self.head(self.drop(self.body(x).mean(-1)))
+
+    class TCN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            k = int(cfg.get("kernel", 3))
+            self.inp = nn.Conv1d(c_in, w, 1)
+            self.blocks = nn.ModuleList()
+            for i in range(L):
+                d = 2 ** i
+                self.blocks.append(nn.ModuleDict({"c": nn.Conv1d(w, w, k, dilation=d), "n": nn.BatchNorm1d(w)}))
+            self.k, self.drop, self.head = k, nn.Dropout(drop), nn.Linear(w, n_out)
+
+        def forward(self, x):
+            h = self.inp(x)
+            for i, b in enumerate(self.blocks):
+                pad = (self.k - 1) * (2 ** i)
+                z = nn.functional.pad(h, (pad, 0) if causal else (pad // 2, pad - pad // 2))
+                h = h + torch.relu(b["n"](b["c"](z)))
+            return self.head(self.drop(h[:, :, -1] if causal else h.mean(-1)))
+
+    class RNN(nn.Module):
+        def __init__(self, cell):
+            super().__init__()
+            bi = bool(cfg.get("bidirectional", False)) and not causal
+            self.rnn = cell(c_in, w, num_layers=L, batch_first=True, dropout=drop if L > 1 else 0.0, bidirectional=bi)
+            self.drop, self.head = nn.Dropout(drop), nn.Linear(w * (2 if bi else 1), n_out)
+
+        def forward(self, x):
+            out, _ = self.rnn(x.transpose(1, 2))
+            return self.head(self.drop(out[:, -1]))
+
+    class Former(nn.Module):
+        def __init__(self):
+            super().__init__()
+            heads = int(cfg.get("heads", 2))
+            if w % heads:
+                raise Unsupported(f"width {w} is not divisible by heads {heads}")
+            self.emb = nn.Linear(c_in, w)
+            self.pos = nn.Parameter(torch.zeros(1, T, w))
+            layer = nn.TransformerEncoderLayer(w, heads, dim_feedforward=2 * w, dropout=drop, batch_first=True)
+            self.enc = nn.TransformerEncoder(layer, L)
+            self.head = nn.Linear(w, n_out)
+            self.register_buffer("mask", torch.triu(torch.full((T, T), float("-inf")), 1) if causal else None)
+
+        def forward(self, x):
+            h = self.emb(x.transpose(1, 2)) + self.pos[:, :x.shape[-1]]
+            h = self.enc(h, mask=self.mask)
+            return self.head(h[:, -1] if causal else h.mean(1))
+
+    nets = {"cnn1d": CNN, "tcn": TCN, "gru": lambda: RNN(nn.GRU), "lstm": lambda: RNN(nn.LSTM),
+            "transformer_small": Former}
+    if family not in nets:
+        raise Unsupported(f"unknown deep family {family}")
+    return nets[family]()
+
+
+class DeepAdapter:
+    def __init__(self, family: str, classification: bool, n_classes: int = 0, causal: bool = True):
+        self.family, self.classification, self.n_classes, self.causal = family, classification, n_classes, causal
+        self.net = None
+        self.meta: dict = {}
+
+    def fit(self, train, valid, config: dict, budget: dict, callbacks=None) -> dict:
+        torch = _torch()
+        torch.manual_seed(int(budget.get("seed", 0)))
+        torch.set_num_threads(int(budget.get("threads", 1)))
+        dev = torch.device("cuda" if budget.get("device") == "cuda" and torch.cuda.is_available() else "cpu")
+        X, y = train
+        Xv, yv = valid if valid is not None else (X[:0], y[:0])
+        if X.ndim != 3:
+            raise Unsupported("deep sequence models need [N, C, T] windows")
+        N, C, T = X.shape
+        n_out = self.n_classes if self.classification else 1
+        self.net = build_net(self.family, C, T, n_out, config, self.causal).to(dev)
+        y_mu, y_sd = (0.0, 1.0) if self.classification else (float(np.mean(y)), float(np.std(y) + 1e-8))
+        self.meta = {"family": self.family, "config": config, "c_in": C, "T": T, "n_out": n_out, "causal": self.causal,
+                     "classification": self.classification, "n_classes": self.n_classes, "y_mu": y_mu, "y_sd": y_sd}
+        opt = torch.optim.AdamW(self.net.parameters(), lr=float(config.get("lr", 1e-3)),
+                                weight_decay=float(config.get("weight_decay", 1e-4)))
+        lossf = torch.nn.CrossEntropyLoss() if self.classification else torch.nn.MSELoss()
+        xt = torch.tensor(X, dtype=torch.float32)
+        yt = torch.tensor(y, dtype=torch.long) if self.classification else torch.tensor((y - y_mu) / y_sd, dtype=torch.float32)
+        xv = torch.tensor(Xv, dtype=torch.float32).to(dev)
+        yvt = torch.tensor(yv, dtype=torch.long) if self.classification else torch.tensor((yv - y_mu) / y_sd, dtype=torch.float32)
+        yvt = yvt.to(dev)
+        bs = int(config.get("batch", 64))
+        epochs = max(1, int(budget.get("epochs", 30)))
+        deadline = time.time() + float(budget.get("max_seconds", 1e9))
+        best, best_state, patience, bad, best_epoch = math.inf, None, int(budget.get("patience", 6)), 0, 0
+        g = torch.Generator().manual_seed(int(budget.get("seed", 0)))
+        hist = []
+        for ep in range(epochs):
+            self.net.train()
+            perm = torch.randperm(N, generator=g)
+            for i in range(0, N, bs):
+                b = perm[i:i + bs]
+                if len(b) < 2 and N >= 2:
+                    continue
+                opt.zero_grad()
+                out = self.net(xt[b].to(dev))
+                loss = lossf(out, yt[b].to(dev)) if self.classification else lossf(out[:, 0], yt[b].to(dev))
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.net.parameters(), 5.0)
+                opt.step()
+            self.net.eval()
+            with torch.no_grad():
+                if len(xv):
+                    o = self.net(xv)
+                    vl = float(lossf(o, yvt) if self.classification else lossf(o[:, 0], yvt))
+                else:
+                    vl = float(loss)
+            if not math.isfinite(vl):
+                raise FloatingPointError(f"non-finite validation loss at epoch {ep}")
+            hist.append(vl)
+            if vl < best - 1e-6:
+                best, bad, best_epoch = vl, 0, ep + 1
+                best_state = {k: v.detach().clone() for k, v in self.net.state_dict().items()}
+            else:
+                bad += 1
+            if callbacks:
+                callbacks(step=ep + 1, fidelity=(ep + 1) / epochs, value=vl)
+            if bad >= patience or time.time() > deadline:
+                break
+        if best_state is not None:
+            self.net.load_state_dict(best_state)
+        self.net.to("cpu").eval()
+        return {"params": int(sum(p.numel() for p in self.net.parameters())), "epochs_run": len(hist),
+                "best_epoch": best_epoch or len(hist), "best_valid_loss": best}
+
+    def predict(self, X, *, output_kind: str = "auto") -> np.ndarray:
+        torch = _torch()
+        with torch.no_grad():
+            outs = []
+            for i in range(0, len(X), 512):
+                outs.append(self.net(torch.tensor(X[i:i + 512], dtype=torch.float32)).numpy())
+            o = np.concatenate(outs) if outs else np.zeros((0, self.meta["n_out"]))
+        if self.classification:
+            from .base import softmax
+            return softmax(o.astype(np.float64))
+        if output_kind == "probabilities":
+            raise Unsupported("a regressor has no probabilities")
+        return o[:, 0].astype(np.float64) * self.meta["y_sd"] + self.meta["y_mu"]
+
+    def save(self, path: Path) -> dict:
+        torch = _torch()
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        torch.save(self.net.state_dict(), path / "weights.pt")
+        meta = {"adapter": "deep", **self.meta, "sha256": file_hash(path / "weights.pt")}
+        write_meta(path, meta)
+        return meta
+
+    def load(self, path: Path):
+        torch = _torch()
+        meta = read_meta(path)
+        if file_hash(Path(path) / "weights.pt") != meta["sha256"]:
+            raise RuntimeError("checkpoint hash mismatch; refusing to load it")
+        self.meta = {k: v for k, v in meta.items() if k not in ("adapter", "sha256")}
+        self.family, self.classification = meta["family"], meta["classification"]
+        self.n_classes, self.causal = meta["n_classes"], meta["causal"]
+        self.net = build_net(self.family, meta["c_in"], meta["T"], meta["n_out"], meta["config"], self.causal)
+        self.net.load_state_dict(torch.load(Path(path) / "weights.pt", weights_only=True))
+        self.net.eval()
+
+    def export_onnx(self, path: Path) -> Path:
+        torch = _torch()
+        x = torch.zeros(1, self.meta["c_in"], self.meta["T"])
+        torch.onnx.export(self.net, x, str(path), input_names=["x"], output_names=["y"],
+                          dynamic_axes={"x": {0: "n"}, "y": {0: "n"}}, opset_version=17, dynamo=False)
+        return Path(path)
+
+
+def spec_json(meta: dict) -> str:
+    return json.dumps({k: meta[k] for k in ("family", "config", "c_in", "T", "n_out", "causal")}, sort_keys=True)

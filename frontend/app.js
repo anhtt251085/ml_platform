@@ -1548,6 +1548,77 @@ route(/^\/benchmarks$/, async (el) => {
   const t = setInterval(() => draw().catch(() => {}), 6000); onLeave(() => clearInterval(t));
 });
 
+/* ------------------------------------------------------------------------------------------------ AutoML */
+const DEPLOY_BADGE = (d) => d && d.sai ? `<span class="badge b-ok" title="SAI ${d.sai === "core" ? "Core" : "front end (XModels)"} compiles it">SAI ${esc(d.sai)}</span>` : `<span class="badge" title="No SAI lowering yet: runs in the engine, not deployable on the MCU (ongoing)">not deployable yet</span>`;
+route(/^\/automl$/, async (el) => {
+  const [cap, dsets, studies, sys] = await Promise.all([api("/api/automl/capabilities"), api("/api/datasets"), api("/api/automl/studies"), system()]);
+  const seqCands = cap.candidates.filter((c) => c.tasks.some((t) => t.startsWith("sequence")));
+  el.innerHTML = `<div class="page-h"><div><h1>AutoML</h1><p class="muted">The AutoML engine (sai_automl ${esc(cap.engine)}) searches model families and hyperparameters on your data with leakage-safe grouped splits, re-evaluates a shortlist across seeds, profiles it with SAI on your boards, and keeps the test set sealed until you freeze a selection.</p></div><a class="btn" href="#/automl/capabilities">Capability matrix</a></div>
+    <div class="grid g2"><div class="card"><h2>New study</h2><div class="stack">
+      <label class="f">Dataset<select id="ad">${dsets.filter((d) => (d.shape || [])[1] === 1).map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${fmt(d.n)} windows, ${esc((d.shape || []).join("×"))})</option>`).join("")}</select></label>
+      <div class="grid g3"><label class="f">Budget<select id="ap"><option value="smoke">smoke (10 trials)</option><option value="standard">standard (50 trials)</option><option value="thorough">thorough (200 trials)</option></select></label>
+        <label class="f">Max trials<input id="amt" type="number" placeholder="preset"></label><label class="f">Max minutes<input id="amm" type="number" placeholder="preset"></label></div>
+      <label class="small" style="display:flex;gap:6px;align-items:flex-start"><input type="checkbox" id="adep" checked> Only families SAI can deploy (uncheck to add research baselines: trees, boosting, window-feature models)</label>
+      <div><b class="small">Candidates</b><div id="acands" class="row" style="flex-wrap:wrap;gap:8px;margin-top:4px"></div></div>
+      <div><b class="small">Profile with SAI on</b> ${sys.targets.filter((t) => ["md6605", "cortex-m7"].includes(t.id)).map((t) => `<label class="small"><input type="checkbox" data-at="${t.id}" checked> ${esc(t.name)}</label>`).join(" ")} ${cap.sai ? "" : `<span class="badge b-warn">SAI not available: resources unknown</span>`}</div>
+      <div class="grid g3"><label class="f">Max RAM (B)<input id="acr" type="number"></label><label class="f">Max flash (B)<input id="acf" type="number"></label><label class="f">Max latency (ms)<input id="acl" type="number" step="any"></label></div>
+      <p class="small muted">Hard limits: a model whose numbers are unknown never passes them.</p>
+      <button class="btn primary" id="ago">Start study</button></div></div>
+    <div class="card"><h2>Studies</h2>${studies.length ? `<table class="t"><tbody>${studies.map((j) => `<tr><td><a href="#/automl/${esc(j.id)}"><b>${esc(j.id)}</b></a><div class="small muted">${esc((dsets.find((d) => d.id === j.params.dataset_id) || {}).name || j.params.dataset_id)} · ${esc(j.params.preset)}</div></td><td>${statusBadge(j.status, j.progress)}</td><td class="muted">${ago(j.created)}</td></tr>`).join("")}</tbody></table>` : `<div class="empty small">No studies yet.</div>`}</div></div>`;
+  const drawC = () => {
+    const dep = $("#adep").checked;
+    // on windows, only raw-sequence models deploy: dense models there read Python window features (no MCU extractor yet)
+    const seqDeploy = (c) => c.input_kind === "sequence_raw" ? c.deploy : { sai: null };
+    $("#acands").innerHTML = seqCands.map((c) => { const off = c.status !== "supported" || (dep && !seqDeploy(c).sai && c.id !== "dummy"); return `<label class="small" title="${esc(c.reason || c.notes || "")}" style="opacity:${off ? .45 : 1}"><input type="checkbox" data-ac="${esc(c.id)}" ${off ? "disabled" : "checked"}> ${esc(c.id)} ${c.id === "dummy" ? `<span class="badge">baseline</span>` : DEPLOY_BADGE(seqDeploy(c))}${c.status === "blocked" ? ` <span class="badge b-warn">blocked</span>` : ""}</label>`; }).join("");
+  };
+  $("#adep").onchange = drawC; drawC();
+  $("#ago").onclick = () => busy($("#ago"), "Starting…", async () => {
+    const cons = { max_ram_bytes: +$("#acr").value || null, max_flash_bytes: +$("#acf").value || null, max_latency_ms: +$("#acl").value || null };
+    const j = await api("/api/automl/studies", { json: { dataset_id: $("#ad").value, preset: $("#ap").value, deployable_only: $("#adep").checked,
+      models: $$("[data-ac]").filter((x) => x.checked).map((x) => x.dataset.ac), targets: $$("[data-at]").filter((x) => x.checked).map((x) => x.dataset.at),
+      constraints: cons, max_trials: +$("#amt").value || null, max_minutes: +$("#amm").value || null } });
+    location.hash = `#/automl/${j.id}`;
+  });
+});
+
+route(/^\/automl\/capabilities$/, async (el) => {
+  const cap = await api("/api/automl/capabilities");
+  el.innerHTML = `<div class="page-h"><div><h1>AutoML capability matrix</h1><p class="muted">What the engine runs today (its contract tests pass), what is blocked by a missing dependency on this server, and what is ongoing (spec P0 extensions, P1, P2). SAI column: which SAI path compiles the family.</p></div><a class="btn" href="#/automl">Back</a></div>
+    <div class="card"><h2>Candidates</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Candidate</th><th>Tasks</th><th>Status</th><th>SAI</th><th>Fit</th><th>Licence</th><th>Version</th><th>Notes</th></tr></thead><tbody>
+      ${cap.candidates.map((c) => `<tr><td><b>${esc(c.id)}</b></td><td class="small">${esc(c.tasks.join(", "))}</td><td><span class="badge ${c.status === "supported" ? "b-ok" : "b-warn"}">${esc(c.status)}</span>${c.reason ? `<div class="small muted">${esc(c.reason)}</div>` : ""}</td><td>${DEPLOY_BADGE(c.deploy)}</td><td class="small">${esc(c.fit_mode)}</td><td class="small">${esc(c.license_status)}</td><td class="small mono">${esc(c.version || "")}</td><td class="small">${esc(c.notes)}</td></tr>`).join("")}</tbody></table></div></div>
+    <div class="card" style="margin-top:16px"><h2>Ongoing</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Family</th><th>Tasks</th><th>Phase</th><th>SAI path when built</th></tr></thead><tbody>
+      ${cap.ongoing.map((o) => `<tr><td>${esc(o.id)}</td><td class="small">${esc(o.tasks.join(", "))}</td><td class="small">${esc(o.phase)}</td><td class="small">${esc(o.sai || "none yet")}</td></tr>`).join("")}</tbody></table></div></div>`;
+});
+
+route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
+  let timer = null;
+  const draw = async () => {
+    const d = await api(`/api/automl/studies/${jid}`);
+    const j = d.job, st = d.status || {};
+    const prim = (st.primary || (j.params || {}).primary_metric || "metric");
+    const res = (r) => { const rs = r.resources || {}; const ts = Object.entries(rs).filter(([, v]) => v && typeof v === "object"); return ts.length ? ts.map(([t, v]) => v.ram_bytes != null ? `<div class="small"><b>${esc(t)}</b> ${bytes(v.ram_bytes)} RAM · ${bytes(v.flash_bytes)} flash · ${ms(v.latency_ms)} ${ev((v.evidence || {}).latency_ms || "unknown")}${v.fits_board ? "" : ` <span class="badge b-bad">over board</span>`}</div>` : `<div class="small muted">${esc(t)}: ${esc(v.status || "")} ${esc(v.reason || "")}</div>`).join("") : `<span class="small muted">not profiled</span>`; };
+    el.innerHTML = `<div class="page-h"><div><h1>AutoML study ${esc(jid)}</h1><p class="muted">${esc(j.params.dataset_id)} · ${esc(j.params.preset)} · primary metric <b>${esc(prim)}</b> · ${statusBadge(j.status, j.progress)}</p></div>
+      <div class="row"><a class="btn" href="#/job/${esc(jid)}">Job log</a>${d.status ? `<a class="btn" href="/api/automl/studies/${esc(jid)}/report" target="_blank">Report</a>` : ""}</div></div>
+      ${j.error ? `<div class="callout bad">${esc(j.error)}</div>` : ""}
+      ${d.splits ? `<div class="kpis"><div class="kpi"><div class="l">Split</div><div class="v" style="font-size:15px">${esc(d.splits.scheme)} / ${esc(d.splits.test_scheme)}</div><div class="small mono">${esc(d.splits.hash.slice(0, 12))}</div></div><div class="kpi"><div class="l">Development / test windows</div><div class="v">${fmt(d.splits.n_dev)} / ${fmt(d.splits.n_test)}</div></div><div class="kpi"><div class="l">Trials</div><div class="v">${Object.entries(st.trials || {}).map(([k, v]) => `${v} ${k.toLowerCase()}`).join(" · ")}</div></div><div class="kpi"><div class="l">Test set</div><div class="v" style="font-size:15px">${st.test_opened ? "opened (once)" : st.frozen ? "sealed · selection frozen" : "sealed"}</div></div></div>` : ""}
+      ${(st.notes || []).map((n) => `<div class="callout info" style="margin-top:8px">${esc(n)}</div>`).join("")}
+      ${d.leaderboard && d.leaderboard.length ? `<div class="card" style="margin-top:16px"><div class="row"><h2 style="margin:0">Leaderboard (development, mean over folds × seeds)</h2><span class="spacer"></span>${!st.frozen && j.status === "succeeded" ? `<button class="btn primary" id="afz">Freeze the best feasible</button>` : ""}</div>
+        <div class="tbl-wrap"><table class="t"><thead><tr><th>#</th><th>Candidate</th><th class="n">${esc(prim)}</th><th class="n">worst group</th><th>Feasible</th><th>SAI resources</th><th>Config</th></tr></thead><tbody>
+        ${d.leaderboard.map((r) => `<tr class="${d.selection_manifest && d.selection_manifest.trial === r.trial ? "rec" : ""}"><td>${r.rank}</td><td><b>${esc(r.candidate)}</b> ${DEPLOY_BADGE(r.deploy)}<div class="small muted">trial ${r.trial} · ${esc(r.stage)}</div></td><td class="n">${fmt(r.primary, 4)} <span class="small muted">± ${fmt(r.primary_std, 3)}</span></td><td class="n">${fmt(r.worst_group, 4)}</td><td>${r.feasible ? `<span class="badge b-ok">yes</span>` : `<span class="badge b-bad" title="${esc(r.violations.join("; "))}">no</span>`}</td><td>${res(r)}</td><td class="small mono" style="word-break:break-all;max-width:320px">${esc(JSON.stringify(r.config))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
+      ${d.selection_manifest ? `<div class="card" style="margin-top:16px"><h2>Frozen selection</h2><p class="small">Trial ${d.selection_manifest.trial}: <b>${esc(d.selection_manifest.candidate)}</b> · development ${esc(prim)} ${fmt(d.selection_manifest.dev_primary, 4)} · refit on all development data (${esc(JSON.stringify(d.selection_manifest.refit))})</p>
+        <div class="row">${d.final_test_metrics ? "" : `<button class="btn primary" id="aev">Open the sealed test (once)</button>`}${d.selection_manifest.deploy.sai ? `<button class="btn" id="aprj">Build it with SAI (new project)</button>` : `<span class="small muted">This family has no SAI lowering yet (ongoing): it cannot become an MCU project.</span>`}</div>
+        ${d.final_test_metrics ? `<div class="callout ok" style="margin-top:10px">Sealed test: ${esc(prim)} <b>${fmt(d.final_test_metrics.primary, 4)}</b> on ${fmt(d.final_test_metrics.n)} windows · generalization gap ${fmt(d.final_test_metrics.generalization_gap, 4)} · worst group ${fmt(d.final_test_metrics.worst_group, 4)}${d.final_test_metrics.bootstrap_by_group && d.final_test_metrics.bootstrap_by_group.mean != null ? ` · group bootstrap ${fmt(d.final_test_metrics.bootstrap_by_group["p2.5"], 3)}–${fmt(d.final_test_metrics.bootstrap_by_group["p97.5"], 3)}` : ""}</div>` : ""}</div>` : ""}
+      ${d.trials ? `<div class="card" style="margin-top:16px"><h2>Trials</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Id</th><th>Stage</th><th>Candidate</th><th>Status</th><th class="n">${esc(prim)}</th><th class="n">Wall</th><th>Config / reason</th></tr></thead><tbody>
+        ${d.trials.map((t) => `<tr><td>${t.id}</td><td class="small">${esc(t.stage)}</td><td>${esc(t.candidate)}</td><td><span class="badge ${t.status === "COMPLETED" ? "b-ok" : t.status === "SKIPPED" ? "" : t.status === "PRUNED" ? "b-info" : t.status === "FAILED" ? "b-bad" : "b-warn"}">${esc(t.status)}</span></td><td class="n">${t.primary != null ? fmt(t.primary, 4) : ""}</td><td class="n">${t.cost ? fmt(t.cost.wall_s, 1) + " s" : ""}</td><td class="small mono" style="word-break:break-all;max-width:420px">${esc(t.reason || JSON.stringify(t.config || {}))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}`;
+    if ($("#afz")) $("#afz").onclick = () => busy($("#afz"), "Refitting…", async () => { await api(`/api/automl/studies/${jid}/freeze`, { json: {} }); draw(); });
+    if ($("#aev")) $("#aev").onclick = () => { if (!confirm("Open the sealed test set? It can be used once; later changes need a new study.")) return; busy($("#aev"), "Evaluating…", async () => { await api(`/api/automl/studies/${jid}/evaluate`, { method: "POST" }); draw(); }); };
+    if ($("#aprj")) $("#aprj").onclick = () => busy($("#aprj"), "Creating…", async () => { const r = await api(`/api/automl/studies/${jid}/project`, { json: {} }); location.hash = `#/job/${r.job.id}`; });
+    if (["succeeded", "failed", "cancelled"].includes(j.status)) clearInterval(timer);
+  };
+  await draw();
+  timer = setInterval(() => draw().catch(() => {}), 3000); onLeave(() => clearInterval(timer));
+});
+
 /* ------------------------------------------------------------------------------------------------ system */
 route(/^\/system$/, async (el) => {
   SYS = null; const s = await system();
