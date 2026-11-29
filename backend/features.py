@@ -5,8 +5,10 @@ A template opts in with a `frontend` block, e.g.
     {"type": "mfcc", "raw_length": 16000, "sample_rate": 16000, "frame": 480, "stride": 320, "n_fft": 512,
      "n_mels": 40, "n_coef": 10, "f_lo": 20, "f_hi": 4000}
     {"type": "band_energy", "raw_length": 256, "n_fft": 256, "bands": 64}
+    {"type": "logband_stft", "raw_length": 256, "n_fft": 32, "bands": 8}   (AutoML spectrogram front end)
 Raw data is [N, C, T]; features come out in the model's input layout [N, C, H, W]:
     band_energy -> [N, C, 1, bands]      (1-D over bands)
+    logband_stft -> [N, C, bands, frames] (2-D; every channel)
     mfcc        -> [N, 1, frames, n_coef] (2-D; channel 0 of the raw data)
 """
 
@@ -57,6 +59,9 @@ def lib():
             L.sai_band_energy.argtypes = [fp, ctypes.c_int, ctypes.c_int, ctypes.c_int, fp, fp]
             L.sai_mfcc.argtypes = [fp, ctypes.c_int, ctypes.POINTER(_Cfg), fp, fp]
             L.sai_mfcc_frames.argtypes = [ctypes.POINTER(_Cfg), ctypes.c_int]
+            L.sai_logband_frames.argtypes = [ctypes.c_int, ctypes.c_int]
+            L.sai_logband_stft.argtypes = [fp, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                           ctypes.POINTER(ctypes.c_int), fp, fp]
             _lib = L
     return _lib
 
@@ -70,7 +75,25 @@ def _cfg(fe: dict) -> _Cfg:
                 int(fe["n_coef"]), float(fe.get("f_lo", 20.0)), float(fe.get("f_hi", fe["sample_rate"] / 2)))
 
 
+def band_edges(nb: int, bands: int) -> list:
+    """Log-spaced band edges over nb bins: the engine's rule (sai_automl.preprocess.band_edges), shipped to the
+    device as a table so host and MCU use the same integers."""
+    B = min(int(bands), nb)
+    e = (np.round(np.geomspace(1, nb + 1, B + 1)).astype(int) - 1).tolist()
+    e[0] = 0
+    for i in range(1, B + 1):
+        e[i] = max(e[i], e[i - 1] + 1)
+    for i in range(B, 0, -1):
+        e[i] = min(e[i], nb - (B - i))
+    e[-1] = nb
+    return e
+
+
 def output_shape(fe: dict, channels: int) -> tuple[int, int, int]:
+    if fe["type"] == "logband_stft":
+        nb = int(fe["n_fft"]) // 2 + 1
+        return channels, len(band_edges(nb, int(fe["bands"]))) - 1, lib().sai_logband_frames(int(fe["raw_length"]),
+                                                                                          int(fe["n_fft"]))
     if fe["type"] == "band_energy":
         return channels, 1, int(fe["bands"])
     if fe["type"] == "mfcc":
@@ -95,6 +118,20 @@ def apply(fe: dict, raw: np.ndarray) -> np.ndarray:
                     raise ValueError("band_energy: bad arguments (n_fft power of two >= window, bands <= n_fft/2)")
                 out[i, c, 0] = row
         return out
+    if fe["type"] == "logband_stft":
+        nfft = int(fe["n_fft"])
+        edges = band_edges(nfft // 2 + 1, int(fe["bands"]))
+        B, frames = len(edges) - 1, L.sai_logband_frames(t, nfft)
+        ed = (ctypes.c_int * len(edges))(*edges)
+        out = np.zeros((n, ch, B, frames), np.float32)
+        buf = np.zeros(B * frames, np.float32)
+        for i in range(n):
+            for c in range(ch):
+                x = np.ascontiguousarray(raw[i, c])
+                if L.sai_logband_stft(_p(x), t, nfft, B, ed, _p(work), _p(buf)):
+                    raise ValueError("logband_stft: bad arguments (n_fft power of two <= 1024, window >= n_fft)")
+                out[i, c] = buf.reshape(B, frames)
+        return out
     if fe["type"] == "mfcc":
         cfg = _cfg(fe)
         frames = L.sai_mfcc_frames(ctypes.byref(cfg), t)
@@ -116,6 +153,12 @@ def config_header(fe: dict) -> str:
              f'#define SAI_FRONTEND_TYPE "{fe["type"]}"', f"#define SAI_FRONTEND_RAW_LENGTH {int(fe['raw_length'])}"]
     if fe["type"] == "band_energy":
         lines += [f"#define SAI_FRONTEND_N_FFT {int(fe['n_fft'])}", f"#define SAI_FRONTEND_BANDS {int(fe['bands'])}"]
+    elif fe["type"] == "logband_stft":
+        e = band_edges(int(fe["n_fft"]) // 2 + 1, int(fe["bands"]))
+        lines += [f"#define SAI_FRONTEND_N_FFT {int(fe['n_fft'])}", f"#define SAI_FRONTEND_BANDS {len(e) - 1}",
+                  f"#define SAI_FRONTEND_CHANNELS {int(fe.get('channels', 1))}",
+                  f"#define SAI_FRONTEND_FRAMES {1 + (int(fe['raw_length']) - int(fe['n_fft'])) // (int(fe['n_fft']) // 2)}",
+                  "static const int sai_frontend_edges[] = {" + ", ".join(map(str, e)) + "};"]
     else:
         lines += ["static const sai_mfcc_cfg_t sai_frontend_mfcc = {",
                   f"    {int(fe['sample_rate'])}, {int(fe['frame'])}, {int(fe['stride'])}, {int(fe['n_fft'])},"

@@ -80,6 +80,12 @@ def make_adapter(cand, ds, cfg):
     if cand.adapter == "anomaly_ae":
         from .adapters.anomaly import AEAnomaly
         return AEAnomaly()
+    if cand.adapter == "rocket":
+        from .adapters.rocket import RocketAdapter
+        return RocketAdapter(ds.classification, n_classes)
+    if cand.adapter == "pretrained_anomaly":
+        from .adapters.pretrained_anomaly import PretrainedAnomaly
+        return PretrainedAnomaly(cand.family)
     from .adapters.deep import DeepAdapter
     return DeepAdapter(cand.family, ds.classification, n_classes, bool(cfg["protocol"].get("causal", True)))
 

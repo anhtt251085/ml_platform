@@ -659,8 +659,13 @@ class Study:
         # stage 4: shortlist re-evaluation across seeds (full budget); 5: distillation (X1); 6: ensembles (X2)
         if not (stop and stop.is_set()):
             self._shortlist(ex, stop)
+            rem = self.remaining_seconds()
             if not (stop and stop.is_set()) and self.cfg["selection"].get("distill"):
-                self._distill(ex, stop)
+                if rem is not None and rem < 0:
+                    self.store.set("notes", self.store.get("notes", []) + ["budget: distillation skipped "
+                                                                           "(search.total_seconds reached)"])
+                else:
+                    self._distill(ex, stop)
             if not (stop and stop.is_set()):
                 self._profile()
             if not (stop and stop.is_set()) and self.cfg["selection"].get("ensemble"):
@@ -920,14 +925,56 @@ class Study:
             front = [t for t, v in pts if not any(self._dominates(w, v) for _, w in pts)]
             ranked = front + [t for t in ranked if t not in front]
             k = max(k, min(len(front), 2 * k))
-        for t in ranked[:k]:
-            key = (t["candidate"], json.dumps(t["config"], sort_keys=True))
-            if key in have:
-                continue
+        todo = [t for t in ranked[:k] if (t["candidate"], json.dumps(t["config"], sort_keys=True)) not in have]
+        if self.cfg["search"].get("total_seconds") and todo:
+            todo, seeds = self._fit_budget(todo, seeds)
+        for t in todo:
             if stop and stop.is_set():
                 return
             tid = self.store.add("shortlist", t["candidate"], t["config"], seeds, 1.0)
             self._execute(ex, tid, t["candidate"], t["config"], seeds, 1.0, "shortlist")
+
+    def remaining_seconds(self) -> float | None:
+        total = self.cfg["search"].get("total_seconds")
+        if not total:
+            return None
+        start = self.store.get("started") or time.time()
+        return start + float(total) + self.store.get("paused_seconds", 0) - time.time()
+
+    def _fit_cost(self, t) -> float:
+        """Seconds for one model fit of a search trial's configuration (its measured wall time per fold x seed)."""
+        r = t["result"] or {}
+        fits = max(1, int(r.get("folds") or 1) * len(r.get("seeds") or [1]))
+        return float((r.get("cost") or {}).get("wall_s") or 1.0) / fits / max(float(t.get("fidelity") or 1.0), 0.05)
+
+    def _fit_budget(self, todo: list, seeds: list) -> tuple[list, list]:
+        """Whole-study budget (search.total_seconds): keep the shortlist re-evaluation, the refit and the sealed test
+        inside it. Fewer seeds first, then fewer shortlist entries; the best configuration is always re-evaluated
+        (with one seed when nothing else fits). Every adaptation is recorded as a note."""
+        left = self.remaining_seconds()
+        folds = len(json.loads((self.dir / "data" / "folds.json").read_text()))
+        cost = [self._fit_cost(t) for t in todo]
+        reserve = 3.0 * max(cost)                    # refit on all development data + sealed-test scoring
+        notes = self.store.get("notes", [])
+        for n_seeds in (len(seeds), 1):
+            keep, spent = [], 0.0
+            for t, c in zip(todo, cost):              # in rank order: never skip a better configuration
+                need = c * folds * n_seeds * 1.2
+                if spent + need + reserve > left:
+                    break
+                keep.append(t)
+                spent += need
+            if keep:
+                break
+        if not keep:
+            keep, n_seeds = todo[:1], 1
+            self.store.set("notes", notes + [f"budget: {left:.0f} s left before the shortlist; the best configuration "
+                                             "is re-evaluated with one seed anyway (the study will exceed "
+                                             "search.total_seconds)"])
+        elif n_seeds < len(seeds) or len(keep) < len(todo):
+            self.store.set("notes", notes + [f"budget: shortlist {len(keep)} of {len(todo)} configurations with "
+                                             f"{n_seeds} seed(s) to stay within search.total_seconds"])
+        return keep, seeds[:n_seeds]
 
     def input_spec(self, cfg: dict | None = None) -> dict:
         """What the deployed model reads: kind, channels and *effective* window (after the searched window and
@@ -1364,6 +1411,12 @@ class Study:
         elif cand.adapter == "anomaly_ae":
             from .adapters.anomaly import AEAnomaly
             ad = AEAnomaly()
+        elif cand.adapter == "rocket":
+            from .adapters.rocket import RocketAdapter
+            ad = RocketAdapter(meta_ds["task"].endswith("classification"), len(meta_ds["classes"]))
+        elif cand.adapter == "pretrained_anomaly":
+            from .adapters.pretrained_anomaly import PretrainedAnomaly
+            ad = PretrainedAnomaly(cand.family)
         else:
             from .adapters.deep import DeepAdapter
             ad = DeepAdapter(cand.family, meta_ds["task"].endswith("classification"), len(meta_ds["classes"]))
@@ -1542,7 +1595,7 @@ class Study:
             raise StudyError("export formats: onnx, native")
         if cand is None:
             raise StudyError("an ensemble exports natively (use --format native): one model file per member")
-        if cand.adapter in ("anomaly", "forecast", "foundation", "custom"):
+        if cand.adapter in ("anomaly", "forecast", "foundation", "custom", "pretrained_anomaly", "rocket"):
             raise StudyError(f"{cand.id} exports natively only (use --format native); ONNX for it is ongoing")
         ds = load_subset(self.dir / "data" / "dev.npz")
         ex = preprocess.build(ds, np.arange(min(ds.n, 4000)), self.cfg, man["config"])
@@ -1553,7 +1606,7 @@ class Study:
             sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
             ref = ad.net(__import__("torch").tensor(X)).detach().numpy()
             got = sess.run(None, {"x": X.astype(np.float32)})[0]
-        elif cand.adapter in ("anomaly", "forecast", "foundation", "custom"):
+        elif cand.adapter in ("anomaly", "forecast", "foundation", "custom", "pretrained_anomaly", "rocket"):
             raise StudyError(f"{cand.id} exports natively only (use --format native); ONNX for it is ongoing")
         else:
             try:

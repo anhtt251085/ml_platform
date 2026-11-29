@@ -188,6 +188,9 @@ def validate(raw: dict) -> dict:
     if not isinstance(obj, list) or not obj or obj[0] != "primary" or any(o not in OBJECTIVES for o in obj) \
             or len(set(obj)) != len(obj):
         p.append(f"search.objectives: a list starting with primary, from {', '.join(OBJECTIVES)}")
+    s.setdefault("total_seconds", None)           # whole-study wall budget: search + shortlist + refit + test
+    if s["total_seconds"] is not None and (not isinstance(s["total_seconds"], (int, float)) or s["total_seconds"] <= 0):
+        p.append("search.total_seconds: a positive number of seconds (or null)")
     s.setdefault("focus", 3)                      # after the defaults, search only the best k families (0 = all)
     if not isinstance(s["focus"], int) or s["focus"] < 0:
         p.append("search.focus: number of best families to keep searching after the defaults (0 = all)")
@@ -206,6 +209,9 @@ def validate(raw: dict) -> dict:
         v = fe.get(k)
         if v is not None and (not isinstance(v, list) or not v or not all(isinstance(x, int) and x >= 1 for x in v)):
             p.append(f"search.front_end.{k} must be a list of positive integers")
+    if fe.get("stft_nfft") and any((v & (v - 1)) or not 4 <= v <= 1024 for v in fe["stft_nfft"]
+                                   if isinstance(v, int)):
+        p.append("search.front_end.stft_nfft: powers of two from 4 to 1024 (the on-device FFT is radix-2)")
     for k in ("max_trials", "max_wall_seconds", "startup_random_trials"):
         if not isinstance(s.get(k), int) or s[k] < 1:
             p.append(f"search.{k} must be a positive integer")

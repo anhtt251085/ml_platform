@@ -37,6 +37,8 @@ def main(argv=None):
     sp.add_argument("suite")
     sp.add_argument("--out", default="bench_out")
     sp.add_argument("--budget", type=int, help="override budget_seconds")
+    sp.add_argument("--repeats", help="comma-separated seeds (one study per dataset and seed), e.g. 0,1,2")
+    sp.add_argument("--systems", help="comma-separated systems, e.g. sai_automl,aeon_rocket")
     a = ap.parse_args(argv)
     from . import config as C
     from .study import Study, StudyError, open_study
@@ -52,6 +54,10 @@ def main(argv=None):
             suite = bench.load_suite(a.suite)
             if a.budget:
                 suite["budget_seconds"] = a.budget
+            if a.repeats:
+                suite["repeats"] = [int(v) for v in a.repeats.split(",") if v.strip()]
+            if a.systems:
+                suite["systems"] = [v.strip() for v in a.systems.split(",") if v.strip()]
             res = bench.run(suite, a.out)
             print((Path(a.out) / "results.md").read_text())
             _print(res["summary"])

@@ -60,7 +60,8 @@ class Candidate:
         if self.adapter_path:
             return self.adapter_path
         cls = {"classical": "ClassicalAdapter", "deep": "DeepAdapter", "anomaly": "ClassicalAnomaly",
-               "anomaly_ae": "AEAnomaly", "forecast": "ForecastAdapter", "foundation": "FoundationAdapter"}[self.adapter]
+               "anomaly_ae": "AEAnomaly", "forecast": "ForecastAdapter", "foundation": "FoundationAdapter",
+               "pretrained_anomaly": "PretrainedAnomaly", "rocket": "RocketAdapter"}[self.adapter]
         mod = {"anomaly_ae": "anomaly", "forecast": "forecasting"}.get(self.adapter, self.adapter)
         return f"sai_automl.adapters.{mod}:{cls}"
 
@@ -177,6 +178,10 @@ CANDIDATES: list[Candidate] = [
               license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
               notes="small 2-D CNN for frames / spectrograms (conv k x k SAME, max-pool 2, GAP, dense): SAI Core; "
                     "on 1-D signals when search.front_end.stft_nfft is set (spectrogram front end)"),
+    Candidate("rocket", "rocket", SEQ, "sequence_raw", "rocket", Space([C("kernels", [500, 1000, 2000, 5000], default=2000)]),
+              ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=NO_SAI,
+              notes="ROCKET: random dilated kernels + ridge (Dempster et al., 2020); strong on small time-series "
+                    "sets; PPV pooling has no SAI lowering yet"),
     Candidate("nas1d", "nas1d", SEQ, "sequence_raw", "deep", Space(NAS_SPACE), ("torch",), supports_missing=False,
               fit_mode="iterative", resources=("cpu", "gpu"), license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
               opt_in=True, notes="architecture search (L1): 1-5 conv blocks, per-block width / kernel / dilation / "
@@ -205,6 +210,15 @@ CANDIDATES += [
               Space([C("grid", [2, 3, 4, 6], default=4), F("shrinkage", 0.01, 0.5, log=True, default=0.1)]), ("numpy",),
               license_status="engine (NumPy)", notes="PaDiM-style: a Gaussian per frame patch on raw patch statistics "
                                                       "(not pretrained CNN features); score = worst patch Mahalanobis"),
+    Candidate("patchcore", "patchcore", ANO, "image_raw", "pretrained_anomaly",
+              Space([F("coreset", 0.02, 0.3, log=True, default=0.1)]), ("torch",), foundation=True, deploy=NO_SAI,
+              license_status="ResNet-18 ImageNet weights (torchvision; BSD-3-Clause code, ImageNet terms)",
+              notes="PatchCore on pretrained ResNet-18 features (research baseline; weights downloaded once)"),
+    Candidate("padim", "padim", ANO, "image_raw", "pretrained_anomaly",
+              Space([C("dims", [32, 64, 100], default=64), F("shrinkage", 1e-3, 0.3, log=True, default=0.01)]),
+              ("torch",), foundation=True, deploy=NO_SAI,
+              license_status="ResNet-18 ImageNet weights (torchvision; BSD-3-Clause code, ImageNet terms)",
+              notes="PaDiM on pretrained ResNet-18 features (research baseline; weights downloaded once)"),
     Candidate("one_class_svm", "one_class_svm", ANO, "tabular", "anomaly",
               Space([F("nu", 0.01, 0.3, log=True, default=0.05), C("gamma", ["scale", "auto"], default="scale")]),
               ("sklearn",)),
@@ -269,7 +283,7 @@ ALIASES = {"ridge_features": "linear", "ridge": "linear", "logistic": "linear", 
 ONGOING = [
     ("svm", TAB, "P1", None), ("knn", TAB, "P1", None), ("ebm_gam", TAB, "P1", None),
     ("ft_transformer", TAB, "P1", None), ("realmlp", TAB, "P1", None), ("tabm", TAB, "P1", None),
-    ("minirocket", SEQ, "P1", None), ("inceptiontime", SEQ, "P1", "core"), ("resnet1d", SEQ, "P1", "core"),
+    ("inceptiontime", SEQ, "P1", "core"), ("resnet1d", SEQ, "P1", "core"),
     ("cnn_rnn_hybrid", SEQ, "P1", "xmodels"), ("state_space", SEQ, "P1", None), ("pretrained_encoder", SEQ, "P1", None),
     ("tft_nbeats_patchtst", ("forecasting",), "P1", None), ("timesfm_moirai_tirex", ("forecasting",), "P1 (foundation)", None),
     ("lof_matrix_profile_usad", ("anomaly_detection",), "P1", None),

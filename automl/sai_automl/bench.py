@@ -30,7 +30,9 @@ import numpy as np
 from . import config as C
 from . import metrics as M
 
-SYSTEMS = ("sai_automl", "flaml", "autogluon")
+SYSTEMS = ("sai_automl", "flaml", "autogluon", "aeon_rocket", "statsforecast")
+APPLIES = {"flaml": ("tabular_",), "autogluon": ("tabular_",), "aeon_rocket": ("sequence_",),
+           "statsforecast": ("forecasting",)}
 
 
 def synthetic(kind: str, seed: int = 0, n: int = 600) -> dict:
@@ -68,7 +70,7 @@ def load_suite(path: str) -> dict:
     from .public import SUITES
     if path in SUITES:
         return {"name": path, "budget_seconds": 60, "repeats": [0], "preset": "smoke",
-                "systems": ["sai_automl", "flaml", "autogluon"], "datasets": json.loads(json.dumps(SUITES[path]))}
+                "systems": list(SYSTEMS), "datasets": json.loads(json.dumps(SUITES[path]))}
     import yaml
     s = yaml.safe_load(Path(path).read_text())
     base = Path(path).parent
@@ -94,6 +96,10 @@ def _installed(system: str) -> str | None:
                 raise ImportError
         elif system == "autogluon":
             import autogluon.tabular  # noqa: F401 - availability check
+        elif system == "aeon_rocket":
+            from aeon.classification.convolution_based import RocketClassifier  # noqa: F401
+        elif system == "statsforecast":
+            from statsforecast.models import AutoETS  # noqa: F401
     except Exception:              # noqa: BLE001 - missing package or missing extras
         return f"blocked: install {'flaml[automl]' if system == 'flaml' else system}"
     return None
@@ -141,6 +147,7 @@ def _study_cfg(d: dict, suite: dict, seed: int, study: str, src: dict) -> dict:
                        "models": d.get("models", "auto"),
                        "search": {"preset": suite["preset"],    # search gets 60%: shortlist + refit use the rest
                                   "max_wall_seconds": max(5, int(0.6 * suite["budget_seconds"])),
+                                  "total_seconds": float(suite["budget_seconds"]),
                                   "max_trials": int(d.get("max_trials", 200)), "seed": seed},
                        "quantization": {"mode": "none"}, "execution": {"backend": "inline"}})
 
@@ -159,7 +166,71 @@ def _table(st):
     return pipe.transform(ex_d), np.asarray(ex_d.y), pipe.transform(ex_t), np.asarray(ex_t.y), ds_d
 
 
+class _ETS:
+    """statsforecast AutoETS per series, as a forecasting adapter for the engine's own sealed-test evaluation."""
+
+    def __init__(self, season):
+        self.season = season
+
+    def predict(self, b):
+        from statsforecast.models import AutoETS
+        H = b.y_out.shape[1]
+        out = []
+        for hist in b.scale_hist:
+            h = np.asarray(hist, np.float64)
+            m = AutoETS(season_length=self.season or 1)
+            try:
+                out.append(m.forecast(y=h, h=H)["mean"])
+            except Exception:                # noqa: BLE001 - too short for the seasonal model: naive
+                out.append(np.repeat(h[-1], H))
+        return np.asarray(out), None
+
+
+def _external_sequence(system: str, st, seed: int) -> dict:
+    """aeon ROCKET (random convolutional kernels + ridge) on the study's raw development / test windows."""
+    from . import preprocess
+    from .trial import load_subset
+    t0 = time.time()
+    parts = []
+    for f in (st.dir / "data" / "dev.npz", st.dir / "sealed" / "test.npz"):
+        ds = load_subset(f)
+        parts.append((preprocess.build(ds, np.arange(ds.n), st.cfg), ds))
+    (ed, ds_d), (et, _) = parts
+    cls = ds_d.classification
+    if cls:
+        from aeon.classification.convolution_based import RocketClassifier
+        m = RocketClassifier(n_kernels=2000, random_state=seed)
+        m.fit(ed.X.astype(np.float64), np.asarray(ed.y))
+        pr = m.predict_proba(et.X.astype(np.float64))
+        full = np.zeros((len(pr), len(ds_d.classes)))
+        for j, c in enumerate(m.classes_):
+            full[:, int(c)] = pr[:, j]
+        pred = full
+    else:
+        from aeon.regression.convolution_based import RocketRegressor
+        m = RocketRegressor(n_kernels=2000, random_state=seed)
+        m.fit(ed.X.astype(np.float64), np.asarray(ed.y, np.float64))
+        pred = m.predict(et.X.astype(np.float64))
+    rul = st.primary == "rul_score" or "rul" in str(st.cfg["data"].get("target", "")).lower()
+    mm = M.compute(st.cfg["task"], et.y, np.asarray(pred, np.float64), len(ds_d.classes), rul)
+    return {"primary": M.value(mm, st.primary), "wall_s": time.time() - t0, "n_test": int(len(et.y))}
+
+
+def _external_forecast(st) -> dict:
+    from . import forecasting
+    from .trial import load_subset
+    t0 = time.time()
+    fs = forecasting.settings(st.cfg)
+    ev = forecasting.evaluate(load_subset(st.dir / "data" / "dev.npz"), load_subset(st.dir / "sealed" / "test.npz"),
+                              st.cfg, _ETS(fs["season"]), {}, None)
+    return {"primary": M.value(ev["metrics"], st.primary), "wall_s": time.time() - t0, "n_test": ev["n"]}
+
+
 def _external(system: str, st, budget: float, seed: int) -> dict:
+    if system == "aeon_rocket":
+        return _external_sequence(system, st, seed)
+    if system == "statsforecast":
+        return _external_forecast(st)
     Xd, yd, Xt, yt, ds = _table(st)
     cls = ds.classification
     t0 = time.time()
@@ -214,11 +285,13 @@ def run(suite: dict, out: str | Path) -> dict:
                         st.freeze()
                         r = st.evaluate_sealed()
                         row.update(status="ok", primary=r["primary"], wall_s=time.time() - t0, n_test=r["n"],
-                                   selected=r["candidate"])
+                                   selected=r["candidate"],
+                                   within_budget=(time.time() - t0) <= 1.1 * float(suite["budget_seconds"]),
+                                   budget_notes=[n for n in st.status()["notes"] if n.startswith("budget")])
                         if d.get("cmapss"):         # official C-MAPSS scoring: each test engine's last cycle
                             row["official"] = last_cycle_rul(st)
-                    elif not task.startswith("tabular"):
-                        row.update(status="not applicable: tabular systems only")
+                    elif not task.startswith(APPLIES.get(system, ("",))):
+                        row.update(status=f"not applicable: {system} runs on {', '.join(APPLIES[system])} tasks")
                     elif _installed(system):
                         row.update(status=_installed(system))
                     else:
