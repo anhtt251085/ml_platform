@@ -75,10 +75,10 @@ def test_invalid_configs_are_rejected_with_every_problem():
     with pytest.raises(C.ConfigError) as e:
         C.validate({"schema_version": 2, "study": "bad name!", "task": "forecasting", "data": {},
                     "protocol": {"split": "kfold", "inner_folds": 1}, "selection": {"ensemble": True, "final_test": "open"},
-                    "search": {"scheduler": "asha"}, "constraints": {"max_speed": 3}})
+                    "search": {"scheduler": "bohb"}, "constraints": {"max_speed": 3}})
     msg = " ".join(e.value.problems)
     for part in ("schema_version", "study:", "ongoing feature", "data.path", "inner_folds", "ensemble",
-                 "final_test", "ASHA", "max_speed"):
+                 "final_test", "BOHB", "max_speed"):
         assert part in msg, part
     with pytest.raises(C.ConfigError, match="data.entity"):
         C.validate({"schema_version": 1, "study": "x", "task": "sequence_regression", "data": {"path": "x", "target": "y"}})

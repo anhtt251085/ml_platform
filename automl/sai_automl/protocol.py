@@ -67,7 +67,7 @@ def _units(ds: Dataset) -> tuple[str, np.ndarray]:
 
 def _unit_labels(ds: Dataset, units: np.ndarray, uniq: list) -> list:
     """Majority class per unit (for stratification), or a constant for regression."""
-    if not ds.classification:
+    if not ds.labelled:
         return [0] * len(uniq)
     from collections import Counter
     idx = {u: i for i, u in enumerate(uniq)}
@@ -151,7 +151,7 @@ def plan(ds: Dataset, protocol: dict, manifest_rows: dict | None = None) -> Spli
         elif grouped:
             scheme = "group_kfold" if len(dev_units) >= 2 * k else "leave_group_out"
         else:
-            scheme = "stratified_kfold" if ds.classification else "kfold"
+            scheme = "stratified_kfold" if ds.labelled else "kfold"
     folds = []
     if scheme == "rolling_origin":
         td = t[dev_rows]

@@ -67,6 +67,19 @@ mark it supported (spec rule: no "supported" without tests).
 
 ### Now (next 1-2 releases)
 
+**Status: N1-N7 built** (`sai_automl` 0.2.0, tests in `tests/test_automl_now.py`). Notes on what each became:
+N1 pre-screen with the deployment profiler, cached per architecture, infeasible configurations recorded as SKIPPED
+and never trained (also told to Optuna as constraint violations); N2 Optuna multi-objective TPE or NSGA-II, Pareto
+flags on the leaderboard, `selection.pick: pareto_knee` (closest to the normalized ideal point) as a declared
+rule; N3 simulated INT8 (per-channel weights, calibrated per-tensor activations) for deep candidates, optional QAT
+fine-tuning, selection on INT8 by default, SAI bit-exact numbers still decided at build; N4 ASHA owned by the
+engine (fold 0 of the first seed, validation loss, eta / min_epochs), pruned trials kept off the leaderboard;
+N5 window length, decimation and band count searched, windows aligned on common ends so every choice predicts the
+same target cohort; N6 `anomaly_detection` task (robust z, PCA, Isolation Forest, one-class SVM, SAI-deployable
+reconstruction autoencoder) fitted on normal data with event metrics; N7 temperature scaling, split-conformal and
+adaptive (ACI) intervals, conformal anomaly thresholds with an honest false-alarm bound, shipped as
+`calibration.json` in exports and SAI packages.
+
 | # | Feature | Why (evidence) | Fit | Effort | Acceptance |
 |---|---|---|---|---|---|
 | N1 | **SAI-in-the-loop search**: run the SAI static estimate (seconds, random weights) for every sampled configuration *before* training; reject infeasible ones (SKIPPED: "over budget on md6605") and feed RAM / flash / latency to the search as constraints | static feasibility first [3], memory decoupled from latency [4]; our live study trained a 39 KB TCN for 5 minutes before finding it 10x over budget | uses the existing `DeploymentProfiler`; cache by architecture hash | M | a constrained study never trains an infeasible config; trials saved vs unconstrained run reported |

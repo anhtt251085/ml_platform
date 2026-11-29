@@ -26,8 +26,30 @@ class Examples:
         return len(self.y)
 
 
-def build(ds: Dataset, rows: np.ndarray, cfg: dict) -> Examples:
+def front_end(cfg: dict, trial_cfg: dict | None = None) -> dict:
+    """Window / decimation / spectral bands of a trial: searched values from the trial config (N5), else the
+    study's data settings. `align` is the largest searched window, so every window choice predicts the same
+    examples (identical example ids: the target cohort never changes with the window)."""
+    tc = trial_cfg or {}
+    sfe = (cfg.get("search") or {}).get("front_end") or {}
+    d = cfg.get("data") or {}
+    W = int(tc.get("window") or d.get("window") or 64)
+    align = max([W] + [int(x) for x in sfe.get("window") or []] + [int(d.get("window") or W)])
+    return {"window": W, "align": align, "decimate": int(tc.get("decimate") or 1), "bands": int(tc.get("bands") or 4)}
+
+
+def _decimate(X: np.ndarray, d: int) -> np.ndarray:
+    if d <= 1:
+        return X
+    T = X.shape[-1] // d * d
+    if T < d:
+        raise ValueError(f"window too short to decimate by {d}")
+    return X[..., X.shape[-1] - T:].reshape(*X.shape[:-1], T // d, d).mean(-1).astype(np.float32)
+
+
+def build(ds: Dataset, rows: np.ndarray, cfg: dict, trial_cfg: dict | None = None) -> Examples:
     rows = np.asarray(rows, np.int64)
+    fe = front_end(cfg, trial_cfg)
     if ds.kind == "tabular":
         num = ds.numeric_matrix(rows).astype(np.float64)
         cat = {c: ds.columns[c][rows].astype(str) for c in ds.categorical if c in ds.features}
@@ -37,10 +59,19 @@ def build(ds: Dataset, rows: np.ndarray, cfg: dict) -> Examples:
                         ds.time[rows] if ds.time is not None else None)
     if ds.kind == "sequence_windows":
         g = ds.entity[rows] if ds.entity is not None else None
-        return Examples(ds.windows[rows].astype(np.float32), ds.target[rows],
-                        np.array([f"w{i}" for i in rows], dtype=object), g)
+        X = ds.windows[rows].astype(np.float32)
+        tc = trial_cfg or {}
+        if tc.get("window"):                       # searched window: the last W samples of each stored window (causal)
+            if int(tc["window"]) > X.shape[-1]:
+                raise ValueError(f"window {tc['window']} is longer than the stored windows ({X.shape[-1]})")
+            X = X[..., X.shape[-1] - int(tc["window"]):]
+        src = getattr(ds, "source_rows", None)
+        order = (src[rows] if src is not None else rows).astype(np.float64)
+        return Examples(_decimate(X, fe["decimate"]), ds.target[rows],
+                        np.array([f"w{i}" for i in (src[rows] if src is not None else rows)], dtype=object), g,
+                        times=order)
     # sequence_long: windows inside each entity (and run) after the split
-    W, hop = int(cfg["data"]["window"]), int(cfg["data"]["hop"])
+    W, hop, align = fe["window"], int(cfg["data"]["hop"]), fe["align"]
     ent = ds.entity[rows]
     run = ds.run[rows] if ds.run is not None else np.array([""] * len(rows), dtype=object)
     t = ds.time[rows] if ds.time is not None else rows.astype(np.float64)
@@ -50,8 +81,8 @@ def build(ds: Dataset, rows: np.ndarray, cfg: dict) -> Examples:
     for e, r in keys:
         m = np.flatnonzero((ent == e) & (run == r))
         m = m[np.argsort(t[m], kind="stable")]
-        for s in range(0, len(m) - W + 1, hop):
-            seg = m[s:s + W]
+        for e_ in range(align - 1, len(m), hop):          # same window ends for every window choice
+            seg = m[e_ - W + 1:e_ + 1]
             Xs.append(chans[:, seg])
             ys.append(ds.target[rows[seg[-1]]])
             ids.append(f"{e}|{r}|{t[seg[-1]]:g}")
@@ -60,7 +91,7 @@ def build(ds: Dataset, rows: np.ndarray, cfg: dict) -> Examples:
     if not Xs:
         return Examples(np.zeros((0, len(ds.features), W), np.float32), ds.target[:0], np.array([], dtype=object),
                         np.array([], dtype=object))
-    X = np.stack(Xs).astype(np.float32)
+    X = _decimate(np.stack(Xs).astype(np.float32), fe["decimate"])
     if not np.isfinite(X).all():
         X = np.nan_to_num(X)              # missing samples inside a window: zero after scaling (masking is ongoing)
     return Examples(X, np.asarray(ys), np.array(ids, dtype=object), np.array(gs, dtype=object),
@@ -93,12 +124,13 @@ class Pipeline:
     """fit(train examples) -> state; transform(examples) -> model input. `view` = 'table' (classical models: the
     tabular matrix, or window features for sequences) or 'sequence' (deep sequence models: [N, C, T])."""
 
-    def __init__(self, view: str):
+    def __init__(self, view: str, bands: int = 4):
         self.view = view
+        self.bands = int(bands)
         self.state: dict = {}
 
     def _table(self, ex: Examples) -> np.ndarray:
-        return window_features(ex.X)[0] if ex.X.ndim == 3 else ex.X
+        return window_features(ex.X, self.bands)[0] if ex.X.ndim == 3 else ex.X
 
     def fit(self, ex: Examples) -> "Pipeline":
         if self.view == "sequence":

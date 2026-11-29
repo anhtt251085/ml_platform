@@ -67,10 +67,20 @@ def test_automl_study_through_the_platform(client):
 
 
 def test_ongoing_tasks_and_permissions(client):
-    an = client.post("/api/datasets/demo", json={"template_id": "vib-anomaly", "per_class": 30})
-    if an.status_code == 200:
-        r = client.post("/api/automl/studies", json={"dataset_id": an.json()["id"]})
-        assert r.status_code == 400 and "ongoing" in r.text
+    an = client.post("/api/datasets/demo", json={"template_id": "vibration-anomaly", "per_class": 30})
+    assert an.status_code == 200, an.text          # anomaly detection is supported since the "Now" roadmap (N6)
+    if True:
+        client.post("/api/admin/queue/pause", json={"paused": True})
+        try:
+            r = client.post("/api/automl/studies", json={"dataset_id": an.json()["id"], "anomaly_far": 0.02,
+                                                         "scheduler": "asha", "quantization": "qat"})
+            assert r.status_code == 200, r.text
+            from backend import pipeline
+            pipeline.cancel(r.json()["id"])
+        finally:
+            client.post("/api/admin/queue/pause", json={"paused": False})
+        bad = client.post("/api/automl/studies", json={"dataset_id": an.json()["id"], "objectives": ["ram_bytes"]})
+        assert bad.status_code == 200 or "profiler" in bad.text
     bad = client.post("/api/automl/studies", json={"dataset_id": client.post(
         "/api/datasets/demo", json={"template_id": "gas-sense", "per_class": 30}).json()["id"], "preset": "huge"})
     assert bad.status_code == 400
@@ -92,6 +102,9 @@ def test_candidate_to_sai_spec_mapping():
     for cid in ("random_forest", "linear"):
         with pytest.raises(ValueError, match="unsupported"):
             automl_bridge.to_spec(cid, {}, seq)
+    ae = automl_bridge.to_spec("reconstruction_ae", {"width": 8, "layers": 2, "bottleneck": 4, "kernel": 3},
+                               {"kind": "sequence_windows", "channels": 3, "window": 32, "n_out": 96, "autoencoder": True})
+    assert [x["op"] for x in ae["layers"]] == ["conv", "conv", "fc"] and ae["outputs"] == 96
     tab = {"kind": "tabular", "features": ["a", "b", "c"], "n_out": 2}
     assert automl_bridge.to_spec("mlp", {"width": 8, "layers": 2}, tab)["layers"][0]["op"] == "fc"
 

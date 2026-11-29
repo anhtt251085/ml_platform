@@ -660,6 +660,9 @@ def run_train(ctx: Ctx, p: dict):
         for name in ("model.onnx", "preprocessing.json", "sai_app.h", "sai_app_prepare.h", "main_example.c",
                      "report.json", "MODEL_CARD.md"):
             z.write(ctx.dir / name, Path("sai_package") / name)
+        if p.get("automl_calibration"):            # AutoML N7: calibration / threshold / interval constants
+            (ctx.dir / "calibration.json").write_text(json.dumps(p["automl_calibration"], indent=1, default=float))
+            z.write(ctx.dir / "calibration.json", Path("sai_package") / "calibration.json")
         for f in ("sai_prep.c", "sai_prep.h"):
             z.write(preprocess.SRC / f, Path("sai_package") / f)
         if meta.get("frontend"):
@@ -768,6 +771,9 @@ def _finish_sequence(ctx, p, tpl, meta, v, variants, chosen, note, goal, targets
         for name in ("model.onnx", "preprocessing.json", "sai_app.h", "sai_app_prepare.h", "main_example.c",
                      "report.json", "MODEL_CARD.md"):
             z.write(ctx.dir / name, Path("sai_package") / name)
+        if p.get("automl_calibration"):            # AutoML N7: calibration / threshold / interval constants
+            (ctx.dir / "calibration.json").write_text(json.dumps(p["automl_calibration"], indent=1, default=float))
+            z.write(ctx.dir / "calibration.json", Path("sai_package") / "calibration.json")
         for f in ("sai_prep.c", "sai_prep.h"):
             z.write(preprocess.SRC / f, Path("sai_package") / f)
         z.writestr("sai_package/EVALUATION_ONLY.txt", f"Evaluation only: {eval_reason}. Not for deployment.\n")

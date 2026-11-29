@@ -67,12 +67,29 @@ def make_adapter(cand, ds, cfg):
     if cand.adapter == "classical":
         from .adapters.classical import ClassicalAdapter
         return ClassicalAdapter(cand.family, ds.classification, n_classes)
+    if cand.adapter == "anomaly":
+        from .adapters.anomaly import ClassicalAnomaly
+        return ClassicalAnomaly(cand.family)
+    if cand.adapter == "anomaly_ae":
+        from .adapters.anomaly import AEAnomaly
+        return AEAnomaly()
     from .adapters.deep import DeepAdapter
     return DeepAdapter(cand.family, ds.classification, n_classes, bool(cfg["protocol"].get("causal", True)))
 
 
-def view_of(cand) -> str:
-    return "sequence" if cand.input_kind == "sequence_raw" else "table"
+def view_of(cand, kind: str | None = None) -> str:
+    if cand.input_kind == "sequence_raw" or (cand.input_kind == "auto" and kind and kind != "tabular"):
+        return "sequence"
+    return "table"
+
+
+def quantizable(cand) -> bool:
+    """Deep models get a simulated INT8 twin (N3); classical models are evaluated in float."""
+    return cand.adapter in ("deep", "anomaly_ae")
+
+
+class Pruned(Exception):
+    pass
 
 
 def _rusage():
@@ -80,8 +97,40 @@ def _rusage():
     return s.ru_utime + s.ru_stime + c.ru_utime + c.ru_stime, max(s.ru_maxrss, c.ru_maxrss) * 1024
 
 
+def asha_rungs(max_epochs: int, min_epochs: int, eta: int) -> list[int]:
+    out, r = [], min_epochs
+    while r < max_epochs:
+        out.append(int(r))
+        r *= eta
+    return out
+
+
+def _split_normals(ex, frac: float, seed: int):
+    """Normal training examples -> (fit, calibration) for the anomaly threshold; by group when groups exist."""
+    norm = np.flatnonzero(np.asarray(ex.y) == 0)
+    if ex.groups is not None:
+        gs = sorted(set(np.asarray(ex.groups)[norm].tolist()), key=str)
+        if len(gs) >= 4:
+            rng = np.random.default_rng(seed)
+            cal_g = set(rng.choice(gs, max(1, int(round(len(gs) * frac))), replace=False).tolist())
+            m = np.array([g in cal_g for g in np.asarray(ex.groups)[norm]])
+            return norm[~m], norm[m]
+    if ex.times is not None:                       # no usable groups: the latest normal examples calibrate
+        norm = norm[np.argsort(np.asarray(ex.times)[norm], kind="stable")]
+    k = max(1, int(round(len(norm) * frac)))
+    return norm[:-k], norm[-k:]
+
+
+def _subset(ex, idx):
+    return preprocess.Examples(ex.X[idx], np.asarray(ex.y)[idx], ex.ids[idx],
+                               ex.groups[idx] if ex.groups is not None else None, None,
+                               {k: v[idx] for k, v in (ex.cat or {}).items()} or None,
+                               ex.times[idx] if ex.times is not None else None)
+
+
 def run_trial(spec: dict) -> dict:
     """spec: {trial_id, study_dir, cfg, candidate, config, folds, seeds, fidelity, budget, dev_data, prune}."""
+    from . import calibration as CAL
     t0 = time.time()
     cpu0, _ = _rusage()
     tdir = Path(spec["study_dir"]) / "trials" / str(spec["trial_id"])
@@ -94,6 +143,13 @@ def run_trial(spec: dict) -> dict:
     primary = cfg["protocol"]["primary_metric"]
     lower = primary in LOWER_IS_BETTER
     rul = primary == "rul_score" or "rul" in str(cfg["data"].get("target", "")).lower()
+    q = cfg.get("quantization") or {"mode": "none"}
+    an = cfg.get("anomaly") or {}
+    cal_cfg = cfg.get("calibration") or {}
+    is_anom = task == "anomaly_detection"
+    pr = spec.get("prune") or {}
+    asha = pr.get("asha")
+    rung_values: dict = {}
     try:
         cand = registry.get(spec["candidate"])
         why = cand.available()
@@ -107,78 +163,137 @@ def run_trial(spec: dict) -> dict:
             if bad:
                 return {"status": "SKIPPED", "reason": bad}
         n_classes = len(ds.classes)
-        fold_rows, oof = [], {"id": [], "y": [], "pred": [], "group": [], "fold": [], "seed": []}
+        fe = preprocess.front_end(cfg, spec["config"])
+        do_q = q.get("mode", "none") != "none" and quantizable(cand)
+        fold_rows = []
+        oof = {"id": [], "y": [], "pred": [], "group": [], "fold": [], "seed": [], "time": []}
+        if do_q:
+            oof["pred_int8"] = []
         info = {}
         mlog = open(tdir / "metrics.jsonl", "w")
         for seed in spec["seeds"]:
             for fi, (tr, va) in enumerate(spec["folds"]):
-                ex_tr = preprocess.build(ds, np.asarray(tr), cfg)
-                ex_va = preprocess.build(ds, np.asarray(va), cfg)
+                ex_tr = preprocess.build(ds, np.asarray(tr), cfg, spec["config"])
+                ex_va = preprocess.build(ds, np.asarray(va), cfg, spec["config"])
                 if len(ex_tr) < 2 or len(ex_va) < 1:
                     raise ValueError(f"fold {fi}: {len(ex_tr)} training / {len(ex_va)} validation examples "
                                      "(window longer than the entities?)")
-                pipe = preprocess.Pipeline(view_of(cand)).fit(ex_tr)
+                cal_part = None
+                if is_anom:                                # fit on normal examples only; calibrate the threshold
+                    fit_idx, cal_idx = _split_normals(ex_tr, float(an.get("calibration_fraction", 0.25)), int(seed) + fi)
+                    if len(fit_idx) < 4 or len(cal_idx) < 2:
+                        raise ValueError(f"fold {fi}: too few normal examples to fit and calibrate")
+                    cal_part = _subset(ex_tr, cal_idx)
+                    ex_tr = _subset(ex_tr, fit_idx)
+                pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex_tr)
                 Xtr, Xva = pipe.transform(ex_tr), pipe.transform(ex_va)
                 ad = make_adapter(cand, ds, cfg)
                 budget = {"seed": int(seed) * 1000 + fi, "threads": spec["budget"].get("threads", 1),
                           "device": spec["budget"].get("device", "cpu"),
                           "epochs": max(1, int(round(spec["budget"].get("max_epochs", 30) * spec["fidelity"]))),
-                          "max_seconds": spec["budget"].get("trial_seconds", 1800) / max(1, len(spec["folds"]) * len(spec["seeds"]))}
+                          "max_seconds": spec["budget"].get("trial_seconds", 1800) / max(1, len(spec["folds"]) * len(spec["seeds"])),
+                          "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" else 0}
+                first = fi == 0 and seed == spec["seeds"][0]
 
                 def cb(step, fidelity, value=None):
                     hb.write_text(json.dumps({"t": time.time(), "fold": fi, "step": step}))
-                info = ad.fit((Xtr, ex_tr.y), (Xva, ex_va.y), spec["config"], budget, cb)
+                    # ASHA (N4): at each rung, continue only if in the top 1/eta of trials that reached it
+                    # (same fold, same fidelity, same cohort: fold 0 of the first seed, validation loss)
+                    if asha and first and value is not None and step in asha["rungs"]:
+                        rung_values[str(step)] = float(value)
+                        others = asha["seen"].get(str(step), [])
+                        if len(others) >= asha["eta"] - 1:
+                            allv = sorted(others + [float(value)])
+                            keep = max(1, len(allv) // asha["eta"])
+                            if float(value) > allv[keep - 1]:
+                                raise Pruned(f"ASHA rung {step} epochs: validation loss {value:.4g} not in the top "
+                                             f"1/{asha['eta']} of {len(allv)}")
+                info = ad.fit((Xtr, ex_tr.y), (Xva, ex_va.y) if not is_anom else (Xva[np.asarray(ex_va.y) == 0], None),
+                              spec["config"], budget, cb)
                 pred = ad.predict(Xva, output_kind="auto")
-                m = M.compute(task, ex_va.y, pred, n_classes, rul)
+                pred_q = None
+                if do_q:
+                    from .adapters.quant import int8_copy
+                    qa, _ = int8_copy(ad, Xtr, int(q.get("calibration_examples", 256)))
+                    pred_q = qa.predict(Xva, output_kind="auto")
+                if is_anom:
+                    Xcal = pipe.transform(cal_part)
+                    cal_scores = ad.predict(Xcal)
+                    thr = CAL.anomaly_threshold(cal_scores, float(cal_cfg.get("anomaly_far", 0.01)))["threshold"]
+                    kw = dict(groups=ex_va.groups, times=ex_va.times, debounce=int(an.get("debounce", 1)),
+                              tolerance=int(an.get("tolerance", 0)), step_seconds=cfg["data"].get("step_seconds"))
+                    m = M.anomaly(ex_va.y, pred, thr, **kw)
+                    mq = None
+                    if pred_q is not None:
+                        thr_q = CAL.anomaly_threshold(qa.predict(Xcal), float(cal_cfg.get("anomaly_far", 0.01)))["threshold"]
+                        mq = M.anomaly(ex_va.y, pred_q, thr_q, **kw)
+                else:
+                    m = M.compute(task, ex_va.y, pred, n_classes, rul)
+                    mq = M.compute(task, ex_va.y, pred_q, n_classes, rul) if pred_q is not None else None
                 row = {"seed": seed, "fold": fi, "n_train": len(ex_tr), "n_valid": len(ex_va),
                        primary: M.value(m, primary), "metrics": {k: v for k, v in m.items() if k != "confusion"},
                        "fit": info, "time": time.time() - t0}
+                if mq is not None:
+                    row["int8_" + primary] = M.value(mq, primary)
                 mlog.write(json.dumps(row, default=float) + "\n")
                 mlog.flush()
                 fold_rows.append(row)
-                pv = pred.tolist() if pred.ndim == 1 else pred.tolist()
                 oof["id"] += ex_va.ids.tolist()
                 oof["y"] += np.asarray(ex_va.y).tolist()
-                oof["pred"] += pv
+                oof["pred"] += pred.tolist()
+                if do_q:
+                    oof["pred_int8"] += pred_q.tolist()
                 oof["group"] += (ex_va.groups.tolist() if ex_va.groups is not None else [None] * len(ex_va))
+                oof["time"] += (np.asarray(ex_va.times).tolist() if ex_va.times is not None else [None] * len(ex_va))
                 oof["fold"] += [fi] * len(ex_va)
                 oof["seed"] += [seed] * len(ex_va)
-                if fi == 0 and seed == spec["seeds"][0]:
+                if first:
                     ad.save(tdir / "checkpoint")
                     (tdir / "checkpoint" / "pipeline.json").write_text(json.dumps(pipe.state))
-                # median pruning after the first fold (single owner: this engine; no scheduler pruning)
-                pr = spec.get("prune")
+                # median pruning after the first fold (alternative single owner to ASHA)
                 v = row[primary]
-                if pr and fi == 0 and seed == spec["seeds"][0] and pr.get("first_fold") and v is not None:
+                if pr.get("first_fold") and first and v is not None:
                     med = float(np.median(pr["first_fold"]))
                     if (v > med) if lower else (v < med):
                         mlog.close()
                         return {"status": "PRUNED", "reason": f"fold 0 {primary} {v:.4g} worse than median {med:.4g}",
-                                "first_fold": v, "cost": _cost(t0, cpu0, info)}
+                                "first_fold": v, "rungs": rung_values, "cost": _cost(t0, cpu0, info)}
         mlog.close()
         vals = [r[primary] for r in fold_rows if r[primary] is not None]
         if not vals:
-            return {"status": "FAILED", "reason": f"{primary} undefined on every fold"}
+            return {"status": "FAILED", "reason": f"{primary} undefined on every fold", "rungs": rung_values}
+        qvals = [r.get("int8_" + primary) for r in fold_rows if r.get("int8_" + primary) is not None]
         agg = {}
         for k in fold_rows[0]["metrics"]:
             xs = [r["metrics"][k] for r in fold_rows if isinstance(r["metrics"].get(k), (int, float))]
             if xs:
                 agg[k] = {"mean": float(np.mean(xs)), "std": float(np.std(xs))}
-        pred_arr = np.asarray(oof["pred"])
-        pg = M.per_group(task, oof["y"], pred_arr, oof["group"] if oof["group"][0] is not None else None, primary,
-                         n_classes, rul)
+        groups = oof["group"] if oof["group"] and oof["group"][0] is not None else None
+        if is_anom:
+            pg = {}
+        else:
+            pg = M.per_group(task, oof["y"], np.asarray(oof["pred"]), groups, primary, n_classes, rul)
         (tdir / "predictions_dev.json").write_text(json.dumps(oof, default=str))
         best_epochs = [r["fit"].get("best_epoch") for r in fold_rows if r["fit"].get("best_epoch")]
-        return {"status": "COMPLETED", "primary": float(np.mean(vals)), "primary_std": float(np.std(vals)),
+        p_float = float(np.mean(vals))
+        p_int8 = float(np.mean(qvals)) if qvals else None
+        use_int8 = p_int8 is not None and q.get("select_on") == "int8"
+        sel = p_int8 if use_int8 else p_float
+        sd = float(np.std(qvals if use_int8 else vals))
+        return {"status": "COMPLETED", "primary": sel, "primary_std": sd, "primary_float": p_float,
+                "primary_int8": p_int8, "metric_basis": "int8 (simulated PTQ" + (" + QAT)" if q.get("mode") == "qat" else ")")
+                if use_int8 else "float",
                 "first_fold": fold_rows[0][primary], "metrics": agg, "per_group": pg,
-                "worst_group": M.worst_group(pg, primary, lower), "folds": len(spec["folds"]), "seeds": spec["seeds"],
-                "n_examples": len(oof["id"]), "fit": info,
+                "worst_group": M.worst_group(pg, primary, lower) if pg else None, "folds": len(spec["folds"]),
+                "seeds": spec["seeds"], "n_examples": len(oof["id"]), "fit": info, "rungs": rung_values,
                 "best_epoch": int(np.median(best_epochs)) if best_epochs else None,
-                "cost": _cost(t0, cpu0, info)}
+                "front_end": fe, "cost": _cost(t0, cpu0, info)}
+    except Pruned as e:
+        return {"status": "PRUNED", "reason": str(e), "rungs": rung_values}
     except Exception as e:                       # noqa: BLE001 - every failure is recorded with its reason
         (tdir / "error.txt").write_text(traceback.format_exc())
         kind = "OOM" if "out of memory" in str(e).lower() else type(e).__name__
-        return {"status": "FAILED", "reason": f"{kind}: {e}"[:500]}
+        return {"status": "FAILED", "reason": f"{kind}: {e}"[:500], "rungs": rung_values}
 
 
 def _cost(t0, cpu0, info):

@@ -15,7 +15,8 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 TASKS = ("tabular_classification", "tabular_regression", "sequence_classification", "sequence_regression",
          "forecasting", "anomaly_detection", "image_classification")
-P0_TASKS = ("tabular_classification", "tabular_regression", "sequence_classification", "sequence_regression")
+P0_TASKS = ("tabular_classification", "tabular_regression", "sequence_classification", "sequence_regression",
+            "anomaly_detection")
 SPLITS = ("auto", "kfold", "stratified_kfold", "group_kfold", "leave_group_out", "rolling_origin")
 TESTS = ("holdout", "group_holdout", "later_interval", "manifest")
 SAMPLERS = ("random", "tpe", "defaults")
@@ -27,7 +28,9 @@ PRESETS = {
 METRICS = {
     "classification": ("macro_f1", "accuracy", "balanced_accuracy", "log_loss", "auroc", "brier"),
     "regression": ("rmse", "mae", "r2", "median_ae", "rul_score"),
+    "anomaly": ("event_f1", "auprc", "auroc", "point_f1", "event_recall"),
 }
+OBJECTIVES = ("primary", "ram_bytes", "flash_bytes", "latency_ms", "params")      # multi-objective search (N2)
 LOWER_IS_BETTER = {"rmse", "mae", "median_ae", "log_loss", "brier", "rul_score"}
 
 
@@ -38,6 +41,8 @@ class ConfigError(ValueError):
 
 
 def task_family(task: str) -> str:
+    if task == "anomaly_detection":
+        return "anomaly"
     return "classification" if task.endswith("classification") else "regression"
 
 
@@ -87,7 +92,10 @@ def validate(raw: dict) -> dict:
         if d.get(k) is not None and not isinstance(d[k], str):
             p.append(f"data.{k} must be a column name")
     d.setdefault("categorical", [])
-    seq = isinstance(task, str) and task.startswith("sequence")
+    seq = isinstance(task, str) and (task.startswith("sequence") or (task == "anomaly_detection" and d.get("entity")
+                                                                         and d.get("time") and not d.get("tabular")))
+    if task == "anomaly_detection":
+        d.setdefault("normal_label", "normal")
     if seq:
         w = d.setdefault("window", 64)
         if not isinstance(w, int) or not 4 <= w <= 100_000:
@@ -120,7 +128,8 @@ def validate(raw: dict) -> dict:
     pr.setdefault("causal", True)
     pr.setdefault("embargo", 0)
     fam = task_family(task) if task in TASKS else "classification"
-    pr.setdefault("primary_metric", "macro_f1" if fam == "classification" else "rmse")
+    pr.setdefault("primary_metric", {"classification": "macro_f1", "regression": "rmse",
+                                     "anomaly": "event_f1"}[fam])
     if pr["primary_metric"] not in METRICS[fam]:
         p.append(f"protocol.primary_metric for {fam} must be one of {', '.join(METRICS[fam])}")
     pr.setdefault("group_weighting", "sample")
@@ -141,8 +150,25 @@ def validate(raw: dict) -> dict:
         p.append(f"search.sampler must be one of {', '.join(SAMPLERS)}")
     s.setdefault("startup_random_trials", min(10, max(1, s.get("max_trials", 10) // 3)))
     s.setdefault("scheduler", None)
-    if s["scheduler"] not in (None, "none", "median"):
-        p.append("search.scheduler: none or median (ASHA / BOHB / PBT are ongoing features)")
+    if s["scheduler"] not in (None, "none", "median", "asha"):
+        p.append("search.scheduler: none, median or asha (BOHB / PBT / freeze-thaw are ongoing features)")
+    a = s.setdefault("asha", {})
+    a.setdefault("eta", 3)
+    a.setdefault("min_epochs", 2)
+    if not isinstance(a["eta"], int) or a["eta"] < 2 or not isinstance(a["min_epochs"], int) or a["min_epochs"] < 1:
+        p.append("search.asha: eta >= 2 and min_epochs >= 1 (integers)")
+    obj = s.setdefault("objectives", ["primary"])
+    if not isinstance(obj, list) or not obj or obj[0] != "primary" or any(o not in OBJECTIVES for o in obj) \
+            or len(set(obj)) != len(obj):
+        p.append(f"search.objectives: a list starting with primary, from {', '.join(OBJECTIVES)}")
+    s.setdefault("mo_sampler", "tpe")
+    if s["mo_sampler"] not in ("tpe", "nsga2"):
+        p.append("search.mo_sampler: tpe or nsga2")
+    fe = s.setdefault("front_end", {})
+    for k in ("window", "decimate", "bands"):
+        v = fe.get(k)
+        if v is not None and (not isinstance(v, list) or not v or not all(isinstance(x, int) and x >= 1 for x in v)):
+            p.append(f"search.front_end.{k} must be a list of positive integers")
     for k in ("max_trials", "max_wall_seconds", "startup_random_trials"):
         if not isinstance(s.get(k), int) or s[k] < 1:
             p.append(f"search.{k} must be a positive integer")
@@ -167,6 +193,32 @@ def validate(raw: dict) -> dict:
     if sel["final_test"] != "sealed":
         p.append("selection.final_test must be sealed (the test set is opened once, by the evaluator)")
     sel.setdefault("tie_breakers", ["primary", "worst_group", "cost", "model_id"])
+    sel.setdefault("pick", "primary")
+    if sel["pick"] not in ("primary", "pareto_knee"):
+        p.append("selection.pick: primary (best primary among feasible) or pareto_knee (declared knee rule)")
+    q = c.setdefault("quantization", {})
+    q.setdefault("mode", "ptq")
+    q.setdefault("select_on", "int8")
+    q.setdefault("calibration_examples", 256)
+    q.setdefault("qat_epochs", 3)
+    if q["mode"] not in ("none", "ptq", "qat"):
+        p.append("quantization.mode: none, ptq (simulated INT8 evaluation) or qat")
+    if q["select_on"] not in ("int8", "float"):
+        p.append("quantization.select_on: int8 or float")
+    cal = c.setdefault("calibration", {})
+    cal.setdefault("classification", "temperature")
+    cal.setdefault("alpha", 0.1)
+    cal.setdefault("adaptive_gamma", 0.01)
+    cal.setdefault("anomaly_far", 0.01)
+    if cal["classification"] not in ("temperature", "none"):
+        p.append("calibration.classification: temperature or none")
+    for k, lo, hi in (("alpha", 0.001, 0.5), ("adaptive_gamma", 0.0, 0.5), ("anomaly_far", 0.0001, 0.5)):
+        if not isinstance(cal[k], (int, float)) or not lo <= cal[k] <= hi:
+            p.append(f"calibration.{k} must be in [{lo}, {hi}]")
+    an = c.setdefault("anomaly", {})
+    an.setdefault("debounce", 1)
+    an.setdefault("tolerance", 0)
+    an.setdefault("calibration_fraction", 0.25)
     cons = c.setdefault("constraints", {})
     for k, v in cons.items():
         if k not in ("max_ram_bytes", "max_flash_bytes", "max_latency_ms", "max_params") or not isinstance(v, (int, float)):
@@ -175,6 +227,9 @@ def validate(raw: dict) -> dict:
     dep.setdefault("profiler", None)
     dep.setdefault("targets", [])
     dep.setdefault("deployable_only", False)
+    dep.setdefault("prescreen", True)
+    if len(obj if isinstance(obj, list) else []) > 1 and not dep.get("profiler"):
+        p.append("resource objectives need a deployment profiler (deployment.profiler)")
     if p:
         raise ConfigError(p)
     return c

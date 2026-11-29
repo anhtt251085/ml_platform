@@ -54,6 +54,15 @@ class Dataset:
     def classification(self) -> bool:
         return self.task.endswith("classification")
 
+    @property
+    def anomaly(self) -> bool:
+        return self.task == "anomaly_detection"
+
+    @property
+    def labelled(self) -> bool:
+        """Integer labels (classification, or anomaly with 0 = normal, 1 = anomaly)."""
+        return self.classification or self.anomaly
+
     def numeric_matrix(self, idx: np.ndarray | None = None) -> np.ndarray:
         cols = [c for c in self.features if c not in self.categorical]
         idx = np.arange(self.n) if idx is None else idx
@@ -159,7 +168,14 @@ def _hash_arrays(h: dict) -> str:
     return m.hexdigest()
 
 
-def _encode_target(task: str, y: np.ndarray, classes: list | None = None) -> tuple[np.ndarray, list[str]]:
+def _encode_target(task: str, y: np.ndarray, classes: list | None = None,
+                   normal_label: str = "normal") -> tuple[np.ndarray, list[str]]:
+    if task == "anomaly_detection":
+        ys = np.array([str(v) for v in y], dtype=object)
+        if any(v in ("", "nan") for v in ys):
+            raise DataError("the target has missing values")
+        normal = {str(normal_label), "0", "0.0", "ok", "healthy", "normal"}
+        return np.array([0 if v in normal else 1 for v in ys], np.int64), ["normal", "anomaly"]
     if task.endswith("classification"):
         ys = np.array([str(v) for v in y], dtype=object)
         if any(v in ("", "nan") for v in ys):
@@ -180,14 +196,15 @@ def _from_handle(task: str, h: dict) -> Dataset:
     X = np.asarray(h["X"], np.float32)
     y = h["y"]
     cls = list(h["classes"]) if "classes" in h else (list(h["labels"]) if "labels" in h else None)
-    if task.endswith("classification") and cls is not None and np.asarray(y).dtype.kind in "iu":
+    if (task.endswith("classification") or task == "anomaly_detection") and cls is not None \
+            and np.asarray(y).dtype.kind in "iu":
         y = np.array([cls[int(v)] for v in y], dtype=object)
     yy, classes = _encode_target(task, np.asarray(y), cls)
     groups = np.array([str(g) for g in h["groups"]], dtype=object) if "groups" in h else None
     if X.ndim == 4 and X.shape[2] == 1:
         X = X[:, :, 0, :]
     if X.ndim == 3:
-        if not task.startswith("sequence"):
+        if not (task.startswith("sequence") or task == "anomaly_detection"):
             raise DataError("3-D windows need a sequence task")
         names = [str(n) for n in h["feature_names"]] if "feature_names" in h else [f"ch{i}" for i in range(X.shape[1])]
         return Dataset("sequence_windows", task, names, yy, windows=X, entity=groups, classes=classes)
@@ -214,11 +231,12 @@ def _from_columns(task: str, cols: dict[str, np.ndarray], d: dict) -> Dataset:
     for f in feats:
         if cols[f].dtype == object and f not in cat:
             cat.append(f)
-    seq = task.startswith("sequence")
+    seq = task.startswith("sequence") or (task == "anomaly_detection" and bool(d.get("entity")) and bool(d.get("time"))
+                                          and not d.get("tabular"))
     if seq and cat:
         raise DataError(f"sequence channels must be numeric; categorical columns {cat} belong in static covariates "
                         "(an ongoing feature)")
-    y, classes = _encode_target(task, cols[tgt])
+    y, classes = _encode_target(task, cols[tgt], None, d.get("normal_label", "normal"))
     ent = cols[d["entity"]].astype(str).astype(object) if d.get("entity") else None
     run = cols[d["run"]].astype(str).astype(object) if d.get("run") else None
     tm = cols[d["time"]] if d.get("time") else None
@@ -281,7 +299,7 @@ def quality(ds: Dataset) -> list[dict]:
                     ok = False
                     break
             proxy = ok and 1 < len(pairs) <= 0.5 * ds.n
-            if not proxy and not ds.classification and col.dtype != object:
+            if not proxy and not ds.labelled and col.dtype != object:
                 m = np.isfinite(col)
                 if m.sum() > 10 and np.std(col[m]) > 0 and np.std(ds.target[m]) > 0:
                     proxy = abs(float(np.corrcoef(col[m], ds.target[m])[0, 1])) > 0.9999
@@ -296,6 +314,8 @@ def quality(ds: Dataset) -> list[dict]:
                     bad += 1
             if bad:
                 add("time_order", "warning", f"{bad} entities have rows out of time order (sorted before windowing)")
+    if ds.anomaly and not (ds.target == 0).any():
+        add("classes", "error", "no normal examples: an anomaly detector is fitted on normal data")
     if ds.classification:
         cnt = Counter(ds.target.tolist())
         lo, hi = min(cnt.values()), max(cnt.values())
