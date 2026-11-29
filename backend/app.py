@@ -1055,6 +1055,7 @@ class ProjectIn(BaseModel):
     custom_labels: dict[str, str] = {}             # display name and origin of each custom variant
     architectures: list[str] = []     # architecture library ids to train next to the sizes
     training: dict = {}               # training settings (backend/trainer.py TRAIN_DEFAULTS); empty = automatic
+    automl_calibration: dict = {}     # from a frozen AutoML selection: calibration.json shipped in the package
 
 
 class RecommendIn(BaseModel):
@@ -1403,6 +1404,12 @@ class AutoMLIn(BaseModel):
     seeds: list[int] = [17]
     primary_metric: str | None = None
     sampler: str = "tpe"
+    scheduler: str | None = None              # none | median | asha (N4)
+    objectives: list[str] = []                # extra objectives: ram_bytes, flash_bytes, latency_ms (N2)
+    pick: str = "primary"                     # primary | pareto_knee
+    quantization: str = "ptq"                 # none | ptq | qat (N3)
+    front_end: dict = {}                      # {"window": [...], "decimate": [...]} (N5)
+    anomaly_far: float = 0.01                 # target false-alarm rate per window (N6 / N7)
 
 
 @app.post("/api/automl/studies")
@@ -1419,7 +1426,7 @@ def automl_start(body: AutoMLIn, u: dict = Depends(auth.require("research"))):
     p = body.model_dump()
     p["targets"] = targets
     try:
-        automl_bridge.engine().validate(automl_bridge.study_config("job_validation", p, task))
+        automl_bridge.engine().validate(automl_bridge.study_config("job_validation", {**p, "_template": store.template(d.get("template") or "") or {}}, task))
     except Exception as e:                    # noqa: BLE001 - ConfigError lists every problem
         _bad(e)
     _busy(pipeline.active_jobs("automl", lambda q: q.get("dataset_id") == body.dataset_id, u["org_id"]),
@@ -1451,7 +1458,7 @@ def automl_get(jid: str, u: dict = Depends(auth.require("research"))):
     except Exception:                         # noqa: BLE001 - not created yet (queued) or failed before the split
         return out
     import json as _json
-    out.update(status=st.status(), leaderboard=st.leaderboard(),
+    out.update(status=st.status(), leaderboard=st.leaderboard(), objectives=st.objectives,
                trials=[{k: t[k] for k in ("id", "stage", "candidate", "config", "status", "reason")}
                        | {"primary": (t["result"] or {}).get("primary"), "primary_std": (t["result"] or {}).get("primary_std"),
                           "cost": (t["result"] or {}).get("cost")} for t in st.store.trials()],
@@ -1513,17 +1520,25 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
         raise HTTPException(409, "freeze the selection first")
     import json as _json
     man = _json.loads((st.dir / "selection_manifest.json").read_text())
+    ispec = st.input_spec(man["config"])
     try:
-        spec = automl_bridge.to_spec(man["candidate"], man["config"], st.input_spec())
+        spec = automl_bridge.to_spec(man["candidate"], man["config"], ispec)
     except (ValueError, archspec.SpecError) as e:
         raise HTTPException(400, f"{man['candidate']} cannot become a SAI project: {e}") from None
     params = j["params"]
+    stored_w = _ds(params["dataset_id"], u)["shape"][-1]
+    if ispec.get("raw_window") and ispec["raw_window"] != stored_w:
+        raise HTTPException(400, f"the selection reads windows of {ispec['raw_window']} samples; the dataset stores "
+                                 f"{stored_w}: re-window the dataset to {ispec['raw_window']} (window cropping in the "
+                                 "package is ongoing)")
+    pre = {"decimate": ispec["decimate"]} if ispec.get("decimate", 1) > 1 else {}
     targets = (body or {}).get("targets") or params.get("targets") or ["md6605"]
     pin = ProjectIn(name=f"AutoML {man['candidate']} ({jid})", template_id=params["template_id"],
                     dataset_id=params["dataset_id"], targets=targets, sizes=["small"], goal="balanced",
-                    custom_variants={"small": spec["layers"]},
+                    custom_variants={"small": spec["layers"]}, preprocess=pre,
                     training={"lr": man["config"].get("lr", 1e-3), "batch_size": man["config"].get("batch", 64),
                               "weight_decay": man["config"].get("weight_decay", 1e-4)})
+    pin.automl_calibration = man.get("calibration") or {}      # N7 constants ship in the package
     return project_create(pin, u)
 
 

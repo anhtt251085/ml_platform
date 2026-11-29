@@ -22,6 +22,7 @@ from .space import C, F, I, Space
 
 TAB = ("tabular_classification", "tabular_regression")
 SEQ = ("sequence_classification", "sequence_regression")
+ANO = ("anomaly_detection",)
 
 
 @dataclass
@@ -29,7 +30,7 @@ class Candidate:
     id: str
     family: str
     tasks: tuple
-    input_kind: str                       # tabular | sequence (window features) | sequence_raw
+    input_kind: str                       # tabular | sequence (window features) | sequence_raw | auto (both)
     adapter: str                          # classical | deep
     space: Space
     requires: tuple = ()                  # python modules
@@ -44,7 +45,10 @@ class Candidate:
     notes: str = ""
 
     def entrypoint(self) -> str:
-        return f"sai_automl.adapters.{self.adapter}:{'ClassicalAdapter' if self.adapter == 'classical' else 'DeepAdapter'}"
+        cls = {"classical": "ClassicalAdapter", "deep": "DeepAdapter", "anomaly": "ClassicalAnomaly",
+               "anomaly_ae": "AEAnomaly"}[self.adapter]
+        mod = "anomaly" if self.adapter.startswith("anomaly") else self.adapter
+        return f"sai_automl.adapters.{mod}:{cls}"
 
     def available(self) -> str | None:
         for m in self.requires:
@@ -144,6 +148,24 @@ CANDIDATES: list[Candidate] = [
               fit_mode="iterative", resources=("cpu", "gpu"), license_status="BSD-3-Clause (PyTorch)",
               deploy=SAI_XMODELS, notes="causal mask; heads must divide the width (checked before training)"),
 ]
+CANDIDATES += [
+    # ---- anomaly detection (fit on normal data; threshold calibrated by the trial) --------------------------------
+    Candidate("robust_z", "robust_z", ANO, "tabular", "anomaly", Space([]), ("numpy",), license_status="BSD (NumPy)",
+              notes="median / MAD per feature; simple enough for hand-written C, SAI lowering ongoing"),
+    Candidate("pca", "pca", ANO, "tabular", "anomaly", Space([F("components", 0.1, 0.9, default=0.5)]), ("sklearn",)),
+    Candidate("isolation_forest", "isolation_forest", ANO, "tabular", "anomaly",
+              Space([I("n_estimators", 50, 400, log=True, default=200)]), ("sklearn",)),
+    Candidate("one_class_svm", "one_class_svm", ANO, "tabular", "anomaly",
+              Space([F("nu", 0.01, 0.3, log=True, default=0.05), C("gamma", ["scale", "auto"], default="scale")]),
+              ("sklearn",)),
+    Candidate("reconstruction_ae", "reconstruction_ae", ANO, "auto", "anomaly_ae",
+              Space([I("width", 8, 64, log=True, default=16), I("layers", 1, 3, default=2),
+                     I("bottleneck", 2, 32, log=True, default=8), C("kernel", [3, 5, 7], default=5),
+                     F("lr", 1e-4, 3e-3, log=True, default=1e-3), C("batch", [32, 64, 128], default=64)]),
+              ("torch",), fit_mode="iterative", resources=("cpu", "gpu"), license_status="BSD-3-Clause (PyTorch)",
+              deploy=SAI_CORE, notes="score = reconstruction error, as the platform's anomaly packages compute it"),
+]
+
 # aliases used in study files (spec section 11 example)
 ALIASES = {"ridge_features": "linear", "ridge": "linear", "logistic": "linear", "rf": "random_forest",
            "histgb": "hist_gb", "transformer": "transformer_small", "cnn": "cnn1d"}
@@ -158,8 +180,6 @@ ONGOING = [
     ("naive_seasonal", ("forecasting",), "P0 forecasting", None), ("ets_arima", ("forecasting",), "P0 forecasting", None),
     ("lagged_trees", ("forecasting",), "P0 forecasting", None), ("deepar", ("forecasting",), "P0 forecasting", None),
     ("tft_nbeats_patchtst", ("forecasting",), "P1", None), ("chronos_timesfm_moirai", ("forecasting",), "P1 (foundation)", None),
-    ("robust_z_mad", ("anomaly_detection",), "P0 anomaly", "core"), ("pca_isolation_forest", ("anomaly_detection",), "P0 anomaly", None),
-    ("one_class_svm", ("anomaly_detection",), "P0 anomaly", None), ("reconstruction_ae", ("anomaly_detection",), "P0 anomaly", "core"),
     ("lof_matrix_profile_usad", ("anomaly_detection",), "P1", None),
     ("small_cnn_resnet_mobilenet", ("image_classification",), "P1", "core"), ("convnext_vit_dino", ("image_classification",), "P1", None),
     ("patchcore_padim", ("image_anomaly",), "P1", None), ("late_fusion", ("multimodal",), "P1/P2", None),
@@ -183,6 +203,8 @@ def compatible(c: Candidate, task: str, kind: str, deployable_only: bool = False
         return f"does not support {task}"
     if c.input_kind == "sequence_raw" and kind == "tabular":
         return "needs sequence windows"
+    if kind == "tabular" and c.adapter == "deep":
+        return "needs sequence windows"
     if deployable_only and c.id != "dummy" and not deployable(c, kind):
         return ("no SAI lowering for this family on these inputs yet (ongoing); deployable_only is set"
                 + (" - window features are computed in Python, no MCU feature extractor yet" if c.deploy.get("sai") else ""))
@@ -194,7 +216,7 @@ def deployable(c: Candidate, kind: str) -> bool:
     tabular inputs (on sequences they read window features, which have no MCU implementation yet)."""
     if not c.deploy.get("sai"):
         return False
-    return c.input_kind == "sequence_raw" or kind == "tabular"
+    return c.input_kind in ("sequence_raw", "auto") or kind == "tabular"
 
 
 def capabilities() -> dict:

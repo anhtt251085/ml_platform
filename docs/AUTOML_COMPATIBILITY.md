@@ -37,7 +37,7 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | 3 | Adapter contract tests (shape, dtype, label order, save/load parity, unsupported rejection) | — | ★ for every registered candidate, or the candidate is reported *blocked* |
 | 4 | Tabular classification / regression P0 families | — | ★ dummy, linear / logistic, elastic net, RF, ExtraTrees, HistGB, MLP; ◐ XGBoost / LightGBM / CatBoost (blocked until installed) |
 | 4 | Sequence classification / regression / RUL P0 | TCN-family CNNs, LSTM/GRU via SAI front end | ★ window-feature trees / ridge, 1D CNN, TCN, GRU, LSTM, small Transformer |
-| 4 | Forecasting, anomaly detection P0 | anomaly via autoencoder model types | ○ ongoing (task adapters and metrics not built; the config rejects them with "ongoing") |
+| 4 | Forecasting, anomaly detection P0 | anomaly via autoencoder model types | ★ anomaly detection (robust z / MAD, PCA, Isolation Forest, one-class SVM, reconstruction AE; normal-only fit; event metrics); ○ forecasting |
 | 4 | Image, multimodal, NLP / detection / segmentation (P1 / P2) | thermal 2-D model type | ○ ongoing |
 | 5 | CSV / Parquet / NumPy / HDF5 / plugins; schemas; manifests; quality checks | CSV, NPZ, WAV zip; quality report | ★ CSV, NPZ, host handle; ◐ Parquet / HDF5 (optional deps); ★ content hash, schema, duplicates, invalid targets, constant channels, time order, imbalance, identifier and target-proxy columns (errors block the study) |
 | 5 | Forecast past / known-future covariates, static covariates, validity masks | — | ○ ongoing |
@@ -49,23 +49,23 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | 6 | N-CMAPSS protocol | — | ◐ grouped RUL protocol, per-engine errors and the PHM08 score are in; ○ official N-CMAPSS manifests and condition-shift suites |
 | 7 | Typed conditional spaces, forbidden combinations, versioning | — | ★ categorical / int / float / log / ordinal, `when` conditions (incl. task family), forbidden sets, digest per space |
 | 7 | Stages: defaults → random → TPE → shortlist → refit; random as comparator | — | ★ |
-| 7 | One pruning owner; pruned ≠ leaderboard | — | ★ median pruning after fold 0 (engine-owned, opt-in); pruned trials excluded |
-| 7 | SMAC / GP BO / CMA-ES / BOHB / PBT / evolution / NAS / multi-objective | — | ○ ongoing |
+| 7 | One pruning owner; pruned ≠ leaderboard | — | ★ ASHA (rungs on fold 0, same fidelity and cohort) or median pruning, engine-owned; pruned trials excluded |
+| 7 | SMAC / GP BO / CMA-ES / BOHB / PBT / evolution / NAS / multi-objective | — | ★ multi-objective (Optuna MO-TPE / NSGA-II, Pareto front, declared knee pick); ○ the rest |
 | 7 | Constraints; feasible first; unknown never passes; declared tie-breakers | budgets on the selected plan | ★ |
 | 8 | Isolated workers, thread quotas, timeouts kill the process tree, OOM classified | in-process workers | ★ subprocess per trial, `OMP/MKL/OPENBLAS` quotas, process-group kill, failure kinds recorded |
 | 8 | Heartbeats, leases, atomic checkpoints, idempotent retry | job leases | ★ heartbeat file, atomic result write, coordinator lock; ○ multi-node (PostgreSQL) |
 | 8 | GPU admission / VRAM checks, mixed precision | — | ○ ongoing |
 | 9 | Classification / regression metrics, undefined = reason | accuracy, F1, R², AUC | ★ accuracy, balanced accuracy, macro F1, AUROC, log loss, Brier, confusion; MAE, RMSE, R², median AE, RUL score |
-| 9 | Forecasting / anomaly metrics | — | ○ ongoing with those tasks |
+| 9 | Forecasting / anomaly metrics | — | ★ anomaly: event precision / recall / F1, false alarms per hour, detection delay, debounce, tolerance, point AUROC / AUPRC (no point-adjust); ○ forecasting |
 | 9 | Per-group, worst-group, bootstrap by group | per-class recall | ★ |
-| 9 | Calibration, conformal, ensembles (OOF) | — | ○ ongoing (config refuses `ensemble: true`) |
+| 9 | Calibration, conformal, ensembles (OOF) | — | ★ temperature scaling, split-conformal + adaptive (ACI) intervals, conformal anomaly thresholds; ○ ensembles |
 | 10 | `runs/<study_id>/…` artefact layout, trial provenance, environment, git commit / dirty | job folder | ★ (JSON instead of Parquet for leaderboard / predictions: no pyarrow dependency in the core) |
 | 10 | Replay within tolerance | rebuild is byte-identical (compiler) | ★ `automl replay` |
 | 10 | Export after parity on held-out development inputs | ONNX QDQ + SAI package | ★ PyTorch → ONNX with onnxruntime parity check; ◐ classical → ONNX needs skl2onnx (not installed: native export) |
 | 11 | YAML config, CLI, Python API | — | ★ `validate run status resume leaderboard freeze evaluate --sealed-test export replay report capabilities` |
 | 11 | Dashboard | — | ★ SaaS page *Research › AutoML* (studies, trials, leaderboard with SAI resources, freeze, sealed test, report) |
 | 12 | Optional SAI profiler, evidence classes, unknown fails hard limits | SAI is the core of the platform | ★ `DeploymentProfiler` plugin; the SaaS registers `sai` (random-weight INT8 graph → SAI plan per board); evidence labels kept |
-| 12 | Early cheap screening → compile shortlist → boards | plan search on every size | ◐ shortlist is profiled; ○ board runs of AutoML selections (they go through the project pipeline instead) |
+| 12 | Early cheap screening → compile shortlist → boards | plan search on every size | ★ every configuration pre-screened with SAI before training; ○ board runs of AutoML selections (they go through the project pipeline instead) |
 | 13 | AMLB / TabArena / GIFT-Eval / UEA-UCR / N-CMAPSS / TSB-AD / NAS-Bench suites | MLPerf Tiny resource corpus | ◐ synthetic fixtures (tests); ○ public benchmark suites |
 | 14 | Separate core / adapters / plugins / tests | — | ★ `automl/sai_automl/{config,data,protocol,preprocess,space,registry,trial,study,profiler,metrics,report,cli,adapters/}` |
 

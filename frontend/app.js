@@ -1550,6 +1550,7 @@ route(/^\/benchmarks$/, async (el) => {
 
 /* ------------------------------------------------------------------------------------------------ AutoML */
 const DEPLOY_BADGE = (d) => d && d.sai ? `<span class="badge b-ok" title="SAI ${d.sai === "core" ? "Core" : "front end (XModels)"} compiles it">SAI ${esc(d.sai)}</span>` : `<span class="badge" title="No SAI lowering yet: runs in the engine, not deployable on the MCU (ongoing)">not deployable yet</span>`;
+const ints = (v) => { const a = String(v || "").split(/[ ,;]+/).filter(Boolean).map(Number).filter((x) => Number.isInteger(x) && x > 0); return a.length ? a : null; };
 route(/^\/automl$/, async (el) => {
   const [cap, dsets, studies, sys] = await Promise.all([api("/api/automl/capabilities"), api("/api/datasets"), api("/api/automl/studies"), system()]);
   const seqCands = cap.candidates.filter((c) => c.tasks.some((t) => t.startsWith("sequence")));
@@ -1562,7 +1563,15 @@ route(/^\/automl$/, async (el) => {
       <div><b class="small">Candidates</b><div id="acands" class="row" style="flex-wrap:wrap;gap:8px;margin-top:4px"></div></div>
       <div><b class="small">Profile with SAI on</b> ${sys.targets.filter((t) => ["md6605", "cortex-m7"].includes(t.id)).map((t) => `<label class="small"><input type="checkbox" data-at="${t.id}" checked> ${esc(t.name)}</label>`).join(" ")} ${cap.sai ? "" : `<span class="badge b-warn">SAI not available: resources unknown</span>`}</div>
       <div class="grid g3"><label class="f">Max RAM (B)<input id="acr" type="number"></label><label class="f">Max flash (B)<input id="acf" type="number"></label><label class="f">Max latency (ms)<input id="acl" type="number" step="any"></label></div>
-      <p class="small muted">Hard limits: a model whose numbers are unknown never passes them.</p>
+      <p class="small muted">Hard limits are checked with SAI <b>before</b> a configuration trains (pre-screen); a model whose numbers are unknown never passes them.</p>
+      <details><summary class="small"><b>Search options</b> (multi-objective, INT8, early stopping, window search, anomaly alarms)</summary><div class="stack" style="margin-top:8px">
+        <div class="small"><b>Also optimize</b> (Pareto front, needs a board above): <label><input type="checkbox" data-ao="ram_bytes"> RAM</label> <label><input type="checkbox" data-ao="flash_bytes"> flash</label> <label><input type="checkbox" data-ao="latency_ms"> latency</label>
+          · pick <select id="apick"><option value="primary">best metric (feasible)</option><option value="pareto_knee">Pareto knee (closest to ideal)</option></select></div>
+        <div class="grid g3"><label class="f">INT8 evaluation<select id="aq"><option value="ptq">PTQ (simulated INT8)</option><option value="qat">QAT fine-tune</option><option value="none">float only</option></select></label>
+          <label class="f">Early stopping<select id="asch"><option value="">none</option><option value="asha">ASHA (successive halving)</option><option value="median">median</option></select></label>
+          <label class="f">Anomaly false-alarm rate<input id="afar" type="number" step="0.001" value="0.01"></label></div>
+        <div class="grid g2"><label class="f">Window lengths to try (samples, up to the stored length)<input id="awin" placeholder="e.g. 128, 192, 256"></label><label class="f">Decimation factors<input id="adec" placeholder="e.g. 1, 2, 4"></label></div>
+      </div></details>
       <button class="btn primary" id="ago">Start study</button></div></div>
     <div class="card"><h2>Studies</h2>${studies.length ? `<table class="t"><tbody>${studies.map((j) => `<tr><td><a href="#/automl/${esc(j.id)}"><b>${esc(j.id)}</b></a><div class="small muted">${esc((dsets.find((d) => d.id === j.params.dataset_id) || {}).name || j.params.dataset_id)} · ${esc(j.params.preset)}</div></td><td>${statusBadge(j.status, j.progress)}</td><td class="muted">${ago(j.created)}</td></tr>`).join("")}</tbody></table>` : `<div class="empty small">No studies yet.</div>`}</div></div>`;
   const drawC = () => {
@@ -1576,7 +1585,10 @@ route(/^\/automl$/, async (el) => {
     const cons = { max_ram_bytes: +$("#acr").value || null, max_flash_bytes: +$("#acf").value || null, max_latency_ms: +$("#acl").value || null };
     const j = await api("/api/automl/studies", { json: { dataset_id: $("#ad").value, preset: $("#ap").value, deployable_only: $("#adep").checked,
       models: $$("[data-ac]").filter((x) => x.checked).map((x) => x.dataset.ac), targets: $$("[data-at]").filter((x) => x.checked).map((x) => x.dataset.at),
-      constraints: cons, max_trials: +$("#amt").value || null, max_minutes: +$("#amm").value || null } });
+      constraints: cons, max_trials: +$("#amt").value || null, max_minutes: +$("#amm").value || null,
+      objectives: $$("[data-ao]").filter((x) => x.checked).map((x) => x.dataset.ao), pick: $("#apick").value, quantization: $("#aq").value,
+      scheduler: $("#asch").value || null, anomaly_far: +$("#afar").value || 0.01,
+      front_end: { window: ints($("#awin").value), decimate: ints($("#adec").value) } } });
     location.hash = `#/automl/${j.id}`;
   });
 });
@@ -1590,6 +1602,29 @@ route(/^\/automl\/capabilities$/, async (el) => {
       ${cap.ongoing.map((o) => `<tr><td>${esc(o.id)}</td><td class="small">${esc(o.tasks.join(", "))}</td><td class="small">${esc(o.phase)}</td><td class="small">${esc(o.sai || "none yet")}</td></tr>`).join("")}</tbody></table></div></div>`;
 });
 
+function paretoCard(d, prim) {
+  const lb = (d.leaderboard || []).filter((r) => r.objectives && r.objectives.length > 1);
+  if (!lb.length) return "";
+  const obj = (d.objectives || ["primary", "ram_bytes"])[1] || "resource";
+  const pts = lb.map((r) => ({ x: r.objectives[1], y: r.objectives[0], color: r.pareto ? "var(--c1)" : "var(--c3)", hollow: !r.feasible, star: r.pick, title: `trial ${r.trial} ${r.candidate}: ${prim} ${fmt(r.objectives[0], 4)}, ${obj} ${fmt(r.objectives[1])}` }));
+  return `<div class="card" style="margin-top:16px"><h2>Pareto front (${esc(prim)} vs ${esc(obj.replace("_", " "))})</h2>${scatter(pts, { w: 640, h: 240, xLabel: obj, yLabel: prim })}<div class="legend"><span><i style="background:var(--c1)"></i>on the front</span><span><i style="background:var(--c3)"></i>dominated</span><span>ring = the declared pick</span></div></div>`;
+}
+function calCard(c) {
+  if (!c) return "";
+  if (c.method === "temperature") return `<p class="small">Calibration: temperature <b>${fmt(c.temperature, 3)}</b> · ECE ${fmt(c.ece_raw, 3)} → ${fmt(c.ece_calibrated, 3)} · NLL ${fmt(c.nll_raw, 3)} → ${fmt(c.nll_calibrated, 3)} <span class="muted">(cross-fitted on out-of-fold predictions, ${esc(c.basis || "float")})</span></p>`;
+  if (c.method === "split_conformal") return `<p class="small">Conformal intervals: ±<b>${fmt(c.q, 4)}</b> for ${pct(1 - c.alpha)} coverage (development cross-fit ${pct(c.dev_coverage_crossfit)}); adaptive gamma ${c.adaptive_gamma} for drift.</p>`;
+  if (c.method === "conformal_quantile") return `<p class="small">Alarm threshold <b>${fmt(c.threshold, 5)}</b>${c.threshold_int8 != null ? ` (INT8: ${fmt(c.threshold_int8, 5)})` : ""} for a false-alarm rate of ${c.far_target} per window, from ${c.n_normal} held-out normal windows${c.note ? `. <span class="badge b-warn">${esc(c.note)}</span>` : "."}</p>`;
+  return "";
+}
+function testCard(t, prim) {
+  const m = t.metrics || {};
+  const fah = m.false_alarms_per_hour;
+  const ev = m.event_f1 !== undefined ? ` · events ${m.detected_events}/${m.events} detected, ${m.false_alarms} false alarm(s)${typeof fah === "number" ? ` (${fmt(fah, 2)}/h)` : ""}` : "";
+  return `<div class="callout ok" style="margin-top:10px">Sealed test (${esc(t.metric_basis || "float")}): ${esc(prim)} <b>${fmt(t.primary, 4)}</b> on ${fmt(t.n)} windows · generalization gap ${fmt(t.generalization_gap, 4)}${t.worst_group != null ? ` · worst group ${fmt(t.worst_group, 4)}` : ""}${t.bootstrap_by_group && t.bootstrap_by_group.mean != null ? ` · group bootstrap ${fmt(t.bootstrap_by_group["p2.5"], 3)}–${fmt(t.bootstrap_by_group["p97.5"], 3)}` : ""}${ev}
+    ${t.primary_float != null && t.int8 ? `<div class="small">float ${fmt(t.primary_float, 4)} vs simulated INT8 ${fmt(t.primary, 4)}</div>` : ""}
+    ${t.calibration ? `<div class="small">ECE ${fmt(t.calibration.ece_raw, 3)} → ${fmt(t.calibration.ece_calibrated, 3)} with temperature ${fmt(t.calibration.temperature, 3)}</div>` : ""}
+    ${t.intervals ? `<div class="small">Interval coverage (target ${pct(t.intervals.target_coverage)}): static ${pct(t.intervals.static_coverage)}, adaptive ${pct(t.intervals.adaptive_coverage)}</div>` : ""}</div>`;
+}
 route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
   let timer = null;
   const draw = async () => {
@@ -1604,10 +1639,11 @@ route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
       ${(st.notes || []).map((n) => `<div class="callout info" style="margin-top:8px">${esc(n)}</div>`).join("")}
       ${d.leaderboard && d.leaderboard.length ? `<div class="card" style="margin-top:16px"><div class="row"><h2 style="margin:0">Leaderboard (development, mean over folds × seeds)</h2><span class="spacer"></span>${!st.frozen && j.status === "succeeded" ? `<button class="btn primary" id="afz">Freeze the best feasible</button>` : ""}</div>
         <div class="tbl-wrap"><table class="t"><thead><tr><th>#</th><th>Candidate</th><th class="n">${esc(prim)}</th><th class="n">worst group</th><th>Feasible</th><th>SAI resources</th><th>Config</th></tr></thead><tbody>
-        ${d.leaderboard.map((r) => `<tr class="${d.selection_manifest && d.selection_manifest.trial === r.trial ? "rec" : ""}"><td>${r.rank}</td><td><b>${esc(r.candidate)}</b> ${DEPLOY_BADGE(r.deploy)}<div class="small muted">trial ${r.trial} · ${esc(r.stage)}</div></td><td class="n">${fmt(r.primary, 4)} <span class="small muted">± ${fmt(r.primary_std, 3)}</span></td><td class="n">${fmt(r.worst_group, 4)}</td><td>${r.feasible ? `<span class="badge b-ok">yes</span>` : `<span class="badge b-bad" title="${esc(r.violations.join("; "))}">no</span>`}</td><td>${res(r)}</td><td class="small mono" style="word-break:break-all;max-width:320px">${esc(JSON.stringify(r.config))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
-      ${d.selection_manifest ? `<div class="card" style="margin-top:16px"><h2>Frozen selection</h2><p class="small">Trial ${d.selection_manifest.trial}: <b>${esc(d.selection_manifest.candidate)}</b> · development ${esc(prim)} ${fmt(d.selection_manifest.dev_primary, 4)} · refit on all development data (${esc(JSON.stringify(d.selection_manifest.refit))})</p>
+        ${d.leaderboard.map((r) => `<tr class="${d.selection_manifest && d.selection_manifest.trial === r.trial ? "rec" : ""}"><td>${r.rank}</td><td><b>${esc(r.candidate)}</b> ${DEPLOY_BADGE(r.deploy)}${r.pareto ? ` <span class="badge b-info">Pareto</span>` : ""}${r.pick ? ` <span class="badge b-acc">pick</span>` : ""}<div class="small muted">trial ${r.trial} · ${esc(r.stage)}${r.config && r.config.window ? ` · window ${r.config.window}` : ""}${r.config && r.config.decimate > 1 ? ` ÷${r.config.decimate}` : ""}</div></td><td class="n">${fmt(r.primary, 4)} <span class="small muted">± ${fmt(r.primary_std, 3)}</span><div class="small muted">${esc(r.metric_basis || "float")}${r.primary_int8 != null ? ` · float ${fmt(r.primary_float, 4)}` : ""}</div></td><td class="n">${fmt(r.worst_group, 4)}</td><td>${r.feasible ? `<span class="badge b-ok">yes</span>` : `<span class="badge b-bad" title="${esc(r.violations.join("; "))}">no</span>`}</td><td>${res(r)}</td><td class="small mono" style="word-break:break-all;max-width:320px">${esc(JSON.stringify(r.config))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
+      ${paretoCard(d, prim)}
+      ${d.selection_manifest ? `<div class="card" style="margin-top:16px"><h2>Frozen selection</h2>${calCard(d.selection_manifest.calibration)}<p class="small">Trial ${d.selection_manifest.trial}: <b>${esc(d.selection_manifest.candidate)}</b> · development ${esc(prim)} ${fmt(d.selection_manifest.dev_primary, 4)} · refit on all development data (${esc(JSON.stringify(d.selection_manifest.refit))})</p>
         <div class="row">${d.final_test_metrics ? "" : `<button class="btn primary" id="aev">Open the sealed test (once)</button>`}${d.selection_manifest.deploy.sai ? `<button class="btn" id="aprj">Build it with SAI (new project)</button>` : `<span class="small muted">This family has no SAI lowering yet (ongoing): it cannot become an MCU project.</span>`}</div>
-        ${d.final_test_metrics ? `<div class="callout ok" style="margin-top:10px">Sealed test: ${esc(prim)} <b>${fmt(d.final_test_metrics.primary, 4)}</b> on ${fmt(d.final_test_metrics.n)} windows · generalization gap ${fmt(d.final_test_metrics.generalization_gap, 4)} · worst group ${fmt(d.final_test_metrics.worst_group, 4)}${d.final_test_metrics.bootstrap_by_group && d.final_test_metrics.bootstrap_by_group.mean != null ? ` · group bootstrap ${fmt(d.final_test_metrics.bootstrap_by_group["p2.5"], 3)}–${fmt(d.final_test_metrics.bootstrap_by_group["p97.5"], 3)}` : ""}</div>` : ""}</div>` : ""}
+        ${d.final_test_metrics ? testCard(d.final_test_metrics, prim) : ""}</div>` : ""}
       ${d.trials ? `<div class="card" style="margin-top:16px"><h2>Trials</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Id</th><th>Stage</th><th>Candidate</th><th>Status</th><th class="n">${esc(prim)}</th><th class="n">Wall</th><th>Config / reason</th></tr></thead><tbody>
         ${d.trials.map((t) => `<tr><td>${t.id}</td><td class="small">${esc(t.stage)}</td><td>${esc(t.candidate)}</td><td><span class="badge ${t.status === "COMPLETED" ? "b-ok" : t.status === "SKIPPED" ? "" : t.status === "PRUNED" ? "b-info" : t.status === "FAILED" ? "b-bad" : "b-warn"}">${esc(t.status)}</span></td><td class="n">${t.primary != null ? fmt(t.primary, 4) : ""}</td><td class="n">${t.cost ? fmt(t.cost.wall_s, 1) + " s" : ""}</td><td class="small mono" style="word-break:break-all;max-width:420px">${esc(t.reason || JSON.stringify(t.config || {}))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}`;
     if ($("#afz")) $("#afz").onclick = () => busy($("#afz"), "Refitting…", async () => { await api(`/api/automl/studies/${jid}/freeze`, { json: {} }); draw(); });

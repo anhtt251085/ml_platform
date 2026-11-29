@@ -167,6 +167,30 @@ class DeepAdapter:
                 break
         if best_state is not None:
             self.net.load_state_dict(best_state)
+        qat = int(budget.get("qat_epochs", 0))
+        if qat > 0:                                   # quantization-aware fine-tuning (N3): INT8 fake-quant in the loop
+            from torch.nn.utils import parametrize
+
+            from .quant import attach
+            h = attach(self.net, qat=True)
+            opt_q = torch.optim.AdamW(self.net.parameters(), lr=float(config.get("lr", 1e-3)) / 10)
+            self.net.train()
+            for _ in range(qat):
+                perm = torch.randperm(N, generator=g)
+                for i in range(0, N, bs):
+                    b = perm[i:i + bs]
+                    if len(b) < 2 and N >= 2:
+                        continue
+                    opt_q.zero_grad()
+                    out = self.net(xt[b].to(dev))
+                    loss = lossf(out, yt[b].to(dev)) if self.classification else lossf(out[:, 0], yt[b].to(dev))
+                    loss.backward()
+                    opt_q.step()
+            h.remove()
+            for mod in self.net.modules():                # keep the QAT-trained float weights, drop the fake-quant
+                if parametrize.is_parametrized(mod):
+                    for name in list(mod.parametrizations.keys()):
+                        parametrize.remove_parametrizations(mod, name, leave_parametrized=False)
         self.net.to("cpu").eval()
         return {"params": int(sum(p.numel() for p in self.net.parameters())), "epochs_run": len(hist),
                 "best_epoch": best_epoch or len(hist), "best_valid_loss": best}

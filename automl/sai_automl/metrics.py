@@ -131,3 +131,98 @@ def group_bootstrap(task, y, pred, groups, primary, n_classes=0, rul=False, n_bo
 
 def class_counts(y) -> dict:
     return {str(k): v for k, v in Counter(np.asarray(y).tolist()).items()}
+
+
+# ---- anomaly detection (roadmap N6) ---------------------------------------------------------------------------------
+def average_precision(y: np.ndarray, score: np.ndarray):
+    y = np.asarray(y, bool)
+    if not y.any() or y.all():
+        return _undef("needs both normal and anomalous examples")
+    order = np.argsort(-np.asarray(score), kind="mergesort")
+    yt = y[order]
+    tp = np.cumsum(yt)
+    prec = tp / np.arange(1, len(yt) + 1)
+    return float(np.sum(prec[yt]) / yt.sum())
+
+
+def _runs(flags: np.ndarray) -> list[tuple[int, int]]:
+    """[start, end] index pairs of consecutive True runs."""
+    out, i, n = [], 0, len(flags)
+    while i < n:
+        if flags[i]:
+            j = i
+            while j + 1 < n and flags[j + 1]:
+                j += 1
+            out.append((i, j))
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def anomaly(y, score, threshold: float, groups=None, times=None, debounce: int = 1, tolerance: int = 0,
+            step_seconds: float | None = None) -> dict:
+    """Point metrics (AUROC, AUPRC, F1 at the threshold) and event metrics without point-adjustment:
+    per group in time order, an *event* is a run of consecutive anomalous examples; an *alarm* is a run of at least
+    `debounce` consecutive examples scoring above the threshold. An event is detected when an alarm overlaps it
+    (± `tolerance` examples); an alarm overlapping no event is a false alarm. Detection delay = examples from
+    the event's start to the first alarm example inside it."""
+    y = np.asarray(y, np.int64)
+    sc = np.asarray(score, np.float64)
+    out = {"n": int(len(y)), "anomalies": int(y.sum()), "threshold": float(threshold)}
+    if len(set(y.tolist())) == 2:
+        out["auroc"] = _auc(y == 1, sc)
+    else:
+        out["auroc"] = _undef("needs both normal and anomalous examples")
+    out["auprc"] = average_precision(y == 1, sc)
+    raw = sc > threshold
+    tp, fp, fn = int((raw & (y == 1)).sum()), int((raw & (y == 0)).sum()), int((~raw & (y == 1)).sum())
+    out["point_precision"] = tp / (tp + fp) if tp + fp else _undef("no alarm")
+    out["point_recall"] = tp / (tp + fn) if tp + fn else _undef("no anomaly")
+    pp, rr = value(out, "point_precision"), value(out, "point_recall")
+    out["point_f1"] = 2 * pp * rr / (pp + rr) if pp is not None and rr is not None and pp + rr > 0 else 0.0 if pp is not None and rr is not None else _undef("undefined precision or recall")
+    g = np.asarray(groups) if groups is not None else np.zeros(len(y), dtype=object)
+    t = np.asarray(times, np.float64) if times is not None else np.arange(len(y), dtype=np.float64)
+    events = detected = alarms = false_alarms = 0
+    delays, normal_examples = [], int((y == 0).sum())
+    for grp in sorted(set(g.tolist()), key=str):
+        m = np.flatnonzero(g == grp)
+        m = m[np.argsort(t[m], kind="stable")]
+        yy, aa = y[m] == 1, raw[m]
+        if debounce > 1:                           # an alarm needs `debounce` consecutive raw alarms
+            deb = np.zeros_like(aa)
+            for s_, e_ in _runs(aa):
+                if e_ - s_ + 1 >= debounce:
+                    deb[s_ + debounce - 1:e_ + 1] = True
+            aa = deb
+        ev, al = _runs(yy), _runs(aa)
+        events += len(ev)
+        alarms += len(al)
+        for s_, e_ in ev:
+            hit = [a for a in al if a[1] >= s_ - tolerance and a[0] <= e_ + tolerance]
+            if hit:
+                detected += 1
+                first = min(max(a[0], s_) for a in hit)
+                delays.append(max(0, first - s_))
+        for a in al:
+            if not any(a[1] >= s_ - tolerance and a[0] <= e_ + tolerance for s_, e_ in ev):
+                false_alarms += 1
+    out.update(events=events, detected_events=detected, alarms=alarms, false_alarms=false_alarms)
+    out["event_recall"] = detected / events if events else _undef("no anomalous event in the data")
+    true_alarms = alarms - false_alarms
+    out["event_precision"] = true_alarms / alarms if alarms else _undef("no alarm")
+    er, ep = value(out, "event_recall"), value(out, "event_precision")
+    if er is None:
+        out["event_f1"] = _undef("no anomalous event in the data")
+    elif ep is None:
+        out["event_f1"] = 0.0
+    else:
+        out["event_f1"] = 2 * ep * er / (ep + er) if ep + er > 0 else 0.0
+    out["detection_delay_examples"] = float(np.mean(delays)) if delays else _undef("no detected event")
+    if step_seconds:
+        hours = normal_examples * step_seconds / 3600.0
+        out["false_alarms_per_hour"] = false_alarms / hours if hours > 0 else _undef("no normal time")
+        out["detection_delay_seconds"] = (float(np.mean(delays)) * step_seconds) if delays else _undef("no detected event")
+    else:
+        out["false_alarms_per_hour"] = _undef("time step unknown (data.step_seconds)")
+    return out

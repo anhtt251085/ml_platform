@@ -37,7 +37,9 @@ from . import __version__, config as C
 from . import data as D
 from . import metrics as M
 from . import preprocess, profiler, protocol, registry
-from .trial import load_subset, make_adapter, run_trial, save_subset, view_of
+from .space import C as Cat
+from .space import Space
+from .trial import asha_rungs, load_subset, make_adapter, quantizable, run_trial, save_subset, view_of
 
 STATES = ("CREATED", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED")
 TRIAL_STATES = ("QUEUED", "RUNNING", "PRUNED", "COMPLETED", "FAILED", "SKIPPED", "CANCELLED")
@@ -255,6 +257,66 @@ class Study:
             (skip.append((c.id, why)) if why else run.append(c))
         return run, skip
 
+    def space(self, c) -> Space:
+        """The candidate's space plus the study's front-end choices (N5): window, decimation, spectral bands."""
+        fe = self.cfg["search"].get("front_end") or {}
+        extra = []
+        base_w = self.cfg["data"].get("window")
+        if fe.get("window"):
+            ws = sorted(set(fe["window"]))
+            extra.append(Cat("window", ws, default=base_w if base_w in ws else ws[-1]))
+        if fe.get("decimate"):
+            extra.append(Cat("decimate", sorted(set(fe["decimate"])), default=min(fe["decimate"])))
+        if fe.get("bands") and view_of(c, self._kind()) == "table" and self._kind() != "tabular":
+            extra.append(Cat("bands", sorted(set(fe["bands"])), default=4 if 4 in fe["bands"] else fe["bands"][0]))
+        return Space(list(c.space.params) + extra, c.space.forbidden, c.space.version)
+
+    def _kind(self) -> str:
+        return json.loads((self.dir / "data" / "dev.npz.json").read_text())["kind"]
+
+    @property
+    def objectives(self) -> list:
+        return list(self.cfg["search"].get("objectives") or ["primary"])
+
+    def _prescreen_on(self) -> bool:
+        d = self.cfg["deployment"]
+        return bool(d.get("profiler") and d.get("prescreen", True)
+                    and (self.cfg.get("constraints") or len(self.objectives) > 1))
+
+    def resources(self, cid: str, cfg: dict) -> dict | None:
+        """Deployment profile of a configuration (cached by candidate + architecture + input): the profiler is
+        asked once, before training (N1), and again never."""
+        name = self.cfg["deployment"].get("profiler")
+        if not name:
+            return None
+        spec = self.input_spec(cfg)
+        key = json.dumps([cid, cfg, spec], sort_keys=True, default=str)
+        cache_f = self.dir / "profile_cache.json"
+        cache = json.loads(cache_f.read_text()) if cache_f.exists() else {}
+        if key in cache:
+            return cache[key]
+        try:
+            rep = profiler.get(name).evaluate(cid, cfg, spec, self.cfg["deployment"].get("targets") or [])
+        except Exception as e:                  # noqa: BLE001 - a profiler failure is unknown resources, not a crash
+            rep = {"error": f"{type(e).__name__}: {e}"[:300]}
+        cache[key] = rep
+        cache_f.write_text(json.dumps(cache, default=str))
+        return rep
+
+    def objective_values(self, primary: float, resources: dict | None) -> list | None:
+        """[primary, resource...] on the objective target (first deployment target); None when unknown."""
+        vals = [primary]
+        if len(self.objectives) == 1:
+            return vals
+        tg = (self.cfg["deployment"].get("targets") or [None])[0]
+        rep = (resources or {}).get(tg) if tg else next((v for v in (resources or {}).values() if isinstance(v, dict)), None)
+        for o in self.objectives[1:]:
+            v = (rep or {}).get(o)
+            if v is None:
+                return None
+            vals.append(float(v))
+        return vals
+
     def _spec(self, tid, cand, cfg, seeds, fidelity, stage, prune=None) -> dict:
         e = self.cfg["execution"]
         dev = e["device"]
@@ -289,6 +351,8 @@ class Study:
 
     def _execute(self, ex, tid, cand, cfg, seeds, fidelity, stage, prune=None) -> dict:
         self.store.update(tid, status="RUNNING", started=time.time())
+        if self._prescreen_on():
+            self.store.update(tid, resources=self.resources(cand, cfg))
         res = ex.run(self._spec(tid, cand, cfg, seeds, fidelity, stage, prune))
         st = res.get("status", "FAILED")
         self.store.update(tid, status=st if st in TRIAL_STATES else "FAILED", reason=res.get("reason"), result=res,
@@ -338,17 +402,46 @@ class Study:
             return sum(1 for t in self.store.trials() if t["stage"] in ("defaults", "random", "tpe")
                        and t["status"] != "SKIPPED")
 
-        def budget_left():
-            return n_search() < s["max_trials"] and time.time() < deadline and not (stop and stop.is_set())
-
         def first_folds():
             return [t["result"]["first_fold"] for t in self.store.trials()
                     if t["status"] == "COMPLETED" and t["stage"] in ("defaults", "random", "tpe")
                     and t["result"].get("first_fold") is not None]
 
         def prune_info():
+            if s["scheduler"] == "asha":
+                a = s["asha"]
+                seen: dict = {}
+                for t in self.store.trials():
+                    for k, v in ((t["result"] or {}).get("rungs") or {}).items():
+                        seen.setdefault(k, []).append(v)
+                return {"asha": {"eta": a["eta"], "seen": seen,
+                                 "rungs": asha_rungs(EPOCHS.get(s["preset"], 30), a["min_epochs"], a["eta"])}}
             ff = first_folds()
             return {"first_fold": ff} if s["scheduler"] == "median" and len(ff) >= 5 else None
+
+        prescreen = self._prescreen_on()
+        n_screened = [sum(1 for t in self.store.trials() if (t["reason"] or "").startswith("pre-screen"))]
+
+        def screen(stage, c, cfg, ot=None):
+            """N1: SAI profile before training; an infeasible configuration is SKIPPED, never trained."""
+            if not prescreen:
+                return True, None
+            rep = self.resources(c.id, cfg)
+            ok, viol, _ = self.feasibility(rep)
+            if ok:
+                return True, rep
+            tid = self.store.add(stage, c.id, cfg, seed0, 1.0, "SKIPPED", "pre-screen: " + "; ".join(viol)[:300], optuna=ot)
+            self.store.update(tid, resources=rep)
+            n_screened[0] += 1
+            cb = getattr(self, "_on_trial", None)
+            if cb:
+                cb({"id": tid, "candidate": c.id, "stage": stage, "status": "SKIPPED",
+                    "reason": "pre-screen: " + "; ".join(viol)[:200], "primary": None, "config": cfg})
+            return False, rep
+
+        def budget_left():
+            return (n_search() < s["max_trials"] and time.time() < deadline and not (stop and stop.is_set())
+                    and n_screened[0] < 10 * s["max_trials"])
 
         # stage 1: fixed defaults, one per runnable candidate
         have = {(t["stage"], t["candidate"]) for t in self.store.trials()}
@@ -357,17 +450,25 @@ class Study:
                 continue
             if not budget_left():
                 break
-            d = c.space.defaults(ctx)
+            d = self.space(c).defaults(ctx)
+            ok, _ = screen("defaults", c, d)
+            if not ok:
+                continue
             tid = self.store.add("defaults", c.id, d, seed0, 1.0)
-            self._execute(ex, tid, c.id, d, seed0, 1.0, "defaults")
+            self._execute(ex, tid, c.id, d, seed0, 1.0, "defaults", prune_info() if s["scheduler"] == "asha" else None)
         # stage 2: seeded random exploration (mandatory comparator); stage 3: TPE
         tpe = None
         if s["sampler"] == "tpe":
             try:
                 import optuna
                 optuna.logging.set_verbosity(optuna.logging.WARNING)
-                tpe = optuna.create_study(direction="minimize" if self.lower_better else "maximize",
-                                          sampler=optuna.samplers.TPESampler(seed=int(s["seed"])))
+                dirs = ["minimize" if self.lower_better else "maximize"] + ["minimize"] * (len(self.objectives) - 1)
+                cons = (lambda t: t.user_attrs.get("constraint", [0.0])) if prescreen else None
+                if len(dirs) > 1 and s.get("mo_sampler") == "nsga2":
+                    sampler = optuna.samplers.NSGAIISampler(seed=int(s["seed"]), constraints_func=cons)
+                else:
+                    sampler = optuna.samplers.TPESampler(seed=int(s["seed"]), constraints_func=cons)
+                tpe = optuna.create_study(directions=dirs, sampler=sampler)
                 self._replay_into_optuna(tpe)
             except ImportError:
                 notes = self.store.get("notes", [])
@@ -377,6 +478,7 @@ class Study:
         par = max(1, int(self.cfg["execution"].get("parallel_trials", 1)))
         while budget_left():
             batch = []
+            screened_before = n_screened[0]
             for _ in range(par):
                 if n_search() + len(batch) >= s["max_trials"]:
                     break
@@ -384,23 +486,39 @@ class Study:
                     break
                 if tpe is None or n_random < s["startup_random_trials"]:
                     c = run_c[int(rng.integers(len(run_c)))]
-                    cfg = c.space.sample(rng, ctx=ctx) if c.space.params else {}
+                    sp_ = self.space(c)
+                    cfg = sp_.sample(rng, ctx=ctx) if sp_.params else {}
                     stage, ot = "random", None
                     n_random += 1
+                    if not screen(stage, c, cfg)[0]:
+                        continue
                 else:
                     import optuna
                     tr = tpe.ask()
                     cid = tr.suggest_categorical("candidate", [c.id for c in run_c])
                     c = registry.get(cid)
-                    cfg = c.space.suggest(tr, cid, ctx) if c.space.params else {}
+                    sp_ = self.space(c)
+                    cfg = sp_.suggest(tr, cid, ctx) if sp_.params else {}
                     stage = "tpe"
                     ot = {"number": tr.number, "params": tr.params,
                           "distributions": {k: optuna.distributions.distribution_to_json(v)
                                             for k, v in tr.distributions.items()}}
                     batch_trial = tr
+                    ok, rep = screen(stage, c, cfg, None)
+                    if not ok:                     # tell the sampler: infeasible (constraint > 0), never trained
+                        viol = self._violation(rep)
+                        tr.set_user_attr("constraint", [viol])
+                        worst = self._worst_values()
+                        tpe.tell(tr, worst)
+                        last = self.store.trials()[-1]
+                        self.store.update(last["id"], optuna={**ot, "values": worst, "constraint": [viol], "state": "COMPLETE"})
+                        continue
+                    tr.set_user_attr("constraint", [0.0])
                 tid = self.store.add(stage, c.id, cfg, seed0, 1.0, optuna=ot)
                 batch.append((tid, c.id, cfg, stage, ot, batch_trial if stage == "tpe" else None))
             if not batch:
+                if n_screened[0] > screened_before:   # every sample this round was screened out: sample again
+                    continue
                 break
             with ThreadPoolExecutor(max_workers=par) as pool:
                 futs = [pool.submit(self._execute, ex, tid, cid, cfg, seed0, 1.0, stage, prune_info())
@@ -409,12 +527,18 @@ class Study:
             for (tid, cid, cfg, stage, ot, tr), res in zip(batch, results):
                 if tr is not None:
                     import optuna
+                    vals = None
                     if res.get("status") == "COMPLETED":
-                        tpe.tell(tr, res["primary"])
-                    elif res.get("status") == "PRUNED":
-                        tpe.tell(tr, state=optuna.trial.TrialState.PRUNED)
+                        row = next(t for t in self.store.trials() if t["id"] == tid)
+                        vals = self.objective_values(res["primary"], row["resources"])
+                    if vals is not None:
+                        tpe.tell(tr, vals if len(vals) > 1 else vals[0])
+                        self.store.update(tid, optuna={**ot, "values": vals, "constraint": [0.0], "state": "COMPLETE"})
                     else:
-                        tpe.tell(tr, state=optuna.trial.TrialState.FAIL)
+                        st_ = optuna.trial.TrialState.PRUNED if res.get("status") == "PRUNED" and len(self.objectives) == 1 \
+                            else optuna.trial.TrialState.FAIL
+                        tpe.tell(tr, state=st_)
+                        self.store.update(tid, optuna={**ot, "state": st_.name})
         # stage 4: shortlist re-evaluation across seeds (full budget)
         if not (stop and stop.is_set()):
             self._shortlist(ex, stop)
@@ -424,19 +548,42 @@ class Study:
         self.store.set("state", "COMPLETED" if not (stop and stop.is_set()) else "PAUSED")
         return self.status()
 
+    def _violation(self, rep) -> float:
+        """Relative amount by which a profile exceeds the constraints (unknown = 1.0): the sampler's constraint."""
+        cons = self.cfg.get("constraints") or {}
+        keymap = {"max_ram_bytes": "ram_bytes", "max_flash_bytes": "flash_bytes", "max_latency_ms": "latency_ms",
+                  "max_params": "params"}
+        best = None
+        for tgt, r in (rep or {}).items():
+            if not isinstance(r, dict):
+                continue
+            v = 0.0
+            for ck, lim in cons.items():
+                x = r.get(keymap[ck])
+                v += 1.0 if x is None else max(0.0, (x - lim) / max(lim, 1e-9))
+            best = v if best is None else min(best, v)
+        return 1.0 if best is None else max(best, 1e-6)
+
+    def _worst_values(self) -> list:
+        """Objective values reported for an untrained infeasible trial (the constraint marks it infeasible)."""
+        prim = 1e9 if self.lower_better else -1e9
+        return [prim] + [1e12] * (len(self.objectives) - 1) if len(self.objectives) > 1 else prim
+
     def _replay_into_optuna(self, tpe):
         import optuna
         for t in self.store.trials():
-            if t["stage"] != "tpe" or not t["optuna"] or t["status"] not in ("COMPLETED", "PRUNED", "FAILED"):
-                continue
             o = t["optuna"]
+            if t["stage"] != "tpe" or not o or "distributions" not in o:
+                continue
             dists = {k: optuna.distributions.json_to_distribution(v) for k, v in o["distributions"].items()}
-            if t["status"] == "COMPLETED":
-                tpe.add_trial(optuna.trial.create_trial(params=o["params"], distributions=dists, value=t["result"]["primary"]))
-            else:
-                tpe.add_trial(optuna.trial.create_trial(params=o["params"], distributions=dists,
-                                                        state=optuna.trial.TrialState.PRUNED if t["status"] == "PRUNED"
-                                                        else optuna.trial.TrialState.FAIL))
+            attrs = {"constraint": o.get("constraint", [0.0])}
+            if o.get("values") is not None:
+                v = o["values"]
+                kw = {"values": v} if isinstance(v, list) and len(self.objectives) > 1 else {"value": v[0] if isinstance(v, list) else v}
+                tpe.add_trial(optuna.trial.create_trial(params=o["params"], distributions=dists, user_attrs=attrs, **kw))
+            elif t["status"] in ("PRUNED", "FAILED", "COMPLETED"):
+                tpe.add_trial(optuna.trial.create_trial(params=o["params"], distributions=dists, user_attrs=attrs,
+                                                        state=optuna.trial.TrialState.FAIL))
 
     def _ranked_search(self) -> list[dict]:
         rows = [t for t in self.store.trials() if t["status"] == "COMPLETED" and t["stage"] in ("defaults", "random", "tpe")]
@@ -457,7 +604,16 @@ class Study:
             seeds = [seeds[0], seeds[0] + 1, seeds[0] + 2]
         have = {(t["candidate"], json.dumps(t["config"], sort_keys=True)) for t in self.store.trials()
                 if t["stage"] == "shortlist" and t["status"] in ("COMPLETED", "FAILED")}
-        for t in self._ranked_search()[:k]:
+        ranked = self._ranked_search()
+        if self._prescreen_on():
+            ranked = [t for t in ranked if self.feasibility(t["resources"])[0]]
+        if len(self.objectives) > 1:
+            pts = [(t, self.objective_values(t["result"]["primary"], t["resources"])) for t in ranked]
+            pts = [(t, v) for t, v in pts if v is not None]
+            front = [t for t, v in pts if not any(self._dominates(w, v) for _, w in pts)]
+            ranked = front + [t for t in ranked if t not in front]
+            k = max(k, min(len(front), 2 * k))
+        for t in ranked[:k]:
             key = (t["candidate"], json.dumps(t["config"], sort_keys=True))
             if key in have:
                 continue
@@ -466,32 +622,38 @@ class Study:
             tid = self.store.add("shortlist", t["candidate"], t["config"], seeds, 1.0)
             self._execute(ex, tid, t["candidate"], t["config"], seeds, 1.0, "shortlist")
 
-    def input_spec(self) -> dict:
+    def input_spec(self, cfg: dict | None = None) -> dict:
+        """What the deployed model reads: kind, channels and *effective* window (after the searched window and
+        decimation of this configuration), outputs."""
         meta = json.loads((self.dir / "data" / "dev.npz.json").read_text())
         out = {"kind": meta["kind"], "features": meta["features"], "n_out": len(meta["classes"]) or 1,
                "task": meta["task"]}
+        cfg = cfg or {}
         if meta["kind"] == "sequence_windows":
             with np.load(self.dir / "data" / "dev.npz") as z:
-                out["channels"], out["window"] = int(z["windows"].shape[1]), int(z["windows"].shape[2])
+                out["channels"], T = int(z["windows"].shape[1]), int(z["windows"].shape[2])
+            W = int(cfg.get("window") or T)
         elif meta["kind"] == "sequence_long":
-            out["channels"], out["window"] = len(meta["features"]), int(self.cfg["data"]["window"])
+            out["channels"] = len(meta["features"])
+            W = int(cfg.get("window") or self.cfg["data"]["window"])
+        else:
+            W = None
+        if W:
+            out["raw_window"], out["decimate"] = W, int(cfg.get("decimate") or 1)
+            out["window"] = W // out["decimate"]
+        if meta["task"] == "anomaly_detection":
+            out["n_out"] = (out.get("channels") or len(meta["features"])) * (out.get("window") or 1)
+            out["autoencoder"] = True
         return out
 
     def _profile(self):
         name = self.cfg["deployment"].get("profiler")
         if not name:
             return
-        prof = profiler.get(name)
-        spec = self.input_spec()
         for t in self.store.trials():
             if t["stage"] != "shortlist" or t["status"] != "COMPLETED" or t["resources"]:
                 continue
-            try:
-                rep = prof.evaluate(t["candidate"], t["config"], {**spec, "params": t["result"].get("cost", {}).get("params")},
-                                    self.cfg["deployment"].get("targets") or [])
-            except Exception as e:              # noqa: BLE001 - a profiler failure is unknown resources, not a crash
-                rep = {"error": f"{type(e).__name__}: {e}"[:300]}
-            self.store.update(t["id"], resources=rep)
+            self.store.update(t["id"], resources=self.resources(t["candidate"], t["config"]))
 
     # -- selection ----------------------------------------------------------------------------------------------
     def feasibility(self, resources: dict | None) -> tuple[bool, list[str], dict]:
@@ -531,8 +693,11 @@ class Study:
             ok, viol, info = self.feasibility(t["resources"])
             rows.append({"trial": t["id"], "candidate": t["candidate"], "config": t["config"], "stage": t["stage"],
                          "primary": r["primary"], "primary_std": r["primary_std"], "worst_group": r.get("worst_group"),
+                         "primary_float": r.get("primary_float"), "primary_int8": r.get("primary_int8"),
+                         "metric_basis": r.get("metric_basis", "float"),
                          "seeds": r["seeds"], "folds": r["folds"], "cost": r.get("cost"), "feasible": ok,
-                         "violations": viol, "resources": t["resources"], "deploy": self._deploy(t["candidate"]), **info})
+                         "violations": viol, "resources": t["resources"], "deploy": self._deploy(t["candidate"]),
+                         "objectives": self.objective_values(r["primary"], t["resources"]), **info})
         if not rows:                              # no shortlist yet (interrupted early): search trials, marked as such
             for t in self._ranked_search():
                 r = t["result"]
@@ -548,7 +713,37 @@ class Study:
         rows.sort(key=lambda r: (not r["feasible"], sign * r["primary"], wg(r), cost(r), r["candidate"]))
         for i, r in enumerate(rows):
             r["rank"] = i + 1
+        # Pareto front among feasible rows with known objectives (N2); the declared pick rule marks one row
+        pts = [r for r in rows if r["feasible"] and r.get("objectives") is not None]
+        for r in rows:
+            r["pareto"] = r in pts and not any(self._dominates(o["objectives"], r["objectives"]) for o in pts if o is not r)
+        pick = self._pick(rows)
+        for r in rows:
+            r["pick"] = pick is not None and r["trial"] == pick["trial"]
         return rows
+
+    def _dominates(self, a: list, b: list) -> bool:
+        """a dominates b (primary in its direction, resources minimized)."""
+        if a is None or b is None:
+            return False
+        sa = [(-x if (i == 0 and not self.lower_better) else x) for i, x in enumerate(a)]
+        sb = [(-x if (i == 0 and not self.lower_better) else x) for i, x in enumerate(b)]
+        return all(x <= y for x, y in zip(sa, sb)) and any(x < y for x, y in zip(sa, sb))
+
+    def _pick(self, rows: list):
+        feas = [r for r in rows if r["feasible"]]
+        if not feas:
+            return None
+        if self.cfg["selection"].get("pick") != "pareto_knee" or len(self.objectives) == 1:
+            return feas[0]
+        front = [r for r in feas if r.get("pareto")]
+        if not front:
+            return feas[0]
+        V = np.array([[(-x if (i == 0 and not self.lower_better) else x) for i, x in enumerate(r["objectives"])]
+                      for r in front], np.float64)
+        lo, hi = V.min(0), V.max(0)
+        N = (V - lo) / np.where(hi - lo > 0, hi - lo, 1.0)
+        return front[int(np.argmin(np.sqrt((N ** 2).sum(1))))]      # knee: closest to the utopia point
 
     def _write_leaderboard(self):
         lb = self.leaderboard()
@@ -576,7 +771,7 @@ class Study:
         lb = self.leaderboard()
         if not lb:
             raise StudyError("nothing to freeze: no completed trial")
-        pick = next((r for r in lb if r["trial"] == trial_id), None) if trial_id else lb[0]
+        pick = next((r for r in lb if r["trial"] == trial_id), None) if trial_id else (self._pick(lb) or lb[0])
         if not pick:
             raise StudyError(f"trial {trial_id} is not on the leaderboard")
         if not pick["feasible"]:
@@ -585,35 +780,92 @@ class Study:
         t = next(x for x in self.store.trials() if x["id"] == pick["trial"])
         cand = registry.get(pick["candidate"])
         ds = load_subset(self.dir / "data" / "dev.npz")
-        ex = preprocess.build(ds, np.arange(ds.n), self.cfg)
-        pipe = preprocess.Pipeline(view_of(cand)).fit(ex)
+        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, pick["config"])
+        fe = preprocess.front_end(self.cfg, pick["config"])
+        anom = self.cfg["task"] == "anomaly_detection"
+        cal_part = None
+        if anom:                                   # fit on normal development data; hold normal data out for the threshold
+            from .trial import _split_normals, _subset
+            fit_idx, cal_idx = _split_normals(ex, float(self.cfg["anomaly"].get("calibration_fraction", 0.25)),
+                                              int(self.cfg["protocol"]["seeds"][0]))
+            cal_part, ex = _subset(ex, cal_idx), _subset(ex, fit_idx)
+        pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex)
         ad = make_adapter(cand, ds, self.cfg)
         seed = int(self.cfg["protocol"]["seeds"][0])
         epochs = t["result"].get("best_epoch") or EPOCHS.get(self.cfg["search"]["preset"], 30)
-        recipe = {"fit_on": "all development rows", "seed": seed, "epochs": epochs, "early_stopping": False,
+        q = self.cfg.get("quantization") or {}
+        recipe = {"fit_on": "all development rows" + (" (normal only; held-out normals set the threshold)" if anom else ""),
+                  "seed": seed, "epochs": epochs, "early_stopping": False, "front_end": fe,
+                  "quantization": q.get("mode") if quantizable(cand) else "none (classical model, float)",
                   "pipeline": "fold-local pipeline refitted on all development rows"}
         info = {}
         if self.cfg["selection"]["refit"]:
-            info = ad.fit((pipe.transform(ex), ex.y), None, pick["config"],
-                          {"seed": seed, "epochs": epochs, "patience": 10 ** 6, "threads": self.cfg["execution"]["cpu_threads_per_trial"]},
+            Xf = pipe.transform(ex)
+            info = ad.fit((Xf, ex.y), None, pick["config"],
+                          {"seed": seed, "epochs": epochs, "patience": 10 ** 6, "threads": self.cfg["execution"]["cpu_threads_per_trial"],
+                           "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" and quantizable(cand) else 0},
                           None)
             fdir = self.dir / "final"
             if fdir.exists():
                 shutil.rmtree(fdir)
             meta = ad.save(fdir / "model")
-            (fdir / "pipeline.json").write_text(json.dumps({"view": pipe.view, "state": pipe.state}))
+            (fdir / "pipeline.json").write_text(json.dumps({"view": pipe.view, "bands": pipe.bands, "state": pipe.state,
+                                                            "front_end": fe}))
+            np.save(fdir / "int8_calibration_inputs.npy", Xf[:int(q.get("calibration_examples", 256))])
+        calib = self._calibration(t, ds, ad, pipe, cal_part, cand)
         man = {"frozen_at": time.time(), "trial": pick["trial"], "candidate": pick["candidate"],
                "config": pick["config"], "config_hash": C.digest(pick["config"]), "seeds": pick["seeds"],
                "primary_metric": self.primary, "dev_primary": pick["primary"], "dev_primary_std": pick["primary_std"],
                "refit": recipe if self.cfg["selection"]["refit"] else None, "fit": info,
                "model_sha256": meta.get("sha256") if self.cfg["selection"]["refit"] else None,
-               "threshold_policy": "argmax of class probabilities" if ds.classification else None,
-               "calibration": None, "ensemble": None, "deploy": self._deploy(cand.id),
+               "threshold_policy": ("argmax of temperature-scaled probabilities" if ds.classification else
+                                    f"score > conformal threshold at false-alarm rate {self.cfg['calibration']['anomaly_far']}"
+                                    if anom else None),
+               "metric_basis": pick.get("metric_basis"), "dev_primary_float": pick.get("primary_float"),
+               "dev_primary_int8": pick.get("primary_int8"), "pick_rule": self.cfg["selection"].get("pick"),
+               "objectives": self.objectives, "pareto": pick.get("pareto"),
+               "calibration": calib, "ensemble": None, "deploy": self._deploy(cand.id),
                "dataset_sha256": json.loads((self.dir / "dataset_manifest.json").read_text())["source"]["sha256"],
                "split_hash": json.loads((self.dir / "splits.json").read_text())["hash"],
                "config_digest": self.store.get("config_digest"), "resources": pick.get("resources")}
         (self.dir / "selection_manifest.json").write_text(json.dumps(man, indent=1, default=float))
         return man
+
+    def _calibration(self, t, ds, ad, pipe, cal_part, cand) -> dict | None:
+        """N7: calibration constants from out-of-fold predictions of the frozen configuration (classification,
+        regression) or held-out normal data (anomaly threshold), on the INT8 twin when INT8 is the selection basis."""
+        from . import calibration as CAL
+        c = self.cfg["calibration"]
+        use_q = (self.cfg.get("quantization") or {}).get("select_on") == "int8" and quantizable(cand) \
+            and (self.cfg.get("quantization") or {}).get("mode") != "none"
+        if self.cfg["task"] == "anomaly_detection":
+            if not self.cfg["selection"]["refit"] or cal_part is None:
+                return None
+            Xc = pipe.transform(cal_part)
+            out = CAL.anomaly_threshold(ad.predict(Xc), float(c["anomaly_far"]))
+            if use_q:
+                from .adapters.quant import int8_copy
+                qa, _ = int8_copy(ad, np.load(self.dir / "final" / "int8_calibration_inputs.npy"))
+                out["threshold_int8"] = CAL.anomaly_threshold(qa.predict(Xc), float(c["anomaly_far"]))["threshold"]
+            return out
+        f = self.dir / "trials" / str(t["id"]) / "predictions_dev.json"
+        if not f.exists():
+            return None
+        oof = json.loads(f.read_text())
+        key = "pred_int8" if use_q and oof.get("pred_int8") else "pred"
+        seed0 = oof["seed"][0] if oof["seed"] else None
+        m = np.array([s_ == seed0 for s_ in oof["seed"]])          # one prediction per example (first seed)
+        y = np.asarray(oof["y"])[m]
+        pred = np.asarray(oof[key], np.float64)[m]
+        groups = np.asarray(oof["group"], dtype=object)[m] if oof["group"] and oof["group"][0] is not None else None
+        if ds.classification:
+            if c["classification"] == "none":
+                return None
+            out = CAL.classification(pred, y.astype(np.int64), groups)
+        else:
+            out = CAL.regression(np.abs(y.astype(np.float64) - pred), float(c["alpha"]), float(c["adaptive_gamma"]), groups)
+        out["basis"] = "int8" if key == "pred_int8" else "float"
+        return out
 
     def _final(self):
         man = json.loads((self.dir / "selection_manifest.json").read_text())
@@ -627,12 +879,18 @@ class Study:
         if cand.adapter == "classical":
             from .adapters.classical import ClassicalAdapter
             ad = ClassicalAdapter(cand.family, meta_ds["task"].endswith("classification"), len(meta_ds["classes"]))
+        elif cand.adapter == "anomaly":
+            from .adapters.anomaly import ClassicalAnomaly
+            ad = ClassicalAnomaly(cand.family)
+        elif cand.adapter == "anomaly_ae":
+            from .adapters.anomaly import AEAnomaly
+            ad = AEAnomaly()
         else:
             from .adapters.deep import DeepAdapter
             ad = DeepAdapter(cand.family, meta_ds["task"].endswith("classification"), len(meta_ds["classes"]))
         ad.load(mdir)
         p = json.loads((self.dir / "final" / "pipeline.json").read_text())
-        pipe = preprocess.Pipeline(p["view"])
+        pipe = preprocess.Pipeline(p["view"], p.get("bands", 4))
         pipe.state = p["state"]
         return man, cand, ad, pipe
 
@@ -647,21 +905,55 @@ class Study:
         if not self.cfg["selection"]["refit"]:
             raise StudyError("evaluation needs the refitted final model (selection.refit: true)")
         man, cand, ad, pipe = self._final()
+        from . import calibration as CAL
         ds = load_subset(self.dir / "sealed" / "test.npz")
-        ex = preprocess.build(ds, np.arange(ds.n), self.cfg)
+        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, man["config"])
         if not len(ex):
             raise StudyError("the test partition produced no examples")
-        pred = ad.predict(pipe.transform(ex), output_kind="auto")
+        X = pipe.transform(ex)
+        pred = ad.predict(X, output_kind="auto")
+        q = self.cfg.get("quantization") or {}
+        pred_q = None
+        if q.get("mode", "none") != "none" and quantizable(cand):
+            from .adapters.quant import int8_copy
+            qa, _ = int8_copy(ad, np.load(self.dir / "final" / "int8_calibration_inputs.npy"))
+            pred_q = qa.predict(X, output_kind="auto")
         rul = self.primary == "rul_score" or "rul" in str(self.cfg["data"].get("target", "")).lower()
         n_cls = len(ds.classes)
-        m = M.compute(self.cfg["task"], ex.y, pred, n_cls, rul)
-        pg = M.per_group(self.cfg["task"], ex.y, pred, ex.groups, self.primary, n_cls, rul)
+        cal = man.get("calibration") or {}
+        use_q = man.get("metric_basis", "float").startswith("int8") and pred_q is not None
+        task = self.cfg["task"]
+        extra = {}
+        if task == "anomaly_detection":
+            kw = dict(groups=ex.groups, times=ex.times, debounce=int(self.cfg["anomaly"].get("debounce", 1)),
+                      tolerance=int(self.cfg["anomaly"].get("tolerance", 0)), step_seconds=self.cfg["data"].get("step_seconds"))
+            m = M.anomaly(ex.y, pred, cal.get("threshold", float("inf")), **kw)
+            if pred_q is not None:
+                extra["int8"] = M.anomaly(ex.y, pred_q, cal.get("threshold_int8", cal.get("threshold", float("inf"))), **kw)
+            pg = {}
+        else:
+            m = M.compute(task, ex.y, pred, n_cls, rul)
+            if pred_q is not None:
+                extra["int8"] = {k: v for k, v in M.compute(task, ex.y, pred_q, n_cls, rul).items() if k != "confusion"}
+            pg = M.per_group(task, ex.y, pred_q if use_q else pred, ex.groups, self.primary, n_cls, rul)
+            base = pred_q if use_q else pred
+            if ds.classification and cal.get("temperature"):
+                pc = CAL.apply_temperature(base, cal["temperature"])
+                extra["calibration"] = {"temperature": cal["temperature"], "ece_raw": CAL.ece(base, ex.y),
+                                        "ece_calibrated": CAL.ece(pc, ex.y),
+                                        "log_loss_raw": M.value(M.compute(task, ex.y, base, n_cls), "log_loss"),
+                                        "log_loss_calibrated": M.value(M.compute(task, ex.y, pc, n_cls), "log_loss")}
+            elif not ds.classification and cal.get("q") is not None:
+                extra["intervals"] = CAL.evaluate_intervals(ex.y, base, cal, ex.groups, ex.times)
+        prim = M.value(extra["int8"], self.primary) if use_q else M.value(m, self.primary)
         res = {"opened_at": time.time(), "selection": man["trial"], "candidate": man["candidate"], "n": len(ex),
-               "metrics": m, "primary": M.value(m, self.primary), "dev_primary": man["dev_primary"],
-               "generalization_gap": (M.value(m, self.primary) - man["dev_primary"]) if M.value(m, self.primary) is not None else None,
-               "per_group": pg, "worst_group": M.worst_group(pg, self.primary, self.lower_better),
-               "bootstrap_by_group": M.group_bootstrap(self.cfg["task"], ex.y, pred, ex.groups, self.primary, n_cls, rul),
-               "classes": ds.classes}
+               "metrics": m, "primary": prim, "metric_basis": "int8 (simulated)" if use_q else "float",
+               "primary_float": M.value(m, self.primary), "dev_primary": man["dev_primary"],
+               "generalization_gap": (prim - man["dev_primary"]) if prim is not None else None,
+               "per_group": pg, "worst_group": M.worst_group(pg, self.primary, self.lower_better) if pg else None,
+               "bootstrap_by_group": M.group_bootstrap(task, ex.y, pred_q if use_q else pred, ex.groups, self.primary, n_cls, rul)
+               if task != "anomaly_detection" else None,
+               "classes": ds.classes, **extra}
         out.write_text(json.dumps(res, indent=1, default=float))
         (self.dir / "predictions_test.json").write_text(json.dumps(
             {"id": ex.ids.tolist(), "y": np.asarray(ex.y).tolist(), "pred": pred.tolist()}, default=float))
@@ -681,20 +973,24 @@ class Study:
         out = self.dir / "export"
         out.mkdir(exist_ok=True)
         (out / "preprocessing.json").write_text(json.dumps({"view": pipe.view, "state": pipe.state}, indent=1))
+        if man.get("calibration"):                 # N7 constants travel with every export
+            (out / "calibration.json").write_text(json.dumps(man["calibration"], indent=1, default=float))
         if fmt == "native":
             shutil.copytree(self.dir / "final", out / "native", dirs_exist_ok=True)
             return {"format": "native", "path": str(out / "native")}
         if fmt != "onnx":
             raise StudyError("export formats: onnx, native")
         ds = load_subset(self.dir / "data" / "dev.npz")
-        ex = preprocess.build(ds, np.arange(min(ds.n, 4000)), self.cfg)
+        ex = preprocess.build(ds, np.arange(min(ds.n, 4000)), self.cfg, man["config"])
         X = pipe.transform(ex)[:64]
-        if cand.adapter == "deep":
+        if cand.adapter in ("deep", "anomaly_ae"):
             path = ad.export_onnx(out / "model.onnx")
             import onnxruntime as ort
             sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
             ref = ad.net(__import__("torch").tensor(X)).detach().numpy()
             got = sess.run(None, {"x": X.astype(np.float32)})[0]
+        elif cand.adapter == "anomaly":
+            raise StudyError(f"{cand.id} exports natively only (use --format native); ONNX for it is ongoing")
         else:
             try:
                 from skl2onnx import to_onnx

@@ -53,9 +53,19 @@ def to_spec(candidate: str, cfg: dict, input_spec: dict) -> dict:
         if candidate == "mlp":
             return archspec.normalize({"input": inp, "layers": [{"op": "fc", "out": w, "relu": True}] * L,
                                        "outputs": n_out})
+        if candidate == "reconstruction_ae":
+            z = int(cfg.get("bottleneck", 8))
+            return archspec.normalize({"input": inp, "layers": [{"op": "fc", "out": w, "relu": True},
+                                                                {"op": "fc", "out": z, "relu": True},
+                                                                {"op": "fc", "out": w, "relu": True}], "outputs": F})
         raise ValueError(f"unsupported: {candidate} has no SAI lowering yet (ongoing)")
     C, T = int(input_spec["channels"]), int(input_spec["window"])
     inp = {"channels": C, "height": 1, "width": T}
+    if candidate == "reconstruction_ae":          # autoencoder: conv (stride 2) encoder, dense bottleneck, C*T head
+        k, z = int(cfg.get("kernel", 5)), int(cfg.get("bottleneck", 8))
+        layers = [{"op": "conv", "out": w, "k": k, "stride": 2, "relu": True} for _ in range(L)]
+        return archspec.normalize({"input": inp, "layers": layers + [{"op": "fc", "out": z, "relu": True}],
+                                   "outputs": C * T})
     if candidate == "cnn1d":
         k = int(cfg.get("kernel", 5))
         layers = []
@@ -145,32 +155,40 @@ def handle_for(dataset_id: str, meta: dict) -> tuple[dict, str]:
     X, y, labels, _ = data.load(dataset_id)
     groups = data.load_groups(dataset_id)
     task = meta.get("task", "classification")
-    if task == "anomaly":
-        raise ValueError("anomaly detection is an ongoing AutoML feature (spec P0 anomaly suite not built yet)")
     if X.shape[2] != 1:
         raise ValueError("2-D inputs (images, spectrograms) are an ongoing AutoML feature (spec P1)")
     names = None
     h = {"X": X[:, :, 0, :].astype(np.float32), "y": y, "name": dataset_id}
     if groups is not None:
         h["groups"] = np.array([str(g) for g in groups])
-    if task == "classification":
+    if task in ("classification", "anomaly"):
         h["classes"] = np.array(labels)
     if names:
         h["feature_names"] = names
-    return h, ("sequence_classification" if task == "classification" else "sequence_regression")
+    return h, {"classification": "sequence_classification", "anomaly": "anomaly_detection"}.get(task, "sequence_regression")
 
 
 def study_config(job_id: str, p: dict, task: str) -> dict:
     eng = engine()  # noqa: F841 - ensures the package is importable before validation
+    tpl = p.get("_template") or {}
+    fs, hop = (tpl.get("input") or {}).get("sample_rate_hz"), tpl.get("hop")
     cfg = {"schema_version": 1, "study": job_id, "task": task,
-           "data": {"handle": True, "window": 64, "hop": 32},
+           "data": {"handle": True, "window": 64, "hop": 32,
+                    "step_seconds": (hop / fs) if fs and hop else None},
            "protocol": {"split": "auto", "test": p.get("test", "group_holdout"), "inner_folds": int(p.get("inner_folds", 3)),
                         "seeds": [int(s) for s in (p.get("seeds") or [17])], "causal": True,
-                        "primary_metric": p.get("primary_metric") or ("macro_f1" if task.endswith("classification") else "rmse")},
+                        "primary_metric": p.get("primary_metric") or ("macro_f1" if task.endswith("classification")
+                                                                       else "auprc" if task == "anomaly_detection" else "rmse")},
            "models": p.get("models") or "auto",
-           "search": {"preset": p.get("preset", "smoke"), "sampler": p.get("sampler", "tpe")},
+           "search": {"preset": p.get("preset", "smoke"), "sampler": p.get("sampler", "tpe"),
+                      "scheduler": p.get("scheduler") or None,
+                      "objectives": ["primary"] + [o for o in (p.get("objectives") or []) if o != "primary"]
+                      if p.get("targets") else ["primary"],
+                      "front_end": {k: v for k, v in (p.get("front_end") or {}).items() if v}},
            "execution": {"backend": "local", "cpu_threads_per_trial": int(p.get("threads", 2))},
-           "selection": {"shortlist": int(p.get("shortlist", 3)), "refit": True},
+           "selection": {"shortlist": int(p.get("shortlist", 3)), "refit": True, "pick": p.get("pick") or "primary"},
+           "quantization": {"mode": p.get("quantization") or "ptq", "select_on": "int8"},
+           "calibration": {"anomaly_far": float(p.get("anomaly_far") or 0.01)},
            "constraints": {k: v for k, v in (p.get("constraints") or {}).items() if v},
            "deployment": {"profiler": "sai" if p.get("targets") else None, "targets": p.get("targets") or [],
                           "deployable_only": bool(p.get("deployable_only", True))}}
@@ -189,7 +207,8 @@ def run_job(ctx, p: dict):
     ctx.stage("data")
     meta = (data.load(p["dataset_id"])[3])
     h, task = handle_for(p["dataset_id"], meta)
-    cfg = study_config(ctx.id, p, task)
+    from . import store
+    cfg = study_config(ctx.id, {**p, "_template": store.template(p.get("template_id") or "") or {}}, task)
     eng_profiler.register("sai", SaiProfiler(ROOT() / ctx.id / "_profile"))
     st = Study.create(cfg, ROOT(), handle=h)
     sp = (st.dir / "splits.json").read_text()
