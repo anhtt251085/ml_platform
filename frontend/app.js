@@ -1553,8 +1553,8 @@ const DEPLOY_BADGE = (d) => d && d.sai ? `<span class="badge b-ok" title="SAI ${
 const ints = (v) => { const a = String(v || "").split(/[ ,;]+/).filter(Boolean).map(Number).filter((x) => Number.isInteger(x) && x > 0); return a.length ? a : null; };
 route(/^\/automl$/, async (el) => {
   const [cap, dsets, studies, sys, sites, conns] = await Promise.all([api("/api/automl/capabilities"), api("/api/datasets"), api("/api/automl/studies"), system(),
-    api("/api/automl/site-studies").catch(() => []), api("/api/connectors").catch(() => [])]);
-  const vpcConns = conns.filter((c) => c.config && c.config.via_worker);
+    api("/api/automl/site-studies").catch(() => []), api("/api/connectors").catch(() => ({ connections: [] }))]);
+  const vpcConns = (conns.connections || []).filter((c) => c.config && c.config.via_worker);
   const seqCands = cap.candidates.filter((c) => c.tasks.some((t) => t.startsWith("sequence")));
   el.innerHTML = `<div class="page-h"><div><h1>AutoML</h1><p class="muted">The AutoML engine (sai_automl ${esc(cap.engine)}) searches model families and hyperparameters on your data with leakage-safe grouped splits, re-evaluates a shortlist across seeds, profiles it with SAI on your boards, and keeps the test set sealed until you freeze a selection.</p></div><a class="btn" href="#/automl/capabilities">Capability matrix</a></div>
     <div class="grid g2"><div class="card"><h2>New study</h2><div class="stack">
@@ -1667,7 +1667,7 @@ route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
       ${d.leaderboard && d.leaderboard.length ? `<div class="card" style="margin-top:16px"><div class="row"><h2 style="margin:0">Leaderboard (development, mean over folds × seeds)</h2><span class="spacer"></span>${!st.frozen && j.status === "succeeded" ? `<button class="btn primary" id="afz">Freeze the best feasible</button>` : ""}</div>
         <div class="tbl-wrap"><table class="t"><thead><tr><th>#</th><th>Candidate</th><th class="n">${esc(prim)}</th><th class="n">worst group</th><th>Feasible</th><th>SAI resources</th><th>Config</th></tr></thead><tbody>
         ${d.leaderboard.map((r) => `<tr class="${d.selection_manifest && d.selection_manifest.trial === r.trial ? "rec" : ""}"><td>${r.rank}</td><td><b>${esc(r.candidate)}</b> ${DEPLOY_BADGE(r.deploy)}${r.pareto ? ` <span class="badge b-info">Pareto</span>` : ""}${r.pick ? ` <span class="badge b-acc">pick</span>` : ""}${r.teacher ? ` <span class="badge b-info" title="knowledge distillation">student of ${esc(r.teacher.candidate)}</span>` : ""}${r.members ? `<div class="small">${r.members.map((m) => `${esc(m.candidate)} ×${m.weight}`).join(" + ")}</div>` : ""}<div class="small muted">trial ${r.trial} · ${esc(r.stage)}${r.config && r.config.window ? ` · window ${r.config.window}` : ""}${r.config && r.config.decimate > 1 ? ` ÷${r.config.decimate}` : ""}</div></td><td class="n">${fmt(r.primary, 4)} <span class="small muted">± ${fmt(r.primary_std, 3)}</span><div class="small muted">${esc(r.metric_basis || "float")}${r.primary_int8 != null ? ` · float ${fmt(r.primary_float, 4)}` : ""}</div></td><td class="n">${fmt(r.worst_group, 4)}</td><td>${r.feasible ? `<span class="badge b-ok">yes</span>` : `<span class="badge b-bad" title="${esc(r.violations.join("; "))}">no</span>`}</td><td>${res(r)}</td><td class="small mono" style="word-break:break-all;max-width:320px">${r.members ? `members: trials ${r.members.map((m) => m.trial).join(", ")}` : esc(JSON.stringify(r.config))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
-      ${d.advisor ? `<div class="card" style="margin-top:16px"><h2>Advisor</h2>${(d.advisor.notes || []).map((n) => `<p class="small">• ${esc(n)}</p>`).join("")}<p class="small">Applied: ${Object.keys(d.advisor.accepted || {}).length ? Object.entries(d.advisor.accepted).map(([k, v]) => `<code>${esc(k)} = ${esc(JSON.stringify(v))}</code>`).join(" ") : "nothing"}${(d.advisor.rejected || []).length ? ` · rejected: ${esc(d.advisor.rejected.join("; "))}` : ""}</p></div>` : ""}
+      ${d.advisor && ((d.advisor.notes || []).length || Object.keys(d.advisor.accepted || {}).length || (d.advisor.rejected || []).length) ? `<div class="card" style="margin-top:16px"><h2>Advisor</h2>${(d.advisor.notes || []).map((n) => `<p class="small">• ${esc(n)}</p>`).join("")}<p class="small">Applied: ${Object.keys(d.advisor.accepted || {}).length ? Object.entries(d.advisor.accepted).map(([k, v]) => `<code>${esc(k)} = ${esc(JSON.stringify(v))}</code>`).join(" ") : "nothing"}${(d.advisor.rejected || []).length ? ` · rejected: ${esc(d.advisor.rejected.join("; "))}` : ""}</p></div>` : ""}
       ${d.leaderboard && d.leaderboard.length && j.status === "succeeded" ? `<div class="card" style="margin-top:16px"><div class="row"><h2 style="margin:0">Review</h2><span class="spacer"></span><button class="btn sm" id="axp">Explain the results</button><button class="btn sm" id="ali">Find suspicious labels</button></div><div id="axpo" class="small" style="margin-top:8px"></div><div id="alio"></div></div>` : ""}
       ${paretoCard(d, prim)}
       ${d.selection_manifest ? `<div class="card" style="margin-top:16px"><h2>Frozen selection</h2>${calCard(d.selection_manifest.calibration)}<p class="small">Trial ${d.selection_manifest.trial}: <b>${esc(d.selection_manifest.candidate)}</b> · development ${esc(prim)} ${fmt(d.selection_manifest.dev_primary, 4)} · refit on all development data (${esc(JSON.stringify(d.selection_manifest.refit))})</p>
@@ -1693,10 +1693,13 @@ route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
       });
     });
     $$("[data-mem]").forEach((b) => { b.onclick = () => busy(b, "Creating…", async () => { const r = await api(`/api/automl/studies/${jid}/project`, { json: { member: +b.dataset.mem } }); location.hash = `#/job/${r.job.id}`; }); });
-    if (["succeeded", "failed", "cancelled"].includes(j.status)) clearInterval(timer);
+    done = ["succeeded", "failed", "cancelled"].includes(j.status);
+    if (done) clearInterval(timer);
   };
+  let done = false;
   await draw();
-  timer = setInterval(() => draw().catch(() => {}), 3000); onLeave(() => clearInterval(timer));
+  if (!done) timer = setInterval(() => draw().catch(() => {}), 3000);       // a finished study is not re-rendered
+  onLeave(() => clearInterval(timer));
 });
 
 /* ------------------------------------------------------------------------------------------------ system */
