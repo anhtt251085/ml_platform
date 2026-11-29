@@ -67,6 +67,31 @@ sai_feat_status_t sai_band_energy(const float *x, int n, int n_fft, int bands, f
     return SAI_FEAT_OK;
 }
 
+int sai_logband_frames(int n, int n_fft) {
+    int hop = n_fft / 2 > 0 ? n_fft / 2 : 1;
+    return (n_fft < 2 || n < n_fft) ? 0 : 1 + (n - n_fft) / hop;
+}
+
+sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, const int *edges, float *work,
+                                   float *out) {
+    int nb = n_fft / 2 + 1, frames = sai_logband_frames(n, n_fft), hop = n_fft / 2;
+    if (!x || !edges || !work || !out || !is_pow2(n_fft) || n_fft > SAI_FEAT_MAX_FFT || frames < 1 || bands < 1 ||
+        bands > nb || edges[0] != 0 || edges[bands] != nb)
+        return SAI_FEAT_BAD_ARG;
+    for (int b = 0; b < bands; b++)
+        if (edges[b + 1] <= edges[b]) return SAI_FEAT_BAD_ARG;
+    float *re = work, *im = work + SAI_FEAT_MAX_FFT;
+    for (int f = 0; f < frames; f++) {
+        power_spectrum(x + f * hop, n_fft, n_fft, re, im);
+        for (int b = 0; b < bands; b++) {
+            float s = 0.0f;
+            for (int k = edges[b]; k < edges[b + 1]; k++) s += sqrtf(re[k]);
+            out[b * frames + f] = logf(1.0f + s / (float)(edges[b + 1] - edges[b]));
+        }
+    }
+    return SAI_FEAT_OK;
+}
+
 static float hz_to_mel(float f) { return 2595.0f * log10f(1.0f + f / 700.0f); }
 static float mel_to_hz(float m) { return 700.0f * (powf(10.0f, m / 2595.0f) - 1.0f); }
 

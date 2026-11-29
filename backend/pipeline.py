@@ -1198,6 +1198,18 @@ int sai_infer(const int32_t *raw, int T) {{
 def _example_main_frontend(pre: dict, tpl: dict, fe: dict) -> str:
     call = ("sai_mfcc(raw, SAI_FRONTEND_RAW_LENGTH, &sai_frontend_mfcc, work, feat)" if fe["type"] == "mfcc" else
             "sai_band_energy(raw, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_N_FFT, SAI_FRONTEND_BANDS, work, feat)")
+    pre_fn = ""
+    if fe["type"] == "logband_stft":      # every channel: raw is channel-major, feat is [channel][band][frame]
+        call = "logband_all(raw)"
+        pre_fn = """
+static int logband_all(const float *raw) {
+    for (int c = 0; c < SAI_FRONTEND_CHANNELS; c++)
+        if (sai_logband_stft(raw + c * SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_N_FFT,
+                             SAI_FRONTEND_BANDS, sai_frontend_edges, work,
+                             feat + c * SAI_FRONTEND_BANDS * SAI_FRONTEND_FRAMES) != SAI_FEAT_OK) return SAI_FEAT_BAD_ARG;
+    return SAI_FEAT_OK;
+}
+"""
     return f"""/* {tpl['name']}: raw signal -> SAI feature front end (same C as training) -> model. No heap. */
 #include <stdint.h>
 #include "model/sai_model.h"
@@ -1210,7 +1222,7 @@ static float feat[SAI_MODEL_INPUT0_BYTES];
 static int8_t input[SAI_MODEL_INPUT0_BYTES];
 static int8_t output[SAI_MODEL_OUTPUT0_BYTES];
 static sai_model_t model;
-
+{pre_fn}
 int sai_setup(void) {{
     sai_run_context_t ctx = {{ workspace, SAI_MODEL_WORKSPACE_BYTES, 0 }};
     return sai_model_init(&model, &ctx) == SAI_OK ? 0 : -1;

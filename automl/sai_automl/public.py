@@ -285,6 +285,10 @@ def m4(freq: str = "Monthly", n_series: int = 50, min_length: int = 100) -> dict
 
 
 SUITES.update({
+    "ucr-standard": [{"name": n, "ucr": n} for n in (
+        "GunPoint", "ECG200", "ItalyPowerDemand", "TwoLeadECG", "Coffee", "ECGFiveDays", "MoteStrain",
+        "SonyAIBORobotSurface1", "Plane", "BeetleFly")],
+    "rul-full": [{"name": f"C-MAPSS {fd}", "cmapss": fd} for fd in ("FD001", "FD002", "FD003", "FD004")],
     "rul-lite": [{"name": "C-MAPSS FD001", "cmapss": "FD001"}],
     "anomaly-lite": [{"name": "NAB realKnownCause", "nab": ["realKnownCause/machine_temperature_system_failure.csv",
                                                              "realKnownCause/ambient_temperature_system_failure.csv",

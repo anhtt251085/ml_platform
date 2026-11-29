@@ -1729,15 +1729,31 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
                                      "{\"member\": index} (build one project per member, then a multi-model package)")
         man = {**man, "candidate": mem[i]["candidate"], "config": mem[i]["config"], "calibration": None}
     ispec = st.input_spec(man["config"])
-    if man["config"].get("stft_nfft"):
-        raise HTTPException(400, "this selection reads a spectrogram of the signal; the package has no on-device STFT "
-                                 "front end yet (ongoing), so it cannot become a SAI project. Use the native export, "
-                                 "or a dataset stored as spectrogram frames")
+    params = j["params"]
+    dataset_id = params["dataset_id"]
+    if man["config"].get("stft_nfft"):         # spectrogram selection: the C front end computes it on the MCU
+        fe_cfg = automl_bridge.engine().preprocess.front_end(st.cfg, man["config"])["stft"]
+        X, y, labels, meta = data.load(dataset_id)
+        if X.shape[2] != 1:
+            raise HTTPException(400, "the spectrogram front end reads 1-D windows")
+        fe = {"type": "logband_stft", "raw_length": int(X.shape[3]), "n_fft": fe_cfg["n_fft"],
+              "bands": fe_cfg["bands"], "channels": int(X.shape[1])}
+        try:
+            d2 = data.save(X, y, labels, {**{k: meta[k] for k in ("task", "template", "licence", "source", "synthetic")
+                                             if k in meta},
+                                          "name": f"{meta.get('name', dataset_id)} (STFT front end)", "parent": dataset_id},
+                           groups=data.load_groups(dataset_id), template={"frontend": fe})
+        except data.DataError as e:
+            raise HTTPException(400, f"spectrogram front end: {e}") from None
+        store.add_dataset(d2, _ds(dataset_id, u).get("org_id") or u["org_id"])
+        dataset_id = d2["id"]
+        C_, H_, W_ = (int(v) for v in d2["shape"])
+        ispec = {**ispec, "kind": "image", "channels": C_, "height": H_, "width": W_, "raw_window": None,
+                 "decimate": 1}
     try:
         spec = automl_bridge.to_spec(man["candidate"], man["config"], ispec)
     except (ValueError, archspec.SpecError) as e:
         raise HTTPException(400, f"{man['candidate']} cannot become a SAI project: {e}") from None
-    params = j["params"]
     stored_w = _ds(params["dataset_id"], u)["shape"][-1]
     if ispec.get("raw_window") and ispec["raw_window"] != stored_w:
         raise HTTPException(400, f"the selection reads windows of {ispec['raw_window']} samples; the dataset stores "
@@ -1746,7 +1762,7 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
     pre = {"decimate": ispec["decimate"]} if ispec.get("decimate", 1) > 1 else {}
     targets = (body or {}).get("targets") or params.get("targets") or ["md6605"]
     pin = ProjectIn(name=f"AutoML {man['candidate']} ({jid})", template_id=params["template_id"],
-                    dataset_id=params["dataset_id"], targets=targets, sizes=["small"], goal="balanced",
+                    dataset_id=dataset_id, targets=targets, sizes=["small"], goal="balanced",
                     custom_variants={"small": spec["layers"]}, preprocess=pre,
                     training={"lr": man["config"].get("lr", 1e-3), "batch_size": man["config"].get("batch", 64),
                               "weight_decay": man["config"].get("weight_decay", 1e-4)})

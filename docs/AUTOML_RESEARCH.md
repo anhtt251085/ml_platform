@@ -182,6 +182,21 @@ Status (engine 0.4.0): built as follows.
   - Resources are profiled on the spectrogram shape; the STFT itself is not profiled.
   - Such a selection cannot become a SAI project yet, because the package has no on-device STFT front end. The hand-off says so.
 
+### Round 7 (engine 0.8.0)
+
+- **On-device spectrogram front end:**
+  - `sai_logband_stft` in `frontends/sai_features.c` is the engine's log-band STFT in C. The band edges are shipped as a generated table, so host and MCU use the same integers. On host it matches the engine's NumPy spectrogram to within 1.3e-6.
+  - A spectrogram selection now becomes a SAI project through a derived dataset whose features the C front end computes. The package ships the front end and an example `main` that runs it per channel.
+  - Live (bearing, MD6605): 1,684 B RAM, 53.3 KB flash, bit-exact macro-F1 1.0, matching the AutoML profile. The front end and example `main` compile for RV32.
+  - The front end's work buffer (about 8.4 KB of floats) is application RAM, outside the AI arena, and is not yet in the profile.
+- **Pretrained-feature image anomaly:** PatchCore and PaDiM on ImageNet ResNet-18 features. The backbone is rebuilt in plain PyTorch, and the weights are downloaded once and checked. These are research baselines: never `auto`, not deployable, licence recorded. On synthetic local defects both reached AUROC 1.0.
+- **External baselines:** aeon ROCKET (sequences) and statsforecast AutoETS (forecasting), plus suites `ucr-standard` (10 UCR datasets) and `rul-full` (C-MAPSS FD001-FD004), and `automl bench --repeats/--systems`.
+  - The benchmark showed ROCKET far ahead on small UCR sets: ECGFiveDays (23 training series) 1.000 against the engine's 0.403. So the engine gained a native NumPy ROCKET candidate (`rocket`). It now scores GunPoint 1.000 (was 0.840), ECGFiveDays 1.000 (was 0.403) and ItalyPowerDemand 0.974 (aeon 0.969).
+  - statsforecast AutoETS beat the engine on M4 Monthly: MASE 0.799 against 0.940.
+- **Whole-study budget** (`search.total_seconds`; the bench sets it):
+  - The shortlist adapts to the remaining time using per-fit costs measured during the search: fewer seeds first, then fewer entries in rank order. The best configuration is never skipped, and a 3x per-fit reserve covers refit and the sealed test.
+  - The UCR and C-MAPSS studies now stay within budget. A single long forecasting trial (M4) can still overrun, because the in-process executor cannot interrupt it; the bench row says so.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

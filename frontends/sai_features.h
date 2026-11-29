@@ -25,6 +25,14 @@ typedef enum { SAI_FEAT_OK = 0, SAI_FEAT_BAD_ARG = 1 } sai_feat_status_t;
    out[b] = log10(energy_b / n + 1e-6). */
 sai_feat_status_t sai_band_energy(const float *x, int n, int n_fft, int bands, float *work, float *out);
 
+/* Log-band spectrogram (the AutoML spectrogram front end): frames of n_fft samples (power of two,
+   <= SAI_FEAT_MAX_FFT) every n_fft/2, symmetric Hann window, magnitude |X[k]| of bins 0..n_fft/2, averaged over
+   `bands` bands given by edges[0..bands] (bin indices, increasing, edges[bands] = n_fft/2 + 1; generated with the
+   model), out[b * frames + f] = log(1 + mean magnitude). Frames: 1 + (n - n_fft) / (n_fft / 2). */
+int sai_logband_frames(int n, int n_fft);
+sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, const int *edges, float *work,
+                                   float *out);
+
 typedef struct {
     int sample_rate;   /* Hz */
     int frame;         /* samples per frame (<= n_fft) */

@@ -1573,6 +1573,7 @@ route(/^\/automl$/, async (el) => {
           <label class="f">Early stopping<select id="asch"><option value="">none</option><option value="asha">ASHA (successive halving)</option><option value="freeze_thaw">freeze-thaw (resume promising deep runs)</option><option value="median">median</option></select></label>
           <label class="f">Anomaly false-alarm rate<input id="afar" type="number" step="0.001" value="0.01"></label></div>
         <div class="grid g2"><label class="f">Window lengths to try (samples, up to the stored length)<input id="awin" placeholder="e.g. 128, 192, 256"></label><label class="f">Decimation factors<input id="adec" placeholder="e.g. 1, 2, 4"></label></div>
+        <div class="grid g2"><label class="f" title="2-D models (cnn2d) then read a log-band spectrogram computed by the C front end on the MCU">Spectrogram STFT sizes for 2-D models<input id="astft" placeholder="e.g. 16, 32 (powers of two)"></label><label class="f">Spectrogram bands<input id="aband" placeholder="e.g. 8, 16"></label></div>
         <div class="small"><b>After the search</b>: <label><input type="checkbox" id="aens"> ensemble (greedy blend that still fits the board limits)</label> · <label><input type="checkbox" id="adst"> distill the best model into smaller deployable students</label></div>
         <label class="f" style="max-width:340px">Warm start: try this many winning configurations from your organisation's past studies first<input id="aws" type="number" min="0" max="20" value="0"></label>
         <div class="grid g2"><label class="f">Search strategy<select id="asmp"><option value="tpe">TPE (model-based)</option><option value="random">random</option><option value="evolution">evolution (architecture search: tick nas1d)</option></select></label>
@@ -1607,7 +1608,7 @@ route(/^\/automl$/, async (el) => {
       scheduler: $("#asch").value || null, anomaly_far: +$("#afar").value || 0.01,
       ensemble: $("#aens").checked, distill: $("#adst").checked, warm_start: +$("#aws").value || 0,
       sampler: $("#asmp").value, advisor: $("#aadv").checked, int4: $("#ai4").checked, augment: $("#aaug").checked, robust_select: $("#arob").checked,
-      front_end: { window: ints($("#awin").value), decimate: ints($("#adec").value) } } });
+      front_end: { window: ints($("#awin").value), decimate: ints($("#adec").value), stft_nfft: ints($("#astft").value), stft_bands: ints($("#aband").value) } } });
     location.hash = `#/automl/${j.id}`;
   });
 });
