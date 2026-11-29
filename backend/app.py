@@ -1151,6 +1151,7 @@ class ProjectIn(BaseModel):
     architectures: list[str] = []     # architecture library ids to train next to the sizes
     training: dict = {}               # training settings (backend/trainer.py TRAIN_DEFAULTS); empty = automatic
     automl_calibration: dict = {}     # from a frozen AutoML selection: calibration.json shipped in the package
+    distill: dict = {}                # from a distilled AutoML selection: teacher refitted on the train split
 
 
 class RecommendIn(BaseModel):
@@ -1746,6 +1747,12 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
                     training={"lr": man["config"].get("lr", 1e-3), "batch_size": man["config"].get("batch", 64),
                               "weight_decay": man["config"].get("weight_decay", 1e-4)})
     pin.automl_calibration = man.get("calibration") or {}      # N7 constants ship in the package
+    te = man.get("distilled_from")
+    if te:                                     # the project keeps the distillation (teacher on its train split)
+        tt = next((t for t in st.store.trials() if t["id"] == te.get("trial")), None)
+        pin.distill = {"candidate": te["candidate"], "config": te["config"], "alpha": te.get("alpha", 0.5),
+                       "temperature": te.get("temperature", 2.0),
+                       "epochs": ((tt or {}).get("result") or {}).get("best_epoch") or 30}
     return project_create(pin, u)
 
 

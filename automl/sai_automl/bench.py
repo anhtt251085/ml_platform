@@ -62,8 +62,13 @@ BUILTIN = {"name": "builtin", "budget_seconds": 60, "repeats": [0], "systems": l
 
 
 def load_suite(path: str) -> dict:
+    """'builtin' (offline synthetic), a public suite name (ucr-lite, uea-lite, openml-lite), or a suite YAML."""
     if path == "builtin":
         return json.loads(json.dumps(BUILTIN))
+    from .public import SUITES
+    if path in SUITES:
+        return {"name": path, "budget_seconds": 60, "repeats": [0], "preset": "smoke",
+                "systems": ["sai_automl", "flaml", "autogluon"], "datasets": json.loads(json.dumps(SUITES[path]))}
     import yaml
     s = yaml.safe_load(Path(path).read_text())
     base = Path(path).parent
@@ -94,12 +99,32 @@ def _installed(system: str) -> str | None:
     return None
 
 
-def _study_cfg(d: dict, suite: dict, seed: int, study: str) -> dict:
-    task = d.get("task") or d.get("builtin")
-    data = {"handle": True} if d.get("builtin") else {k: d[k] for k in ("path", "target", "entity", "time", "features",
-                                                                         "window", "hop") if k in d}
+def resolve(d: dict, seed: int, out: Path) -> dict:
+    """A suite dataset -> {handle, data, protocol, task, source} (builtin, public archive or local file)."""
+    from . import public
+    if d.get("builtin"):
+        return {"handle": synthetic(d["builtin"], seed), "data": {"handle": True}, "protocol": {},
+                "task": d["builtin"], "source": {"archive": "builtin synthetic", "name": d["builtin"]}}
+    if d.get("ucr"):
+        p_ = public.ucr(d["ucr"])
+        man = out / "manifests" / f"{d['name']}.csv"
+        man.parent.mkdir(parents=True, exist_ok=True)
+        man.write_text("unit,partition\n" + "\n".join(f"{u},{v}" for u, v in p_["manifest"].items()) + "\n")
+        return {"handle": p_["handle"], "data": {"handle": True}, "task": d.get("task") or p_["task"],
+                "protocol": {"test": "manifest", "split_manifest": str(man.resolve())}, "source": p_["source"]}
+    if d.get("openml"):
+        p_ = public.openml(int(d["openml"]))
+        return {"handle": {"columns": p_["columns"], "name": p_["source"]["name"]},
+                "data": {"handle": True, "target": p_["target"]}, "task": d.get("task") or p_["task"],
+                "protocol": {}, "source": p_["source"]}
+    return {"handle": None, "protocol": {}, "task": d.get("task"), "source": {"path": d.get("path")},
+            "data": {k: d[k] for k in ("path", "target", "entity", "time", "features", "window", "hop") if k in d}}
+
+
+def _study_cfg(d: dict, suite: dict, seed: int, study: str, src: dict) -> dict:
+    task, data = src["task"], src["data"]
     return C.validate({"schema_version": 1, "study": study, "task": task, "data": data,
-                       "protocol": {"seeds": [seed]},          # the split follows the first seed
+                       "protocol": {"seeds": [seed], **src["protocol"]},   # the split follows the first seed
                        "models": d.get("models", "auto"),
                        "search": {"preset": suite["preset"],    # search gets 60%: shortlist + refit use the rest
                                   "max_wall_seconds": max(5, int(0.6 * suite["budget_seconds"])),
@@ -154,15 +179,21 @@ def run(suite: dict, out: str | Path) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     for d in suite["datasets"]:
-        task = d.get("task") or d.get("builtin")
         for seed in suite["repeats"]:
             sid = f"{d['name']}_r{seed}"
-            handle = synthetic(d["builtin"], seed) if d.get("builtin") else None
-            cfg = _study_cfg(d, suite, seed, sid)
-            st = Study.create(cfg, out / "studies", handle=handle)
+            try:
+                src = resolve(d, seed, out)
+                st = Study.create(_study_cfg(d, suite, seed, sid, src), out / "studies", handle=src["handle"])
+            except Exception as e:          # noqa: BLE001 - an unavailable dataset is a result, not a crash
+                for system in suite["systems"]:
+                    rows.append({"dataset": d["name"], "task": d.get("task"), "repeat": seed, "system": system,
+                                 "primary_metric": None, "budget_s": suite["budget_seconds"],
+                                 "status": f"dataset unavailable: {type(e).__name__}: {e}"[:300]})
+                continue
+            task = src["task"]
             for system in suite["systems"]:
                 row = {"dataset": d["name"], "task": task, "repeat": seed, "system": system, "primary_metric": st.primary,
-                       "budget_s": suite["budget_seconds"]}
+                       "budget_s": suite["budget_seconds"], "source": src["source"]}
                 try:
                     if system == "sai_automl":
                         t0 = time.time()
@@ -216,7 +247,7 @@ def markdown(res: dict) -> str:
     for r in res["rows"]:
         v = f"{r['primary']:.4f}" if r.get("primary") is not None else ""
         w = f"{r['wall_s']:.1f}" if r.get("wall_s") is not None else ""
-        lines.append(f"| {r['dataset']} | {r['repeat']} | {r['system']} | {r['primary_metric']} | {v} | {w} | {r['status']} |")
+        lines.append(f"| {r['dataset']} | {r['repeat']} | {r['system']} | {r['primary_metric'] or ''} | {v} | {w} | {r['status']} |")
     if res["summary"]["mean_rank"]:
         lines += ["", "Mean rank (datasets where at least two systems ran): " +
                   ", ".join(f"{s} {v:.2f}" for s, v in sorted(res["summary"]["mean_rank"].items(), key=lambda kv: kv[1]))]

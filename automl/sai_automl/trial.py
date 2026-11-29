@@ -85,7 +85,9 @@ def make_adapter(cand, ds, cfg):
 
 
 def view_of(cand, kind: str | None = None) -> str:
-    if cand.input_kind == "sequence_raw" or (cand.input_kind == "auto" and kind and kind != "tabular"):
+    if cand.input_kind == "image_raw":
+        return "image"
+    if cand.input_kind == "sequence_raw" or (cand.input_kind == "auto" and kind and kind not in ("tabular", "image")):
         return "sequence"
     return "table"
 

@@ -81,6 +81,19 @@ def to_spec(candidate: str, cfg: dict, input_spec: dict) -> dict:
                                                                 {"op": "fc", "out": z, "relu": True},
                                                                 {"op": "fc", "out": w, "relu": True}], "outputs": F})
         raise ValueError(f"unsupported: {candidate} has no SAI lowering yet (ongoing)")
+    if kind == "image":                            # 2-D frames: SAI Core 2-D convolutions (SAME padding)
+        if candidate != "cnn2d":
+            raise ValueError(f"unsupported: {candidate} on 2-D frames has no SAI lowering yet (ongoing)")
+        k = int(cfg.get("kernel", 3))
+        inp = {"channels": int(input_spec["channels"]), "height": int(input_spec["height"]),
+               "width": int(input_spec["width"])}
+        layers, h_, w_ = [], inp["height"], inp["width"]
+        for i in range(L):
+            layers.append({"op": "conv", "out": w, "k": k, "relu": True})
+            if i < L - 1 and h_ >= 4 and w_ >= 4:
+                layers.append({"op": "maxpool", "k": 2})
+                h_, w_ = h_ // 2, w_ // 2
+        return archspec.normalize({"input": inp, "layers": layers + [{"op": "gap"}], "outputs": n_out})
     C, T = int(input_spec["channels"]), int(input_spec["window"])
     inp = {"channels": C, "height": 1, "width": T}
     if candidate == "reconstruction_ae":          # autoencoder: conv (stride 2) encoder, dense bottleneck, C*T head
@@ -203,16 +216,19 @@ def handle_for(dataset_id: str, meta: dict) -> tuple[dict, str]:
     X, y, labels, _ = data.load(dataset_id)
     groups = data.load_groups(dataset_id)
     task = meta.get("task", "classification")
-    if X.shape[2] != 1:
-        raise ValueError("2-D inputs (images, spectrograms) are an ongoing AutoML feature (spec P1)")
+    image = X.shape[2] != 1                     # frames / spectrograms [N, C, H, W]
     names = None
-    h = {"X": X[:, :, 0, :].astype(np.float32), "y": y, "name": dataset_id}
+    h = {"X": (X if image else X[:, :, 0, :]).astype(np.float32), "y": y, "name": dataset_id}
     if groups is not None:
         h["groups"] = np.array([str(g) for g in groups])
     if task in ("classification", "anomaly"):
         h["classes"] = np.array(labels)
     if names:
         h["feature_names"] = names
+    if image:
+        if task not in ("classification", "anomaly"):
+            raise ValueError("2-D regression is an ongoing AutoML feature; classification and anomaly detection work")
+        return h, {"classification": "image_classification", "anomaly": "anomaly_detection"}[task]
     return h, {"classification": "sequence_classification", "anomaly": "anomaly_detection"}.get(task, "sequence_regression")
 
 
@@ -305,6 +321,40 @@ def open_study(job_id: str):
     engine()
     from sai_automl.study import Study
     return Study(ROOT() / job_id)
+
+
+# ---- distillation into a platform project ------------------------------------------------------------------------
+def fit_teacher(dspec: dict, X: np.ndarray, y: np.ndarray, train_idx, labels: list, task: str, seed: int = 0,
+                log=lambda m: None) -> dict:
+    """The AutoML teacher of a distilled selection, refitted by the engine on the project's *training* rows only
+    (no validation or test window of the project reaches it), then run on every window. Returns the trainer's kd
+    argument: soft probabilities (classification) or predictions (regression)."""
+    engine()
+    from sai_automl import preprocess as EP
+    from sai_automl import registry
+    from sai_automl.trial import make_adapter, view_of
+    cand = registry.get(dspec["candidate"])
+    X3 = np.asarray(X[:, :, 0, :] if X.ndim == 4 else X, np.float32)
+    cls = task == "classification"
+    ids = np.array([f"w{i}" for i in range(len(X3))], dtype=object)
+    tr = np.asarray(train_idx)
+    ex_all = EP.Examples(X3, np.asarray(y), ids, None)
+    ex_tr = EP.Examples(X3[tr], np.asarray(y)[tr], ids[tr], None)
+    ds = type("TeacherData", (), {"classes": list(labels) if cls else [], "classification": cls, "kind": "sequence_windows",
+                                  "task": "sequence_classification" if cls else "sequence_regression"})()
+    conf = {k: v for k, v in (dspec.get("config") or {}).items() if k not in ("window", "decimate")}  # applied already
+    pipe = EP.Pipeline(view_of(cand, "sequence_windows"), int(conf.get("bands", 4))).fit(ex_tr)
+    ad = make_adapter(cand, ds, {"protocol": {"causal": True}})
+    ad.fit((pipe.transform(ex_tr), ex_tr.y), None, conf, {"seed": seed, "epochs": int(dspec.get("epochs") or 30),
+                                                          "patience": 10 ** 6, "threads": 2}, None)
+    pred = ad.predict(pipe.transform(ex_all), output_kind="auto")
+    log(f"distillation teacher {cand.id}: refitted on {len(tr)} training windows")
+    out = {"alpha": float(dspec.get("alpha", 0.5)), "T": float(dspec.get("temperature") or 2.0)}
+    if cls:
+        out["soft"] = np.asarray(pred, np.float64)
+    else:
+        out["target"] = np.asarray(pred, np.float64)
+    return out
 
 
 # ---- ensemble -> one multi-model package -------------------------------------------------------------------------

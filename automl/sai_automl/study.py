@@ -265,7 +265,7 @@ class Study:
 
     def _candidates(self) -> tuple[list, list]:
         meta = json.loads((self.dir / "data" / "dev.npz.json").read_text())
-        kind = meta["kind"] if meta["kind"] in ("tabular", "series") else "sequence"
+        kind = meta["kind"] if meta["kind"] in ("tabular", "series", "image") else "sequence"
         from . import plugins
         plugins.register_config_models(self.cfg)
         ids = [c.id for c in registry.CANDIDATES if not c.foundation and not c.opt_in] \
@@ -311,7 +311,7 @@ class Study:
     def _prescreen_on(self) -> bool:
         d = self.cfg["deployment"]
         return bool(d.get("profiler") and d.get("prescreen", True)
-                    and (self.cfg.get("constraints") or len(self.objectives) > 1))
+                    and (self.cfg.get("constraints") or len(self.objectives) > 1 or d.get("require_board_fit", True)))
 
     def resources(self, cid: str, cfg: dict) -> dict | None:
         """Deployment profile of a configuration (cached by candidate + architecture + input): the profiler is
@@ -929,6 +929,10 @@ class Study:
             with np.load(self.dir / "data" / "dev.npz") as z:
                 out["channels"], T = int(z["windows"].shape[1]), int(z["windows"].shape[2])
             W = int(cfg.get("window") or T)
+        elif meta["kind"] == "image":
+            with np.load(self.dir / "data" / "dev.npz") as z:
+                out["channels"], out["height"], out["width"] = (int(v) for v in z["windows"].shape[1:])
+            W = None
         elif meta["kind"] == "sequence_long":
             out["channels"] = len(meta["features"])
             W = int(cfg.get("window") or self.cfg["data"]["window"])
@@ -959,7 +963,16 @@ class Study:
     # -- selection ----------------------------------------------------------------------------------------------
     def feasibility(self, resources: dict | None) -> tuple[bool, list[str], dict]:
         cons = self.cfg.get("constraints") or {}
+        need_fit = self.cfg["deployment"].get("require_board_fit", True)
+        reports_ = {k: v for k, v in (resources or {}).items() if isinstance(v, dict) and k != "error"}
         if not cons:
+            # a profiler that says whether the plan fits the board (SAI: AI arena / ROM) makes that a hard limit
+            fit_info = {t: r["fits_board"] for t, r in reports_.items() if "fits_board" in r}
+            if need_fit and fit_info:
+                ok_t = [t for t, f in fit_info.items() if f]
+                if ok_t:
+                    return True, [], {"target": ok_t[0]}
+                return False, [f"does not fit the board on {t}" for t in fit_info], {}
             return True, [], {}
         keymap = {"max_ram_bytes": "ram_bytes", "max_flash_bytes": "flash_bytes", "max_latency_ms": "latency_ms",
                   "max_params": "params"}
@@ -973,6 +986,8 @@ class Study:
                     viol.append(f"{ck}: unknown on {tgt}")
                 elif v > lim:
                     viol.append(f"{ck}: {v} > {lim} on {tgt}")
+            if need_fit and rep.get("fits_board") is False:
+                viol.append(f"does not fit the board on {tgt}")
             if best_viol is None or len(viol) < len(best_viol):
                 best_target, best_viol = tgt, viol
         if best_viol is None:
@@ -986,7 +1001,7 @@ class Study:
                     "members": [d.get("sai") for d in ds_]}
         meta = json.loads((self.dir / "data" / "dev.npz.json").read_text())
         c = registry.get(cid)
-        kind = meta["kind"] if meta["kind"] in ("tabular", "series") else "sequence"
+        kind = meta["kind"] if meta["kind"] in ("tabular", "series", "image") else "sequence"
         return dict(c.deploy) if registry.deployable(c, kind) else {**c.deploy, "sai": None}
 
     def leaderboard(self) -> list[dict]:

@@ -156,7 +156,11 @@ def normalize_training(cfg: dict | None, epochs: int | None = None) -> dict:
 
 def train(spec, Xn, y, idx, task, epochs=30, lr=5e-3, batch=None, min_steps=1500, log=lambda m: None, progress=lambda p: None,
           cancelled=lambda: False, y_stats=None, net=None, augment=None, class_weights=True, cfg=None,
-          metric=lambda d: None):
+          metric=lambda d: None, kd=None):
+    """kd (knowledge distillation from an AutoML teacher fitted on the training split only):
+    classification {"soft": [N, K] teacher probabilities, "alpha", "T"}: loss = (1 - alpha) * CE + alpha * T^2 *
+    KL(teacher_T || student_T) on training batches; regression {"target": [N] teacher predictions, "alpha"}: the
+    training target is (1 - alpha) * y + alpha * teacher. Validation always uses the true labels."""
     cfg = {**TRAIN_DEFAULTS, "epochs": epochs, **(cfg or {})}
     lr = cfg["lr"] or lr
     seed = int(cfg["seed"])
@@ -200,6 +204,17 @@ def train(spec, Xn, y, idx, task, epochs=30, lr=5e-3, batch=None, min_steps=1500
     else:
         loss_fn = nn.MSELoss()
         yt = Xt.flatten(1)
+    kd_soft, kd_a, kd_T, yt_fit = None, 0.0, 1.0, yt
+    if kd and task == "classification" and kd.get("soft") is not None:
+        kd_a, kd_T = float(kd.get("alpha", 0.5)), float(kd.get("T", 2.0))
+        st = torch.from_numpy(np.clip(np.asarray(kd["soft"], np.float64), 1e-8, 1.0).astype(np.float32)) ** (1.0 / kd_T)
+        kd_soft = (st / st.sum(1, keepdim=True)).to(DEVICE)
+        log(f"  distillation: alpha {kd_a:g}, temperature {kd_T:g} (teacher fitted on the training split only)")
+    elif kd and task == "regression" and kd.get("target") is not None:
+        kd_a = float(kd.get("alpha", 0.5))
+        blend = (1 - kd_a) * y + kd_a * np.asarray(kd["target"], np.float64)
+        yt_fit = torch.from_numpy(((blend - y_stats[0]) / y_stats[1]).astype(np.float32))[:, None].to(DEVICE)
+        log(f"  distillation: alpha {kd_a:g} (blended targets; teacher fitted on the training split only)")
     best, best_state, bad = math.inf, None, 0
     history = []
     for ep in range(epochs):
@@ -223,7 +238,11 @@ def train(spec, Xn, y, idx, task, epochs=30, lr=5e-3, batch=None, min_steps=1500
                     xb = torch.roll(xb, int(np.random.default_rng(ep * 100003 + s).integers(-aug["shift"], aug["shift"] + 1)),
                                     dims=1 if xb.dim() == 3 else 3)      # time axis: [N, T, F] or [N, C, H, T]
             opt.zero_grad()
-            loss = loss_fn(net(xb), yt[b])
+            out = net(xb)
+            loss = loss_fn(out, yt_fit[b])
+            if kd_soft is not None:
+                kl = nn.functional.kl_div(torch.log_softmax(out / kd_T, 1), kd_soft[b], reduction="batchmean")
+                loss = (1 - kd_a) * loss + kd_a * kd_T * kd_T * kl
             loss.backward()
             if clip:
                 torch.nn.utils.clip_grad_norm_(net.parameters(), clip)
