@@ -149,7 +149,9 @@ def _study_cfg(d: dict, suite: dict, seed: int, study: str, src: dict) -> dict:
                                   "max_wall_seconds": max(5, int(0.6 * suite["budget_seconds"])),
                                   "total_seconds": float(suite["budget_seconds"]),
                                   "max_trials": int(d.get("max_trials", 200)), "seed": seed},
-                       "quantization": {"mode": "none"}, "execution": {"backend": "inline"}})
+                       "quantization": {"mode": "none"},
+                       # subprocess per trial: a trial is terminated at the study's budget (search.total_seconds)
+                       "execution": {"backend": suite.get("executor", "local"), "cpu_threads_per_trial": 2}})
 
 
 def _table(st):
@@ -275,13 +277,14 @@ def run(suite: dict, out: str | Path) -> dict:
                                  "status": f"dataset unavailable: {type(e).__name__}: {e}"[:300]})
                 continue
             task = src["task"]
+            ex_ = InlineExecutor() if suite.get("executor") == "inline" else None
             for system in suite["systems"]:
                 row = {"dataset": d["name"], "task": task, "repeat": seed, "system": system, "primary_metric": st.primary,
                        "budget_s": suite["budget_seconds"], "source": src["source"]}
                 try:
                     if system == "sai_automl":
                         t0 = time.time()
-                        st.run(InlineExecutor())
+                        st.run(ex_)
                         st.freeze()
                         r = st.evaluate_sealed()
                         row.update(status="ok", primary=r["primary"], wall_s=time.time() - t0, n_test=r["n"],

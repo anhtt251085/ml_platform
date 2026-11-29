@@ -97,6 +97,42 @@ def check(ds: Dataset, sp: SplitPlan):
                 raise SplitError(f"fold {i}, series {e}: the validation horizon does not follow its training data")
 
 
+def seasonal(y: np.ndarray, m: int) -> bool:
+    """The M4 benchmarks' seasonality test: |ACF(m)| above the 90% band of an MA(m-1) process."""
+    y = np.asarray(y, np.float64)
+    n = len(y)
+    if m <= 1 or n < 3 * m:
+        return False
+    z = y - y.mean()
+    den = float(z @ z) or 1.0
+    r = np.array([float(z[k:] @ z[:n - k]) / den for k in range(m + 1)])
+    limit = 1.645 * np.sqrt((1 + 2 * np.sum(r[1:m] ** 2)) / n)
+    return abs(r[m]) > limit
+
+
+def deseasonalize(y: np.ndarray, m: int) -> tuple:
+    """Classical multiplicative decomposition when the seasonality test fires (positive series): -> (y / s, indices)."""
+    y = np.asarray(y, np.float64)
+    if not (m and m > 1 and (y > 0).all() and seasonal(y, m)):
+        return y, None
+    ma = np.convolve(y, np.ones(m) / m, mode="valid")
+    if m % 2 == 0:
+        ma = np.convolve(ma, [0.5, 0.5], mode="valid")
+    off = (len(y) - len(ma)) // 2
+    ratio = np.full(len(y), np.nan)
+    ratio[off:off + len(ma)] = y[off:off + len(ma)] / ma
+    idx = np.array([np.nanmean(ratio[k::m]) for k in range(m)])
+    idx = idx / idx.mean()
+    return y / idx[np.arange(len(y)) % m], idx
+
+
+def reseason(idx, n: int, H: int) -> np.ndarray:
+    if idx is None:
+        return np.ones(H)
+    m = len(idx)
+    return idx[(n + np.arange(H)) % m]
+
+
 class Batch:
     """Forecast examples: context y [N, L], past covariates [N, P, L], future covariates [N, F, H], targets [N, H],
     history (for MASE scale) per example, ids and series."""
@@ -199,7 +235,7 @@ class ForecastAdapter:
     def fit(self, b: Batch, valid, config: dict, budget: dict, callbacks=None) -> dict:
         self.config = config
         f = self.family
-        if f in ("naive", "seasonal_naive", "ets", "arima"):
+        if f in ("naive", "seasonal_naive", "ets", "arima", "theta", "comb", "auto_ets"):
             if f == "seasonal_naive" and not self.m:
                 raise ValueError("seasonal_naive needs forecast.season")
             return {"params": 0}                     # local models: fitted on each context at prediction time
@@ -268,6 +304,36 @@ class ForecastAdapter:
             import warnings
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
+                if f == "theta":
+                    from statsmodels.tsa.forecasting.theta import ThetaModel
+                    seas = bool(m and m > 1 and seasonal(y, m))
+                    mod = ThetaModel(y.astype(np.float64), period=m if seas else 1, deseasonalize=seas,
+                                     method="additive" if (y <= 0).any() else "auto").fit()
+                    return np.asarray(mod.forecast(H))
+                if f == "comb":                    # M4 "Comb": mean of SES, Holt and damped Holt, deseasonalized
+                    from statsmodels.tsa.holtwinters import ExponentialSmoothing, Holt, SimpleExpSmoothing
+                    z, idx = deseasonalize(y, m)
+                    init = {"initialization_method": "estimated"}
+                    fc = [SimpleExpSmoothing(z, **init).fit().forecast(H), Holt(z, **init).fit().forecast(H),
+                          ExponentialSmoothing(z, trend="add", damped_trend=True, **init).fit().forecast(H)]
+                    return np.mean(fc, 0) * reseason(idx, len(y), H)
+                if f == "auto_ets":                # ETS forms chosen by AIC (trend none / add / damped x seasonal)
+                    from statsmodels.tsa.holtwinters import ExponentialSmoothing
+                    best = None
+                    seas_opts = [None] + (["add"] + (["mul"] if (y > 0).all() else [])
+                                          if m and m > 1 and len(y) >= 2 * m else [])
+                    for tr, dmp in ((None, False), ("add", False), ("add", True)):
+                        for se in seas_opts:
+                            try:
+                                fit = ExponentialSmoothing(y.astype(np.float64), trend=tr, damped_trend=dmp, seasonal=se,
+                                                           seasonal_periods=m if se else None).fit()
+                            except Exception:          # noqa: BLE001
+                                continue
+                            if np.isfinite(fit.aic) and (best is None or fit.aic < best.aic):
+                                best = fit
+                    if best is None:
+                        raise ValueError("no ETS form could be fitted")
+                    return np.asarray(best.forecast(H))
                 if f == "ets":
                     from statsmodels.tsa.holtwinters import ExponentialSmoothing
                     seas = "add" if m and len(y) >= 2 * m else None
@@ -287,8 +353,11 @@ class ForecastAdapter:
     def predict(self, b: Batch):
         """-> (point [N, H], quantiles [N, H, Q] or None)."""
         f = self.family
-        if f in ("naive", "seasonal_naive", "ets", "arima"):
-            return np.stack([self._local(y) for y in b.y_ctx]) if len(b) else np.zeros((0, self.H)), None
+        if f in ("naive", "seasonal_naive", "ets", "arima", "theta", "comb", "auto_ets"):
+            # local models see each series' whole history (as AutoETS does), not only the model context
+            hist = [np.asarray(h, np.float64) if h is not None and len(h) >= len(y) else y
+                    for h, y in zip(b.scale_hist, b.y_ctx)]
+            return np.stack([self._local(np.asarray(h)) for h in hist]) if len(b) else np.zeros((0, self.H)), None
         X, sc = _lag_features(b)
         if f == "linear_direct":
             return self.model.predict(X) * sc, None
@@ -374,6 +443,7 @@ def run_trial(spec: dict, ds: Dataset, cand, tdir, t0, cost_fn) -> dict:
     fs = settings(cfg)
     primary = cfg["protocol"]["primary_metric"]
     rows, resid, info = [], [], {}
+    fallbacks, n_fc = 0, 0
     mlog = open(tdir / "metrics.jsonl", "w")
     for seed in spec["seeds"]:
         for fi, (tr, va) in enumerate(spec["folds"]):
@@ -385,9 +455,14 @@ def run_trial(spec: dict, ds: Dataset, cand, tdir, t0, cost_fn) -> dict:
             ad = make(cand, cfg)
             budget = {"seed": int(seed) * 1000 + fi, "threads": spec["budget"].get("threads", 1),
                       "epochs": max(1, int(round(spec["budget"].get("max_epochs", 20) * spec["fidelity"]))),
-                      "max_seconds": spec["budget"].get("trial_seconds", 1800) / max(1, len(spec["folds"]) * len(spec["seeds"]))}
+                      "max_seconds": min(spec["budget"].get("trial_seconds", 1800),
+                                         max(1.0, (spec["budget"].get("deadline") or 1e18) - time.time()))
+                      / max(1, len(spec["folds"]) * len(spec["seeds"]))}
             info = ad.fit(btr, bva, spec["config"], budget, None) or {}
+            fb0 = (getattr(ad, "meta", None) or {}).get("fallbacks", 0)
             point, quant = ad.predict(bva)
+            fallbacks += (getattr(ad, "meta", None) or {}).get("fallbacks", 0) - fb0
+            n_fc += len(bva)
             m = metrics(bva, point, quant, fs["quantiles"], fs["season"])
             v = m.get(primary)
             v = v.get("value") if isinstance(v, dict) else v
@@ -403,6 +478,9 @@ def run_trial(spec: dict, ds: Dataset, cand, tdir, t0, cost_fn) -> dict:
     vals = [r[primary] for r in rows if r[primary] is not None]
     if not vals:
         return {"status": "FAILED", "reason": f"{primary} undefined on every fold"}
+    if n_fc and fallbacks >= n_fc:              # every local fit failed: this is the naive forecast, say so
+        return {"status": "FAILED", "reason": f"every local {cand.id} fit failed ({fallbacks} of {n_fc} forecasts "
+                                              "fell back to naive); see the model's requirements"}
     agg = {}
     for k in rows[0]["metrics"]:
         xs = [r["metrics"][k] for r in rows if isinstance(r["metrics"].get(k), (int, float))]
@@ -415,6 +493,7 @@ def run_trial(spec: dict, ds: Dataset, cand, tdir, t0, cost_fn) -> dict:
             "first_fold": rows[0][primary], "metrics": agg, "per_group": {}, "worst_group": None,
             "folds": len(spec["folds"]), "seeds": spec["seeds"], "n_examples": int(sum(r["n_valid"] for r in rows)),
             "fit": info, "mae_by_horizon": np.mean([r["mae_by_horizon"] for r in rows], 0).tolist(),
+            "local_fallbacks": {"naive_fallbacks": fallbacks, "forecasts": n_fc} if fallbacks else None,
             "cost": cost_fn(t0, info)}
 
 

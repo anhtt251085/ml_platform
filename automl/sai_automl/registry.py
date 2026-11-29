@@ -178,10 +178,11 @@ CANDIDATES: list[Candidate] = [
               license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
               notes="small 2-D CNN for frames / spectrograms (conv k x k SAME, max-pool 2, GAP, dense): SAI Core; "
                     "on 1-D signals when search.front_end.stft_nfft is set (spectrogram front end)"),
-    Candidate("rocket", "rocket", SEQ, "sequence_raw", "rocket", Space([C("kernels", [500, 1000, 2000, 5000], default=2000)]),
-              ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=NO_SAI,
-              notes="ROCKET: random dilated kernels + ridge (Dempster et al., 2020); strong on small time-series "
-                    "sets; PPV pooling has no SAI lowering yet"),
+    Candidate("rocket", "rocket", SEQ, "sequence_raw", "rocket",
+              Space([C("kernels", [50, 100, 250, 500, 1000, 2000], default=500)]),
+              ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
+              notes="ROCKET: random dilated kernels + ridge (Dempster et al., 2020); on the MCU the kernels run in "
+                    "the C front end (sai_rocket) and SAI Core compiles the dense head"),
     Candidate("nas1d", "nas1d", SEQ, "sequence_raw", "deep", Space(NAS_SPACE), ("torch",), supports_missing=False,
               fit_mode="iterative", resources=("cpu", "gpu"), license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
               opt_in=True, notes="architecture search (L1): 1-5 conv blocks, per-block width / kernel / dilation / "
@@ -241,6 +242,15 @@ CANDIDATES += [
               Space([C("trend", ["add", None], default=None), C("damped", [False, True], default=False)]),
               ("statsmodels",), license_status="BSD-3-Clause (statsmodels)", prediction_type="point",
               notes="exponential smoothing (Holt-Winters), refitted on each context"),
+    Candidate("theta", "theta", FC, "series", "forecast", Space([]), ("statsmodels",),
+              license_status="BSD-3-Clause (statsmodels)", deploy=NO_SAI,
+              notes="Theta method (M4 benchmark), deseasonalized when the 90% seasonality test fires"),
+    Candidate("comb", "comb", FC, "series", "forecast", Space([]), ("statsmodels",),
+              license_status="BSD-3-Clause (statsmodels)", deploy=NO_SAI,
+              notes="M4 'Comb' benchmark: mean of SES, Holt and damped Holt on deseasonalized data"),
+    Candidate("auto_ets", "auto_ets", FC, "series", "forecast", Space([]), ("statsmodels",),
+              license_status="BSD-3-Clause (statsmodels)", deploy=NO_SAI,
+              notes="exponential smoothing with the trend / seasonal form chosen by AIC"),
     Candidate("arima", "arima", FC, "series", "forecast",
               Space([I("p", 0, 3, default=1), I("d", 0, 1, default=0), I("q", 0, 2, default=0)]),
               ("statsmodels",), license_status="BSD-3-Clause (statsmodels)", prediction_type="point"),

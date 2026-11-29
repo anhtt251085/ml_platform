@@ -1731,17 +1731,23 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
     ispec = st.input_spec(man["config"])
     params = j["params"]
     dataset_id = params["dataset_id"]
-    if man["config"].get("stft_nfft"):         # spectrogram selection: the C front end computes it on the MCU
-        fe_cfg = automl_bridge.engine().preprocess.front_end(st.cfg, man["config"])["stft"]
+    if man["config"].get("stft_nfft") or man["candidate"] == "rocket":
+        # a C feature front end computes the model's input on the MCU: spectrogram or ROCKET kernels
         X, y, labels, meta = data.load(dataset_id)
         if X.shape[2] != 1:
-            raise HTTPException(400, "the spectrogram front end reads 1-D windows")
-        fe = {"type": "logband_stft", "raw_length": int(X.shape[3]), "n_fft": fe_cfg["n_fft"],
-              "bands": fe_cfg["bands"], "channels": int(X.shape[1])}
+            raise HTTPException(400, "C feature front ends read 1-D windows")
+        if man["candidate"] == "rocket":
+            fe = {"type": "rocket", "raw_length": int(X.shape[3]), "channels": int(X.shape[1]),
+                  "kernels": int(man["config"].get("kernels", 500)), "seed": int((man.get("refit") or {}).get("seed", 0))}
+        else:
+            fe_cfg = automl_bridge.engine().preprocess.front_end(st.cfg, man["config"])["stft"]
+            fe = {"type": "logband_stft", "raw_length": int(X.shape[3]), "n_fft": fe_cfg["n_fft"],
+                  "bands": fe_cfg["bands"], "channels": int(X.shape[1])}
         try:
             d2 = data.save(X, y, labels, {**{k: meta[k] for k in ("task", "template", "licence", "source", "synthetic")
                                              if k in meta},
-                                          "name": f"{meta.get('name', dataset_id)} (STFT front end)", "parent": dataset_id},
+                                          "name": f"{meta.get('name', dataset_id)} ({fe['type']} front end)",
+                                          "parent": dataset_id},
                            groups=data.load_groups(dataset_id), template={"frontend": fe})
         except data.DataError as e:
             raise HTTPException(400, f"spectrogram front end: {e}") from None
@@ -1753,6 +1759,8 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
     try:
         spec = automl_bridge.to_spec(man["candidate"], man["config"], ispec)
     except (ValueError, archspec.SpecError) as e:
+        if dataset_id != params["dataset_id"]:      # do not leave the derived front-end dataset behind
+            store.delete_dataset(dataset_id)
         raise HTTPException(400, f"{man['candidate']} cannot become a SAI project: {e}") from None
     stored_w = _ds(params["dataset_id"], u)["shape"][-1]
     if ispec.get("raw_window") and ispec["raw_window"] != stored_w:

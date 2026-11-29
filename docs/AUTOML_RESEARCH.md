@@ -197,6 +197,26 @@ Status (engine 0.4.0): built as follows.
   - The shortlist adapts to the remaining time using per-fit costs measured during the search: fewer seeds first, then fewer entries in rank order. The best configuration is never skipped, and a 3x per-fit reserve covers refit and the sealed test.
   - The UCR and C-MAPSS studies now stay within budget. A single long forecasting trial (M4) can still overrun, because the in-process executor cannot interrupt it; the bench row says so.
 
+### Round 8 (engine 0.9.0)
+
+- **Deployable ROCKET:**
+  - The ROCKET kernels run in the C front end (`sai_rocket`, tables generated from the frozen seed; it matches the engine to 2.7e-6), and SAI Core compiles the dense head.
+  - Live (bearing, Cortex-M7): head 2,520 B RAM / 8.2 KB flash; front end 8,096 B RAM / 29.5 KB flash, about 2.8 ms (estimate); bit-exact macro-F1 1.0. The package compiles with arm-none-eabi-gcc: 27.6 KB text, 8.3 KB bss.
+- **Front-end cost in the profile and board fit:**
+  - Every C front end now reports its RAM (raw window, work and feature buffers), flash (tables, plus code measured with the MCU compiler) and an operation-count time estimate.
+  - Board fit checks the RAM and flash left after the AI arena, AI ROM and stack (MD6605: 2,048 B application RAM). Projects record the front-end resources and are not deployable when they exceed the board.
+  - The STFT work buffer shrank from 8.4 KB to 2 x n_fft floats.
+  - Corollary: the round-7 spectrogram model needs 4,768 B of front-end RAM (mostly the 3 KB float raw window), so it does not fit the MD6605. It fits the Cortex-M7.
+- **Better forecasting:**
+  - Local models now fit each series' whole history, not only the model context.
+  - New `theta`, `comb` (M4 Comb benchmark) and `auto_ets` (AIC over ETS forms).
+  - M4 Monthly, 30 series: MASE 0.691 against statsforecast AutoETS 0.799 (engine before: 0.940).
+  - A silent fallback was found: SES / Holt calls failed and quietly became naive forecasts. Fallbacks are now counted, and a model whose every fit falls back fails with a reason.
+- **Trials bounded by the budget:**
+  - The bench runs trials in subprocesses, and search trials are terminated at `search.total_seconds`.
+  - The shortlist keeps its budget-adapted plan, so the best configuration is always re-evaluated.
+  - M4 now stays within budget: 125 s for 120 s, within the 10% tolerance.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

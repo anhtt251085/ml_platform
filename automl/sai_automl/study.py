@@ -164,8 +164,12 @@ class LocalExecutor:
                "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")])}
         p = subprocess.Popen([sys.executable, "-m", "sai_automl.worker", str(sp)], env=env, start_new_session=True,
                              stdout=open(tdir / "stdout.txt", "w"), stderr=subprocess.STDOUT)
+        timeout = self.timeout
+        dl = (spec.get("budget") or {}).get("deadline")
+        if dl:                                    # whole-study budget: a trial cannot outlive it
+            timeout = max(1.0, min(timeout, dl - time.time()))
         try:
-            p.wait(timeout=self.timeout)
+            p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             import signal
             try:
@@ -173,7 +177,8 @@ class LocalExecutor:
                 p.wait(timeout=10)
             except Exception:                   # noqa: BLE001
                 os.killpg(p.pid, signal.SIGKILL)
-            return {"status": "FAILED", "reason": f"timeout after {self.timeout:.0f} s (process group terminated)"}
+            why = "study budget (search.total_seconds) reached" if timeout < self.timeout else "timeout"
+            return {"status": "FAILED", "reason": f"{why} after {timeout:.0f} s (process group terminated)"}
         r = tdir / "result.json"
         if not r.exists():
             tail = (tdir / "stdout.txt").read_text()[-400:] if (tdir / "stdout.txt").exists() else ""
@@ -330,7 +335,14 @@ class Study:
         if st_ and registry.get(cid).input_kind == "image_raw" and spec.get("window"):
             hop = max(1, st_["n_fft"] // 2)
             spec = {**spec, "kind": "image", "height": min(st_["bands"], st_["n_fft"] // 2 + 1),
-                    "width": 1 + (int(spec["window"]) - st_["n_fft"]) // hop, "front_end": "spectrogram (not profiled)"}
+                    "width": 1 + (int(spec["window"]) - st_["n_fft"]) // hop,
+                    "front_end": {"type": "logband_stft", "raw_length": int(spec["window"]), "n_fft": st_["n_fft"],
+                                  "bands": st_["bands"], "channels": int(spec.get("channels") or 1)}}
+        if cid == "rocket" and spec.get("window"):
+            spec = {**spec, "front_end": {"type": "rocket", "raw_length": int(spec["window"]),
+                                          "channels": int(spec.get("channels") or 1),
+                                          "kernels": int(cfg.get("kernels", 500)),
+                                          "seed": int(self.cfg["protocol"]["seeds"][0])}}
         key = json.dumps([cid, cfg, spec], sort_keys=True, default=str)
         cache_f = self.dir / "profile_cache.json"
         cache = json.loads(cache_f.read_text()) if cache_f.exists() else {}
@@ -367,6 +379,8 @@ class Study:
                 "folds": json.loads((self.dir / "data" / "folds.json").read_text()), "seeds": seeds,
                 "fidelity": fidelity, "stage": stage, "dev_data": str(self.dir / "data" / "dev.npz"),
                 "budget": {"threads": e["cpu_threads_per_trial"], "device": dev,
+                           # search trials end at the study budget; the shortlist keeps its budget-adapted plan
+                           "deadline": self._trial_deadline() if stage in SEARCH_STAGES else None,
                            "max_epochs": EPOCHS.get(self.cfg["search"]["preset"], 30),
                            "trial_seconds": self.cfg["search"]["trial_timeout_seconds"]},
                 "prune": prune, **(extra or {})}
@@ -933,6 +947,16 @@ class Study:
                 return
             tid = self.store.add("shortlist", t["candidate"], t["config"], seeds, 1.0)
             self._execute(ex, tid, t["candidate"], t["config"], seeds, 1.0, "shortlist")
+
+    def _trial_deadline(self) -> float | None:
+        """Absolute time by which a trial must end under the whole-study budget (a 3x per-fit reserve is kept for the
+        shortlist, refit and sealed test only once the search is over; during the search, the search deadline)."""
+        total = self.cfg["search"].get("total_seconds")
+        if not total:
+            return None
+        start = self.store.get("started") or time.time()
+        paused = self.store.get("paused_seconds", 0)
+        return start + float(total) + paused
 
     def remaining_seconds(self) -> float | None:
         total = self.cfg["search"].get("total_seconds")

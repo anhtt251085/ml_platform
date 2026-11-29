@@ -80,7 +80,7 @@ sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, 
         return SAI_FEAT_BAD_ARG;
     for (int b = 0; b < bands; b++)
         if (edges[b + 1] <= edges[b]) return SAI_FEAT_BAD_ARG;
-    float *re = work, *im = work + SAI_FEAT_MAX_FFT;
+    float *re = work, *im = work + n_fft;      /* 2 * n_fft floats of work, not the MFCC-sized buffer */
     for (int f = 0; f < frames; f++) {
         power_spectrum(x + f * hop, n_fft, n_fft, re, im);
         for (int b = 0; b < bands; b++) {
@@ -88,6 +88,38 @@ sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, 
             for (int k = edges[b]; k < edges[b + 1]; k++) s += sqrtf(re[k]);
             out[b * frames + f] = logf(1.0f + s / (float)(edges[b + 1] - edges[b]));
         }
+    }
+    return SAI_FEAT_OK;
+}
+
+sai_feat_status_t sai_rocket(const float *x, int channels, int n, int n_kernels, const sai_rocket_kernel_t *kernels,
+                             const float *weights, const uint8_t *chans, float *work, float *out) {
+    if (!x || !kernels || !weights || !chans || !work || !out || channels < 1 || n < 2 || n_kernels < 1)
+        return SAI_FEAT_BAD_ARG;
+    for (int k = 0; k < n_kernels; k++) {
+        const sai_rocket_kernel_t *kr = &kernels[k];
+        const float *w = weights + kr->w_off;
+        for (int t = 0; t < n; t++) work[t] = 0.0f;
+        for (int c = 0; c < kr->n_ch; c++) {
+            int ch = chans[kr->ch_off + c];
+            if (ch >= channels) return SAI_FEAT_BAD_ARG;
+            for (int t = 0; t < n; t++) work[t] += x[ch * n + t];
+        }
+        int span = (kr->len - 1) * kr->dilation, outs = n + 2 * kr->pad - span;
+        if (outs < 1) { out[2 * k] = 0.0f; out[2 * k + 1] = 0.0f; continue; }
+        int pos = 0;
+        float mx = -3.402823466e+38f;
+        for (int t = 0; t < outs; t++) {
+            float s = kr->bias;
+            for (int i = 0; i < kr->len; i++) {
+                int idx = t + i * kr->dilation - kr->pad;
+                if (idx >= 0 && idx < n) s += w[i] * work[idx];
+            }
+            if (s > 0.0f) pos++;
+            if (s > mx) mx = s;
+        }
+        out[2 * k] = (float)pos / (float)outs;
+        out[2 * k + 1] = mx;
     }
     return SAI_FEAT_OK;
 }
