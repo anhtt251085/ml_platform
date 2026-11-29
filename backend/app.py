@@ -1510,6 +1510,8 @@ class AutoMLIn(BaseModel):
     warm_start: int = 0                       # configurations from this organisation's past studies (X6)
     advisor: bool = False                     # rule-based advisor proposes search settings, recorded (L3)
     int4: bool = False                        # also report simulated INT4 weights (research only, L6)
+    augment: bool = False                     # train on field-perturbed copies (noise, drift, speed, physics)
+    robust_select: bool = False               # select on the mean of clean + field-perturbed validation scores
 
 
 @app.post("/api/automl/studies")
@@ -1565,6 +1567,7 @@ def automl_get(jid: str, u: dict = Depends(auth.require("research"))):
                splits=_json.loads((st.dir / "splits.json").read_text()),
                dataset=_json.loads((st.dir / "dataset_manifest.json").read_text()),
                environment=_json.loads((st.dir / "environment.json").read_text()))
+    out["packages"] = automl_bridge.packages(jid)
     if (st.dir / "advisor.json").exists():
         a = _json.loads((st.dir / "advisor.json").read_text())
         out["advisor"] = {k: a.get(k) for k in ("advisor", "accepted", "rejected", "notes")}
@@ -1610,6 +1613,44 @@ def automl_report(jid: str, u: dict = Depends(auth.require("research"))):
     st = automl_bridge.open_study(jid)
     st.write_report()
     return FileResponse(st.dir / "report.html", media_type="text/html")
+
+
+@app.post("/api/automl/studies/{jid}/ensemble-package")
+def automl_ensemble_package(jid: str, body: dict | None = None, u: dict = Depends(auth.require("research"))):
+    """The frozen ensemble on one board in one step: a project per member (the normal train / SAI pipeline), then
+    the multi-model build (one shared workspace) starts by itself when they have all finished."""
+    from . import automl_bridge, multimodel
+    _automl_job(jid, u)
+    st = automl_bridge.open_study(jid)
+    if not (st.dir / "selection_manifest.json").exists():
+        raise HTTPException(409, "freeze the selection first")
+    import json as _json
+    man = _json.loads((st.dir / "selection_manifest.json").read_text())
+    mem = (man.get("ensemble") or {}).get("members") or []
+    if len(mem) < 2:
+        raise HTTPException(400, "the frozen selection is not an ensemble")
+    if not multimodel.available():
+        raise HTTPException(400, multimodel.why_unavailable())
+    if any(st._deploy(m["candidate"]).get("sai") != "core" for m in mem):
+        raise HTTPException(400, "the multi-model plugin takes SAI Core models only; this ensemble has a sequence "
+                                 "(XModels) member: build its members as separate projects instead")
+    target = (body or {}).get("target") or "md6605"
+    if target not in sai_engine.MCU_TARGETS:
+        raise HTTPException(400, f"target must be one of {sai_engine.MCU_TARGETS}")
+    jobs = []
+    for i in range(len(mem)):
+        r = automl_project(jid, {"member": i, "targets": [target]}, u)
+        jobs.append(r["job"]["id"])
+    rec = automl_bridge.package_record(jid, jobs, target, f"AutoML ensemble ({jid})", u["org_id"], u["id"])
+    auth.audit(u, "automl_ensemble_package", rec["id"], {"study": jid, "projects": jobs, "target": target})
+    return rec
+
+
+@app.get("/api/automl/studies/{jid}/packages")
+def automl_packages(jid: str, u: dict = Depends(auth.require("research"))):
+    from . import automl_bridge
+    _automl_job(jid, u)
+    return automl_bridge.packages(jid)
 
 
 @app.get("/api/automl/studies/{jid}/explain")

@@ -147,12 +147,13 @@ def test_next_options_reach_the_engine_and_portfolios_stay_per_organisation(clie
     assert not an["selection"]["ensemble"] and not an["selection"]["distill"]
 
 
-def test_sai_combine_models_a_shared_workspace():
+def test_sai_combine_bounds_the_shared_workspace_from_above():
     a = {"ram_bytes": 3000, "flash_bytes": 9000, "latency_ms": 2.0, "params": 100, "fits_board": True}
     b = {"ram_bytes": 5000, "flash_bytes": 4000, "latency_ms": 1.0, "params": 50, "fits_board": True}
     c = automl_bridge.SaiProfiler(tempfile.mkdtemp()).combine([a, b])
-    assert c["ram_bytes"] == 5000 and c["flash_bytes"] == 13000 and c["latency_ms"] == 3.0 and c["params"] == 150
-    assert "shared workspace" in c["evidence"]["ram_bytes"]
+    assert c["ram_bytes"] == 8000 and c["ram_bytes_lower_bound"] == 5000          # hard limits use the upper bound
+    assert c["flash_bytes"] == 13000 and c["latency_ms"] == 3.0 and c["params"] == 150
+    assert "upper bound" in c["evidence"]["ram_bytes"]
     assert automl_bridge.SaiProfiler(tempfile.mkdtemp()).combine([a, {**b, "ram_bytes": None}])["ram_bytes"] is None
 
 

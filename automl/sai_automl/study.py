@@ -295,6 +295,8 @@ class Study:
             extra.append(Cat("window", ws, default=base_w if base_w in ws else ws[-1]))
         if fe.get("decimate"):
             extra.append(Cat("decimate", sorted(set(fe["decimate"])), default=min(fe["decimate"])))
+        if (self.cfg.get("augment") or {}).get("search"):
+            extra.append(Cat("augment", [0, 1], default=0))
         if fe.get("bands") and view_of(c, self._kind()) == "table" and self._kind() != "tabular":
             extra.append(Cat("bands", sorted(set(fe["bands"])), default=4 if 4 in fe["bands"] else fe["bands"][0]))
         return Space(list(c.space.params) + extra, c.space.forbidden, c.space.version)
@@ -502,6 +504,24 @@ class Study:
                     continue
                 tid = self.store.add("warmstart", c.id, cfg_, seed0, 1.0)
                 self._execute(ex, tid, c.id, cfg_, seed0, 1.0, "warmstart")
+        # focus: after the defaults, spend the search on the k most promising families (recorded, so a resumed
+        # study samples from the same set); baselines and families without a default result are left out
+        k_focus = int(s.get("focus") or 0)
+        if k_focus and len(run_c) > k_focus:
+            foc = self.store.get("focus")
+            if foc is None:
+                d_ = [t for t in self.store.trials() if t["stage"] == "defaults" and t["status"] == "COMPLETED"
+                      and t["candidate"] not in registry.BASELINES and t["result"].get("primary") is not None
+                      and (not self._prescreen_on() or self.feasibility(t["resources"])[0])]
+                d_.sort(key=lambda t: t["result"]["primary"], reverse=not self.lower_better)
+                foc = [t["candidate"] for t in d_[:k_focus]]
+                self.store.set("focus", foc)
+                if foc:
+                    notes = self.store.get("notes", [])
+                    self.store.set("notes", notes + [f"search focused on {', '.join(foc)} (best {k_focus} families "
+                                                     "after the defaults; search.focus: 0 searches all)"])
+            if foc:
+                run_c = [c for c in run_c if c.id in foc]
         # stage 2: seeded random exploration (mandatory comparator); stage 3: TPE
         tpe = None
         if s["sampler"] == "tpe":
@@ -984,7 +1004,8 @@ class Study:
             rows.append({"trial": t["id"], "candidate": t["candidate"], "config": t["config"], "stage": t["stage"],
                          "primary": r["primary"], "primary_std": r["primary_std"], "worst_group": r.get("worst_group"),
                          "primary_float": r.get("primary_float"), "primary_int8": r.get("primary_int8"),
-                         "primary_int4": r.get("primary_int4"),
+                         "primary_int4": r.get("primary_int4"), "primary_robust": r.get("primary_robust"),
+                         "augmented": r.get("augmented"),
                          "metric_basis": r.get("metric_basis", "float"),
                          "seeds": r["seeds"], "folds": r["folds"], "cost": r.get("cost"), "feasible": ok,
                          "violations": viol, "resources": t["resources"],
@@ -1119,6 +1140,9 @@ class Study:
     def _refit(self, cand, config, t, ds, ex, fe, fdir: Path, teacher=None):
         """Fit one configuration on all development examples (fixed epochs: the trial's median best epoch) and save
         it with its pipeline under fdir. A distilled student first refits its teacher on the same examples."""
+        from .trial import augmented, augmenting
+        if augmenting(self.cfg, config) and self.cfg["task"] != "anomaly_detection":
+            ex = augmented(ex, self.cfg, int(self.cfg["protocol"]["seeds"][0]))
         pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex)
         ad = make_adapter(cand, ds, self.cfg)
         seed = int(self.cfg["protocol"]["seeds"][0])
@@ -1386,6 +1410,7 @@ class Study:
         rb = self.cfg.get("robustness") or {}
         if rb.get("enabled", True) and len(ex):    # L5: shift tests in this same (single) opening
             from . import robustness as RB
+            RB.resolve(self.cfg)
             names = rb.get("perturbations") or (RB.DEFAULT + RB.registered())
             if task == "anomaly_detection":
                 sc = lambda p: M.value(M.anomaly(ex.y, p, cal.get("threshold", float("inf")), **kw), self.primary)  # noqa: E731

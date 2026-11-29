@@ -46,14 +46,16 @@ def _platform_plugins():
         return
     _PLUGINS.append(1)
     from sai_automl import robustness
-
-    from . import physics
-
-    def field_variation(X, rng):
-        if X.ndim != 3:
-            return None                               # tabular inputs: not applicable
-        return physics.augment_real(X[:, :, None, :].astype(np.float32), rng)[:, :, 0, :]
     robustness.register("physics_field_variation", field_variation)
+
+
+def field_variation(X, rng):
+    """The platform's physics model as a perturbation (sensor gain / offset, speed change, noise): used by the
+    robustness suite and, with augment, in training. Trial workers import it as backend.automl_bridge:field_variation."""
+    from . import physics
+    if X.ndim != 3:
+        return None                                   # tabular inputs: not applicable
+    return physics.augment_real(X[:, :, None, :].astype(np.float32), rng)[:, :, 0, :]
 
 
 ROOT = lambda: config.DATA_DIR / "automl"           # noqa: E731
@@ -179,16 +181,20 @@ class SaiProfiler:
         return out
 
     def combine(self, reports: list) -> dict:
-        """An ensemble on one board with SAI's multi-model plugin: members run one after another in one shared
-        workspace, so RAM is the largest member's, flash and latency add up (estimate before the multi-model
-        compile, which decides the exact shared workspace)."""
+        """An ensemble on one board with SAI's multi-model plugin: members run one after another and share one
+        workspace, but each keeps its own static and I/O buffers, so the shared RAM lies between the largest
+        member's and the sum (measured once: 2,856 B shared vs 1,996 B largest member vs 5,232 B separate).
+        Hard limits use the upper bound (the sum) so an ensemble that does not fit is never accepted; the
+        multi-model build reports the exact shared workspace."""
         def tot(k, f):
             v = [r.get(k) for r in reports]
             return None if any(x is None for x in v) else f(v)
-        return {"ram_bytes": tot("ram_bytes", max), "flash_bytes": tot("flash_bytes", sum),
-                "latency_ms": tot("latency_ms", sum), "params": tot("params", sum),
-                "backend": "multimodel", "fits_board": all(r.get("fits_board") for r in reports),
-                "evidence": {"ram_bytes": "multimodel shared workspace (max of members, estimate)",
+        return {"ram_bytes": tot("ram_bytes", sum), "ram_bytes_lower_bound": tot("ram_bytes", max),
+                "flash_bytes": tot("flash_bytes", sum), "latency_ms": tot("latency_ms", sum),
+                "params": tot("params", sum), "backend": "multimodel",
+                "fits_board": all(r.get("fits_board") for r in reports),
+                "evidence": {"ram_bytes": "upper bound: sum of members (the multi-model build shares a workspace "
+                                          "and reports the exact figure)",
                              "flash_bytes": "sum of members (estimate)", "latency_ms": "sum of members (sequential)"}}
 
 
@@ -237,6 +243,9 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
            "quantization": {"mode": p.get("quantization") or "ptq", "select_on": "int8",
                             "research_bits": [4] if p.get("int4") and (p.get("quantization") or "ptq") != "none" else []},
            "calibration": {"anomaly_far": float(p.get("anomaly_far") or 0.01)},
+           "robustness": {"extra": {"physics_field_variation": "backend.automl_bridge:field_variation"},
+                          "select_on": "mean_perturbed" if p.get("robust_select") else "clean"},
+           "augment": {"enabled": bool(p.get("augment")) and task not in ("anomaly_detection", "forecasting")},
            "constraints": {k: v for k, v in (p.get("constraints") or {}).items() if v},
            "deployment": {"profiler": "sai" if p.get("targets") else None, "targets": p.get("targets") or [],
                           "deployable_only": bool(p.get("deployable_only", True))}}
@@ -296,6 +305,58 @@ def open_study(job_id: str):
     engine()
     from sai_automl.study import Study
     return Study(ROOT() / job_id)
+
+
+# ---- ensemble -> one multi-model package -------------------------------------------------------------------------
+def _pkg_dir():
+    d = ROOT() / "_packages"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def package_record(study_job: str, member_jobs: list, target: str, name: str, org_id, user_id) -> dict:
+    """A pending package: once every member project has finished, the multi-model build starts by itself (an
+    after-job hook; nothing waits on a worker)."""
+    import json
+    import uuid as _uuid
+    rec = {"id": "pkg_" + _uuid.uuid4().hex[:10], "study": study_job, "member_jobs": member_jobs, "target": target,
+           "name": name, "org_id": org_id, "user_id": user_id, "status": "waiting", "multimodel_job": None,
+           "error": None}
+    (_pkg_dir() / f"{rec['id']}.json").write_text(json.dumps(rec, indent=1))
+    return rec
+
+
+def packages(study_job: str | None = None) -> list:
+    import json
+    out = [json.loads(f.read_text()) for f in sorted(_pkg_dir().glob("pkg_*.json"))]
+    return [r for r in out if study_job is None or r["study"] == study_job]
+
+
+def package_hook(job_id: str, kind: str, status: str):
+    """After-job hook: advance the pending packages that wait for this project."""
+    import json
+
+    from . import pipeline
+    if kind != "train":
+        return
+    for f in _pkg_dir().glob("pkg_*.json"):
+        rec = json.loads(f.read_text())
+        if rec["status"] != "waiting" or job_id not in rec["member_jobs"]:
+            continue
+        states = [(pipeline.get(j) or {}).get("status") for j in rec["member_jobs"]]
+        if any(s in ("failed", "cancelled") for s in states):
+            rec.update(status="failed", error="a member project did not finish: " + ", ".join(
+                f"{j}={s}" for j, s in zip(rec["member_jobs"], states)))
+        elif all(s == "succeeded" for s in states):
+            j = pipeline.create("multimodel", {"name": rec["name"], "job_ids": rec["member_jobs"],
+                                               "target": rec["target"], "budgets": {}},
+                                org_id=rec["org_id"], user_id=rec["user_id"], priority=1)
+            rec.update(status="building", multimodel_job=j["id"])
+        else:
+            continue
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rec, indent=1))
+        tmp.replace(f)
 
 
 def site_report(rep: dict) -> dict | None:

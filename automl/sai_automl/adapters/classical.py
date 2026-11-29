@@ -40,7 +40,8 @@ def _make(family: str, classification: bool, cfg: dict, seed: int, threads: int)
         from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
         cls = HistGradientBoostingClassifier if classification else HistGradientBoostingRegressor
         return cls(learning_rate=cfg.get("learning_rate", 0.1), max_leaf_nodes=cfg.get("max_leaf_nodes", 31),
-                   l2_regularization=cfg.get("l2", 0.0), max_iter=cfg.get("max_iter", 200), random_state=seed)
+                   l2_regularization=cfg.get("l2", 0.0), max_iter=cfg.get("max_iter", 200),
+                   min_samples_leaf=cfg.get("min_samples_leaf", 20), random_state=seed)
     if family == "mlp":
         from sklearn.neural_network import MLPClassifier, MLPRegressor
         cls = MLPClassifier if classification else MLPRegressor
@@ -52,12 +53,16 @@ def _make(family: str, classification: bool, cfg: dict, seed: int, threads: int)
         cls = xgb.XGBClassifier if classification else xgb.XGBRegressor
         return cls(n_estimators=cfg.get("n_estimators", 300), max_depth=cfg.get("max_depth", 6),
                    learning_rate=cfg.get("learning_rate", 0.1), subsample=cfg.get("subsample", 1.0),
-                   random_state=seed, n_jobs=threads)
+                   colsample_bytree=cfg.get("colsample_bytree", 1.0), min_child_weight=cfg.get("min_child_weight", 1.0),
+                   reg_lambda=cfg.get("reg_lambda", 1.0), random_state=seed, n_jobs=threads)
     if family == "lightgbm":
         import lightgbm as lgb
         cls = lgb.LGBMClassifier if classification else lgb.LGBMRegressor
         return cls(n_estimators=cfg.get("n_estimators", 300), num_leaves=cfg.get("num_leaves", 31),
-                   learning_rate=cfg.get("learning_rate", 0.1), random_state=seed, n_jobs=threads, verbose=-1)
+                   learning_rate=cfg.get("learning_rate", 0.1), min_child_samples=cfg.get("min_child_samples", 20),
+                   colsample_bytree=cfg.get("colsample_bytree", 1.0), subsample=cfg.get("subsample", 1.0),
+                   subsample_freq=1 if cfg.get("subsample", 1.0) < 1.0 else 0, reg_lambda=cfg.get("reg_lambda", 1e-3),
+                   random_state=seed, n_jobs=threads, verbose=-1)
     if family == "catboost":
         import catboost as cb
         cls = cb.CatBoostClassifier if classification else cb.CatBoostRegressor

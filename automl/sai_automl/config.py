@@ -188,6 +188,9 @@ def validate(raw: dict) -> dict:
     if not isinstance(obj, list) or not obj or obj[0] != "primary" or any(o not in OBJECTIVES for o in obj) \
             or len(set(obj)) != len(obj):
         p.append(f"search.objectives: a list starting with primary, from {', '.join(OBJECTIVES)}")
+    s.setdefault("focus", 3)                      # after the defaults, search only the best k families (0 = all)
+    if not isinstance(s["focus"], int) or s["focus"] < 0:
+        p.append("search.focus: number of best families to keep searching after the defaults (0 = all)")
     s.setdefault("advisor", None)                 # None | "heuristic" | a host-registered advisor (L3)
     if s["advisor"] is not None and not isinstance(s["advisor"], str):
         p.append("search.advisor: the name of a registered advisor")
@@ -271,6 +274,21 @@ def validate(raw: dict) -> dict:
     rb = c.setdefault("robustness", {})
     rb.setdefault("enabled", True)
     rb.setdefault("perturbations", None)          # None = robustness.DEFAULT plus host-registered ones
+    rb.setdefault("extra", {})                    # {name: "pkg.module:function"}: importable in trial workers too
+    rb.setdefault("select_on", "clean")           # clean | mean_perturbed (declared selection basis)
+    if rb["select_on"] not in ("clean", "mean_perturbed"):
+        p.append("robustness.select_on: clean or mean_perturbed")
+    if not isinstance(rb["extra"], dict) or any(":" not in str(v) for v in rb["extra"].values()):
+        p.append("robustness.extra: {name: 'package.module:function'}")
+    au = c.setdefault("augment", {})
+    au.setdefault("enabled", False)               # train on field-perturbed copies too
+    au.setdefault("search", False)                # or let the search decide per configuration (augment: 0 / 1)
+    au.setdefault("copies", 1)
+    au.setdefault("perturbations", None)
+    if not isinstance(au["copies"], int) or not 1 <= au["copies"] <= 4:
+        p.append("augment.copies: 1..4")
+    if (au["enabled"] or au["search"]) and c.get("task") in ("forecasting", "anomaly_detection"):
+        p.append("augment: classification and regression tasks only")
     if rb["perturbations"] is not None and not isinstance(rb["perturbations"], list):
         p.append("robustness.perturbations: a list of names (see sai_automl.robustness)")
     an = c.setdefault("anomaly", {})

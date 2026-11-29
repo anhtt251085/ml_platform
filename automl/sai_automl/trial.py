@@ -95,6 +95,27 @@ def quantizable(cand) -> bool:
     return cand is not None and cand.adapter in ("deep", "anomaly_ae")
 
 
+def augmenting(cfg: dict, trial_cfg: dict | None) -> bool:
+    au = cfg.get("augment") or {}
+    return bool(au.get("enabled") or (au.get("search") and int((trial_cfg or {}).get("augment", 0))))
+
+
+def augmented(ex, cfg: dict, seed: int):
+    """The training examples plus field-perturbed copies (labels, groups and times repeated; ids suffixed)."""
+    from . import robustness as RB
+    au = cfg.get("augment") or {}
+    Xa, idx = RB.augment(ex.X, RB.names_for(cfg, "train"), np.random.default_rng(seed), int(au.get("copies", 1)))
+    if not len(idx):
+        return ex
+    cat = {k: np.concatenate([v, v[idx]]) for k, v in (ex.cat or {}).items()} or None
+    return preprocess.Examples(np.concatenate([ex.X, Xa.astype(ex.X.dtype)]), np.concatenate([np.asarray(ex.y),
+                               np.asarray(ex.y)[idx]]), np.concatenate([ex.ids, np.array([f"{i}~aug" for i in
+                                                                                         ex.ids[idx]], dtype=object)]),
+                               np.concatenate([ex.groups, ex.groups[idx]]) if ex.groups is not None else None,
+                               np.concatenate([ex.weight, ex.weight[idx]]) if ex.weight is not None else None, cat,
+                               np.concatenate([ex.times, ex.times[idx]]) if ex.times is not None else None)
+
+
 class Pruned(Exception):
     pass
 
@@ -155,11 +176,14 @@ def run_trial(spec: dict) -> dict:
     cal_cfg = cfg.get("calibration") or {}
     is_anom = task == "anomaly_detection"
     pr = spec.get("prune") or {}
+    robust_sel = (cfg.get("robustness") or {}).get("select_on") == "mean_perturbed"
     asha = pr.get("asha")
     rung_values: dict = {}
     try:
         from . import plugins
+        from . import robustness as RB
         plugins.register_config_models(cfg)
+        rb_problems = RB.resolve(cfg)
         cand = registry.get(spec["candidate"])
         why = cand.available()
         if why:
@@ -202,6 +226,8 @@ def run_trial(spec: dict) -> dict:
                         raise ValueError(f"fold {fi}: too few normal examples to fit and calibrate")
                     cal_part = _subset(ex_tr, cal_idx)
                     ex_tr = _subset(ex_tr, fit_idx)
+                if augmenting(cfg, spec["config"]) and not is_anom:
+                    ex_tr = augmented(ex_tr, cfg, int(seed) * 1000 + fi)
                 pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex_tr)
                 Xtr, Xva = pipe.transform(ex_tr), pipe.transform(ex_va)
                 ad = make_adapter(cand, ds, cfg)
@@ -275,6 +301,13 @@ def run_trial(spec: dict) -> dict:
                     row["int8_" + primary] = M.value(mq, primary)
                 if pred_q4 is not None:
                     row["int4_" + primary] = M.value(M.compute(task, ex_va.y, pred_q4, n_classes, rul), primary)
+                if robust_sel and not is_anom:          # declared basis: mean of clean + field perturbations
+                    rr = RB.run(ex_va, lambda e: ad.predict(pipe.transform(e), output_kind="auto"),
+                                lambda p_: M.value(M.compute(task, ex_va.y, p_, n_classes, rul), primary),
+                                RB.names_for(cfg), int(seed) + fi)
+                    vals_ = [row[primary]] + [v for v in rr.values() if isinstance(v, (int, float))]
+                    row["robust_" + primary] = float(np.mean(vals_))
+                    row["robust_worst"] = min(vals_) if not lower else max(vals_)
                 mlog.write(json.dumps(row, default=float) + "\n")
                 mlog.flush()
                 fold_rows.append(row)
@@ -304,6 +337,7 @@ def run_trial(spec: dict) -> dict:
             return {"status": "FAILED", "reason": f"{primary} undefined on every fold", "rungs": rung_values}
         qvals = [r.get("int8_" + primary) for r in fold_rows if r.get("int8_" + primary) is not None]
         q4 = [r["int4_" + primary] for r in fold_rows if r.get("int4_" + primary) is not None]
+        rob = [r["robust_" + primary] for r in fold_rows if r.get("robust_" + primary) is not None]
         agg = {}
         for k in fold_rows[0]["metrics"]:
             xs = [r["metrics"][k] for r in fold_rows if isinstance(r["metrics"].get(k), (int, float))]
@@ -321,9 +355,16 @@ def run_trial(spec: dict) -> dict:
         use_int8 = p_int8 is not None and q.get("select_on") == "int8"
         sel = p_int8 if use_int8 else p_float
         sd = float(np.std(qvals if use_int8 else vals))
+        basis = None
+        if robust_sel and rob:
+            sel, sd = float(np.mean(rob)), float(np.std(rob))
+            basis = "robust: mean of clean + field perturbations (float)"
         return {"status": "COMPLETED", "primary": sel, "primary_std": sd, "primary_float": p_float,
-                "primary_int8": p_int8, "primary_int4": float(np.mean(q4)) if q4 else None, "metric_basis": "int8 (simulated PTQ" + (" + QAT)" if q.get("mode") == "qat" else ")")
-                if use_int8 else "float",
+                "primary_int8": p_int8, "primary_int4": float(np.mean(q4)) if q4 else None,
+                "primary_robust": float(np.mean(rob)) if rob else None, "augmented": augmenting(cfg, spec["config"]),
+                "perturbation_problems": rb_problems or None,
+                "metric_basis": basis or ("int8 (simulated PTQ" + (" + QAT)" if q.get("mode") == "qat" else ")")
+                                          if use_int8 else "float"),
                 "first_fold": fold_rows[0][primary], "metrics": agg, "per_group": pg,
                 "worst_group": M.worst_group(pg, primary, lower) if pg else None, "folds": len(folds),
                 "seeds": spec["seeds"], "n_examples": len(oof["id"]), "fit": info, "rungs": rung_values,

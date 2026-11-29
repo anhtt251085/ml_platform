@@ -290,6 +290,21 @@ def start_inprocess_workers(n: int) -> list[threading.Thread]:
     return threads
 
 
+AFTER_JOB: list = []        # callables(job_id, kind, status) run when a job ends (never fail the job)
+
+
+def _after(jid: str, kind: str):
+    import logging
+    from .automl_bridge import package_hook                    # AutoML ensembles -> multi-model package
+    st = (get(jid) or {}).get("status")
+    for fn in [package_hook] + AFTER_JOB:
+        try:
+            fn(jid, kind, st)
+        except Exception as e:                                 # noqa: BLE001
+            logging.getLogger(__name__).warning("after-job hook %s failed for %s: %s",
+                                                getattr(fn, "__name__", fn), jid, e)
+
+
 def _run(jid: str, kind: str, params: dict):
     t0 = time.time()
     try:
@@ -324,6 +339,7 @@ def _run(jid: str, kind: str, params: dict):
         with db.conn() as c:
             r = c.execute("SELECT org_id FROM jobs WHERE id=?", (jid,)).fetchone()
         auth.meter(r[0] if r else None, f"job_seconds:{kind}", time.time() - t0, jid)
+        _after(jid, kind)
 
 
 # ------------------------------------------------------------------------------------------------------------------
