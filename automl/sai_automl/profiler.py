@@ -16,6 +16,8 @@ _REGISTRY: dict = {}
 
 
 class DeploymentProfiler(Protocol):
+    """Required: evaluate(). Optional: supports(candidate_id, input_spec) -> bool (which candidates this deployment
+    path can take, used by deployable_only) and combine(list_of_reports) -> report (resources of an ensemble)."""
     name: str
 
     def evaluate(self, candidate_id: str, config: dict, input_spec: dict, targets: list[str]) -> dict: ...
@@ -47,3 +49,57 @@ class ParamCountProfiler:
 
 
 register("params", ParamCountProfiler())
+
+
+class HostProfiler:
+    """Target-agnostic profiler for servers, gateways and edge CPUs: builds the candidate's network with random
+    weights and reports parameters, float32 / int8 weight bytes and the measured median forward latency of one
+    example on this host (evidence "host_measurement"). Deep candidates only; others report unsupported."""
+    name = "host"
+
+    def supports(self, candidate_id, input_spec):
+        from . import registry
+        try:
+            return registry.get(candidate_id).adapter in ("deep", "anomaly_ae")
+        except KeyError:
+            return False
+
+    def evaluate(self, candidate_id, config, input_spec, targets):
+        import time
+
+        import numpy as np
+        if not self.supports(candidate_id, input_spec):
+            return {t: {"status": "unsupported", "reason": "host profiler measures deep models"} for t in targets or ["host"]}
+        import torch
+        from . import registry
+        c = registry.get(candidate_id)
+        C, T = int(input_spec.get("channels") or 1), int(input_spec.get("window") or 1)
+        if c.adapter == "anomaly_ae":
+            from .adapters.anomaly import build_ae
+            net = build_ae(C, T, config)
+        else:
+            from .adapters.deep import build_net
+            net = build_net(c.family, C, T, int(input_spec.get("n_out") or 1), config, True)
+        net.eval()
+        x = torch.zeros(1, C, T)
+        times = []
+        with torch.no_grad():
+            for i in range(12):
+                t0 = time.perf_counter()
+                net(x)
+                if i >= 2:
+                    times.append((time.perf_counter() - t0) * 1000)
+        n = int(sum(p.numel() for p in net.parameters()))
+        rep = {"params": n, "weights_float32_bytes": 4 * n, "weights_int8_bytes": n, "latency_ms": float(np.median(times)),
+               "ram_bytes": None, "flash_bytes": None,
+               "evidence": {"params": "static_exact", "latency_ms": "host_measurement", "ram_bytes": "unknown"}}
+        return {t: dict(rep) for t in (targets or ["host"])}
+
+    def combine(self, reports):
+        out = {"params": sum(r.get("params") or 0 for r in reports),
+               "latency_ms": sum(r.get("latency_ms") or 0 for r in reports), "ram_bytes": None, "flash_bytes": None,
+               "evidence": {"latency_ms": "sum of members (sequential)"}}
+        return out
+
+
+register("host", HostProfiler())

@@ -2,9 +2,15 @@
 """Candidate registry (spec sections 3, 4 and 7).
 
 Every candidate declares what it can do (task, input kind, missing values, multivariate input, fit mode,
-prediction type, resources, licence, version, adapter entry point, search-space version) and how it deploys:
-`deploy.sai` is "core" (SAI Core compiles it), "xmodels" (SAI's front end, recurrent / attention), or None (no
-SAI lowering yet: the model runs in the engine and can be exported, but not compiled for an MCU).
+prediction type, resources, licence, version, adapter entry point, search-space version) and how it can be
+deployed: `deploy.onnx` (exportable), plus named deployment paths contributed by deployment plugins (the SAI
+Platform's plugin marks `deploy.sai`: "core" / "xmodels"). The engine itself is target-agnostic: whether a
+candidate is deployable *for a study* is decided by the study's deployment profiler (`supports()`), when one is
+configured, else by the declared paths.
+
+Extensibility (spec: "accommodate custom research models without changing the core"): candidates can be
+registered from Python (`plugins.register_candidate`), from installed packages (entry-point group
+`sai_automl.plugins`), or declared in a study config (`models: [{id, adapter: "pkg.mod:Class", tasks, ...}]`).
 
 Status:
   supported  its adapter contract tests pass in this engine
@@ -43,11 +49,17 @@ class Candidate:
     deploy: dict = field(default_factory=lambda: {"sai": None, "onnx": False})
     status: str = "supported"
     notes: str = ""
+    adapter_path: str | None = None       # "pkg.module:Class" for custom / plugin adapters
+    foundation: bool = False              # pretrained foundation model (weights downloaded, licence recorded)
+    check: object = None                  # optional callable() -> None | "blocked: reason" (licences, tokens)
+    origin: str = "builtin"               # builtin | plugin:<name> | config
 
     def entrypoint(self) -> str:
+        if self.adapter_path:
+            return self.adapter_path
         cls = {"classical": "ClassicalAdapter", "deep": "DeepAdapter", "anomaly": "ClassicalAnomaly",
-               "anomaly_ae": "AEAnomaly"}[self.adapter]
-        mod = "anomaly" if self.adapter.startswith("anomaly") else self.adapter
+               "anomaly_ae": "AEAnomaly", "forecast": "ForecastAdapter", "foundation": "FoundationAdapter"}[self.adapter]
+        mod = {"anomaly_ae": "anomaly", "forecast": "forecasting"}.get(self.adapter, self.adapter)
         return f"sai_automl.adapters.{mod}:{cls}"
 
     def available(self) -> str | None:
@@ -56,6 +68,11 @@ class Candidate:
                 importlib.import_module(m)
             except Exception:                    # noqa: BLE001 - an import error of any kind blocks the adapter
                 return f"blocked: install {m} (pip install sai-automl[{_extra(m)}])"
+        if callable(self.check):
+            try:
+                return self.check()
+            except Exception as e:               # noqa: BLE001
+                return f"blocked: {e}"
         return None
 
     def version(self) -> str | None:
@@ -70,6 +87,7 @@ class Candidate:
         a = self.available()
         d = asdict(self)
         d.pop("space")
+        d.pop("check", None)
         d["tasks"] = list(self.tasks)
         d["status"] = self.status if self.status != "supported" else ("blocked" if a else "supported")
         d["reason"] = a
@@ -166,6 +184,51 @@ CANDIDATES += [
               deploy=SAI_CORE, notes="score = reconstruction error, as the platform's anomaly packages compute it"),
 ]
 
+FC = ("forecasting",)
+CANDIDATES += [
+    # ---- forecasting (local statistical, global direct, probabilistic deep) ----------------------------------------
+    Candidate("naive", "naive", FC, "series", "forecast", Space([]), ("numpy",), license_status="engine",
+              prediction_type="point", notes="last value; mandatory baseline"),
+    Candidate("seasonal_naive", "seasonal_naive", FC, "series", "forecast", Space([]), ("numpy",),
+              license_status="engine", prediction_type="point", notes="needs forecast.season"),
+    Candidate("ets", "ets", FC, "series", "forecast",
+              Space([C("trend", ["add", None], default=None), C("damped", [False, True], default=False)]),
+              ("statsmodels",), license_status="BSD-3-Clause (statsmodels)", prediction_type="point",
+              notes="exponential smoothing (Holt-Winters), refitted on each context"),
+    Candidate("arima", "arima", FC, "series", "forecast",
+              Space([I("p", 0, 3, default=1), I("d", 0, 1, default=0), I("q", 0, 2, default=0)]),
+              ("statsmodels",), license_status="BSD-3-Clause (statsmodels)", prediction_type="point"),
+    Candidate("linear_direct", "linear_direct", FC, "series", "forecast",
+              Space([F("alpha", 1e-3, 1e2, log=True, default=1.0)]), ("sklearn",), prediction_type="point",
+              notes="global ridge on scaled lags + covariates, one output per horizon step"),
+    Candidate("trees_direct", "trees_direct", FC, "series", "forecast",
+              Space([I("max_iter", 50, 400, log=True, default=150), F("learning_rate", 0.02, 0.3, log=True, default=0.1)]),
+              ("sklearn",), prediction_type="point", notes="global gradient-boosted trees, one model per horizon step"),
+    Candidate("mqrnn", "mqrnn", FC, "series", "forecast",
+              Space([I("width", 8, 128, log=True, default=32), F("lr", 3e-4, 1e-2, log=True, default=3e-3),
+                     C("batch", [32, 64, 128], default=64)]),
+              ("torch",), fit_mode="iterative", prediction_type="quantiles", license_status="BSD-3-Clause (PyTorch)",
+              deploy={"sai": "xmodels", "onnx": False},
+              notes="GRU encoder + quantile head (MQ-RNN style): the probabilistic deep baseline (DeepAR-equivalent role)"),
+]
+
+def _tabpfn_check():
+    from .adapters.foundation import tabpfn_licence
+    return tabpfn_licence()
+
+
+CANDIDATES += [
+    # ---- foundation-model baselines (never "auto": opt in by id; not deployable on MCUs) ----------------------------
+    Candidate("tabpfn", "tabpfn", TAB, "tabular", "foundation", Space([I("n_estimators", 1, 8, default=4)]),
+              ("tabpfn",), license_status="Prior Labs licence (check terms before commercial use)", foundation=True,
+              check=_tabpfn_check, deploy=NO_SAI, notes="in-context, zero-shot; <=10k training rows used"),
+    Candidate("tabicl", "tabicl", ("tabular_classification",), "tabular", "foundation", Space([]), ("tabicl",),
+              license_status="BSD-3-Clause (TabICL)", foundation=True, deploy=NO_SAI, notes="in-context, zero-shot"),
+    Candidate("chronos_bolt", "chronos_bolt", ("forecasting",), "series", "foundation", Space([]), ("chronos",),
+              license_status="Apache-2.0 (Chronos-Bolt weights)", foundation=True, prediction_type="quantiles",
+              deploy=NO_SAI, notes="zero-shot quantile forecasts; covariates not used; pretraining overlap unknown"),
+]
+
 # aliases used in study files (spec section 11 example)
 ALIASES = {"ridge_features": "linear", "ridge": "linear", "logistic": "linear", "rf": "random_forest",
            "histgb": "hist_gb", "transformer": "transformer_small", "cnn": "cnn1d"}
@@ -174,17 +237,27 @@ ALIASES = {"ridge_features": "linear", "ridge": "linear", "logistic": "linear", 
 ONGOING = [
     ("svm", TAB, "P1", None), ("knn", TAB, "P1", None), ("ebm_gam", TAB, "P1", None),
     ("ft_transformer", TAB, "P1", None), ("realmlp", TAB, "P1", None), ("tabm", TAB, "P1", None),
-    ("tabpfn", TAB, "P1 (foundation; licence check)", None), ("tabicl", TAB, "P1 (foundation)", None),
     ("minirocket", SEQ, "P1", None), ("inceptiontime", SEQ, "P1", "core"), ("resnet1d", SEQ, "P1", "core"),
     ("cnn_rnn_hybrid", SEQ, "P1", "xmodels"), ("state_space", SEQ, "P1", None), ("pretrained_encoder", SEQ, "P1", None),
-    ("naive_seasonal", ("forecasting",), "P0 forecasting", None), ("ets_arima", ("forecasting",), "P0 forecasting", None),
-    ("lagged_trees", ("forecasting",), "P0 forecasting", None), ("deepar", ("forecasting",), "P0 forecasting", None),
-    ("tft_nbeats_patchtst", ("forecasting",), "P1", None), ("chronos_timesfm_moirai", ("forecasting",), "P1 (foundation)", None),
+    ("tft_nbeats_patchtst", ("forecasting",), "P1", None), ("timesfm_moirai_tirex", ("forecasting",), "P1 (foundation)", None),
     ("lof_matrix_profile_usad", ("anomaly_detection",), "P1", None),
     ("small_cnn_resnet_mobilenet", ("image_classification",), "P1", "core"), ("convnext_vit_dino", ("image_classification",), "P1", None),
     ("patchcore_padim", ("image_anomaly",), "P1", None), ("late_fusion", ("multimodal",), "P1/P2", None),
     ("nlp_detection_segmentation", ("nlp", "detection", "segmentation"), "P2", None),
 ]
+
+
+def register(c: Candidate, replace: bool = False):
+    """Add a candidate (plugins, custom models). The registry is process-local; studies re-register their config
+    candidates in every worker."""
+    for i, x in enumerate(CANDIDATES):
+        if x.id == c.id:
+            if not replace:
+                raise ValueError(f"candidate {c.id} already exists")
+            CANDIDATES[i] = c
+            return c
+    CANDIDATES.append(c)
+    return c
 
 
 def get(cid: str) -> Candidate:
@@ -197,28 +270,41 @@ def get(cid: str) -> Candidate:
     raise KeyError(f"unknown candidate {cid}")
 
 
-def compatible(c: Candidate, task: str, kind: str, deployable_only: bool = False) -> str | None:
-    """None if the candidate can run on this study, else the SKIPPED reason."""
+BASELINES = {"dummy", "naive", "seasonal_naive"}
+
+
+def compatible(c: Candidate, task: str, kind: str, deployable_only: bool = False, prof=None,
+               input_spec: dict | None = None) -> str | None:
+    """None if the candidate can run on this study, else the SKIPPED reason. With deployable_only, the study's
+    deployment profiler decides (`supports`), else the candidate's declared deployment paths."""
     if task not in c.tasks:
         return f"does not support {task}"
     if c.input_kind == "sequence_raw" and kind == "tabular":
         return "needs sequence windows"
     if kind == "tabular" and c.adapter == "deep":
         return "needs sequence windows"
-    if deployable_only and c.id != "dummy" and not deployable(c, kind):
-        return ("no SAI lowering for this family on these inputs yet (ongoing); deployable_only is set"
-                + (" - window features are computed in Python, no MCU feature extractor yet" if c.deploy.get("sai") else ""))
+    if (kind == "series") != (c.input_kind == "series" or (c.foundation and "forecasting" in c.tasks)):
+        return "forecasting needs a forecasting model" if kind == "series" else "needs a forecasting task"
+    if deployable_only and c.id not in BASELINES:
+        ok = prof.supports(c.id, input_spec or {"kind": kind}) if prof is not None and hasattr(prof, "supports") \
+            else deployable(c, kind)
+        if not ok:
+            return ("not deployable by the configured deployment path on these inputs (ongoing); deployable_only is set"
+                    + (" - window features are computed in Python, no on-device feature extractor yet"
+                       if c.deploy.get("sai") and kind != "tabular" else ""))
     return c.available()
 
 
-def deployable(c: Candidate, kind: str) -> bool:
-    """SAI can compile this family on this input kind: raw-sequence models on windows; dense models only on
-    tabular inputs (on sequences they read window features, which have no MCU implementation yet)."""
-    if not c.deploy.get("sai"):
+def deployable(c: Candidate, kind: str, path: str = "sai") -> bool:
+    """The candidate declares deployment `path` on this input kind: raw-sequence models on windows; dense models
+    only on tabular inputs (on sequences they read window features, which have no on-device implementation yet)."""
+    if not c.deploy.get(path):
         return False
     return c.input_kind in ("sequence_raw", "auto") or kind == "tabular"
 
 
 def capabilities() -> dict:
-    return {"candidates": [c.info() for c in CANDIDATES],
+    from . import plugins
+    plugins.load()
+    return {"candidates": [c.info() for c in CANDIDATES], "plugins": plugins.loaded(),
             "ongoing": [{"id": i, "tasks": list(t), "phase": ph, "sai": sai, "status": "ongoing"} for i, t, ph, sai in ONGOING]}

@@ -26,21 +26,21 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | 1 | CPU-only execution, single-GPU execution | CPU training | ★ CPU; ◐ CUDA device selection + recording (`execution.device`), not tested on a GPU here |
 | 1 | Deterministic split manifests | seeded split, no manifest | ★ `splits.json` with per-partition / per-fold row hashes; same seed → same hash |
 | 1 | Fold-local preprocessing | normalization fit on train split | ★ every learned transform per fold (impute, scale, category vocabulary, window scaling), state saved and tested |
-| 1 | Classical, deep and pretrained adapters | deep (PyTorch spec nets) only | ★ classical + deep; ○ pretrained / foundation adapters |
+| 1 | Classical, deep and pretrained adapters | deep (PyTorch spec nets) only | ★ classical + deep + custom (plugins, `adapter: "pkg.mod:Class"` in the study file); ◐ foundation: TabPFN (blocked until its licence is accepted, `TABPFN_TOKEN`), TabICL (blocked until installed), Chronos-Bolt zero-shot forecasting; never in `models: auto`, pretraining overlap marked unknown |
 | 1 | Budgeted HPO | 3 sizes, optional 2-LR search | ★ defaults → random → Optuna TPE (conditional per family) → shortlist; trial / wall budgets, presets |
 | 1 | Recovery after interruption | jobs re-queued from scratch | ★ trials persisted QUEUED, resumed under the same id, completed ones never re-run, TPE history replayed |
 | 1 | Model comparison and failure reporting | per-size table | ★ leaderboard (feasible first, declared tie-breakers), SKIPPED / FAILED / PRUNED with reasons |
 | 2 | NumPy / pandas / Arrow, scikit-learn, XGBoost / LightGBM / CatBoost, PyTorch, Optuna | NumPy, PyTorch | ★ NumPy core; scikit-learn, PyTorch, Optuna; ◐ XGBoost / LightGBM / CatBoost adapters exist, *blocked* until installed (`[boosting]` extra); ◐ Parquet / HDF5 loaders (optional `[io]`) |
-| 2 | Ray Tune, SMAC3, CMA-ES, BoTorch, AutoGluon / FLAML / H2O, MLflow | — | ○ ongoing (P1 / M2-M4) |
+| 2 | Ray Tune, SMAC3, CMA-ES, BoTorch, AutoGluon / FLAML / H2O, MLflow | — | ★ FLAML / AutoGluon as *benchmark baselines* (`automl bench`, blocked until installed); ○ Ray Tune, SMAC3, CMA-ES, BoTorch, H2O, MLflow |
 | 3 | Orchestrator, immutable manifest, registry, search controller, scheduler, isolated workers, sealed evaluator | job queue | ★ all, single machine; heavy libraries imported only inside adapters |
 | 3 | Registry fields (task, input_kind, supports_missing, …, search_space_version) | — | ★ plus `deploy.sai` (core / xmodels / none) |
 | 3 | Adapter contract tests (shape, dtype, label order, save/load parity, unsupported rejection) | — | ★ for every registered candidate, or the candidate is reported *blocked* |
 | 4 | Tabular classification / regression P0 families | — | ★ dummy, linear / logistic, elastic net, RF, ExtraTrees, HistGB, MLP; ◐ XGBoost / LightGBM / CatBoost (blocked until installed) |
 | 4 | Sequence classification / regression / RUL P0 | TCN-family CNNs, LSTM/GRU via SAI front end | ★ window-feature trees / ridge, 1D CNN, TCN, GRU, LSTM, small Transformer |
-| 4 | Forecasting, anomaly detection P0 | anomaly via autoencoder model types | ★ anomaly detection (robust z / MAD, PCA, Isolation Forest, one-class SVM, reconstruction AE; normal-only fit; event metrics); ○ forecasting |
+| 4 | Forecasting, anomaly detection P0 | anomaly via autoencoder model types | ★ anomaly detection (robust z / MAD, PCA, Isolation Forest, one-class SVM, reconstruction AE; normal-only fit; event metrics); ★ forecasting (naive, seasonal naive, ETS / ARIMA, direct linear / tree models on scaled lags, MQ-RNN quantile GRU, Chronos-Bolt zero-shot) |
 | 4 | Image, multimodal, NLP / detection / segmentation (P1 / P2) | thermal 2-D model type | ○ ongoing |
 | 5 | CSV / Parquet / NumPy / HDF5 / plugins; schemas; manifests; quality checks | CSV, NPZ, WAV zip; quality report | ★ CSV, NPZ, host handle; ◐ Parquet / HDF5 (optional deps); ★ content hash, schema, duplicates, invalid targets, constant channels, time order, imbalance, identifier and target-proxy columns (errors block the study) |
-| 5 | Forecast past / known-future covariates, static covariates, validity masks | — | ○ ongoing |
+| 5 | Forecast past / known-future covariates, static covariates, validity masks | — | ★ past and known-future covariates; ○ static covariates, validity masks |
 | 5 | Feature engineering (lags, rolling, FFT, wavelets, …) | C front ends (MFCC, band energy) | ◐ window statistics + FFT band energies; ○ wavelets, cross-channel correlation, lags |
 | 6 | IID / new machines / future / new domain / RUL / anomaly split scenarios | recording-level split | ★ stratified K-fold, GroupKFold, leave-group-out, rolling-origin with embargo, frozen holdout / group holdout / later interval / manifest; ○ leave-domain-out by declared condition |
 | 6 | Split raw entities before windows; purge / embargo; fail closed | windows split by recording | ★ windows built after the split inside each entity; embargo for time splits; unsafe plans refused (tested with injected leakage) |
@@ -50,23 +50,23 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | 7 | Typed conditional spaces, forbidden combinations, versioning | — | ★ categorical / int / float / log / ordinal, `when` conditions (incl. task family), forbidden sets, digest per space |
 | 7 | Stages: defaults → random → TPE → shortlist → refit; random as comparator | — | ★ |
 | 7 | One pruning owner; pruned ≠ leaderboard | — | ★ ASHA (rungs on fold 0, same fidelity and cohort) or median pruning, engine-owned; pruned trials excluded |
-| 7 | SMAC / GP BO / CMA-ES / BOHB / PBT / evolution / NAS / multi-objective | — | ★ multi-objective (Optuna MO-TPE / NSGA-II, Pareto front, declared knee pick); ○ the rest |
+| 7 | SMAC / GP BO / CMA-ES / BOHB / PBT / evolution / NAS / multi-objective | — | ★ multi-objective (Optuna MO-TPE / NSGA-II, Pareto front, declared knee pick); ★ freeze-thaw for deep candidates (probe, power-law curve extrapolation, resume from saved state); ★ warm start from a per-tenant portfolio of past winners; ○ SMAC / GP BO / CMA-ES / BOHB / PBT / NAS |
 | 7 | Constraints; feasible first; unknown never passes; declared tie-breakers | budgets on the selected plan | ★ |
 | 8 | Isolated workers, thread quotas, timeouts kill the process tree, OOM classified | in-process workers | ★ subprocess per trial, `OMP/MKL/OPENBLAS` quotas, process-group kill, failure kinds recorded |
 | 8 | Heartbeats, leases, atomic checkpoints, idempotent retry | job leases | ★ heartbeat file, atomic result write, coordinator lock; ○ multi-node (PostgreSQL) |
 | 8 | GPU admission / VRAM checks, mixed precision | — | ○ ongoing |
 | 9 | Classification / regression metrics, undefined = reason | accuracy, F1, R², AUC | ★ accuracy, balanced accuracy, macro F1, AUROC, log loss, Brier, confusion; MAE, RMSE, R², median AE, RUL score |
-| 9 | Forecasting / anomaly metrics | — | ★ anomaly: event precision / recall / F1, false alarms per hour, detection delay, debounce, tolerance, point AUROC / AUPRC (no point-adjust); ○ forecasting |
+| 9 | Forecasting / anomaly metrics | — | ★ anomaly: event precision / recall / F1, false alarms per hour, detection delay, debounce, tolerance, point AUROC / AUPRC (no point-adjust); ★ forecasting: MASE, sMAPE, MAE / RMSE, pinball loss, interval coverage, error by horizon, rolling-origin backtests |
 | 9 | Per-group, worst-group, bootstrap by group | per-class recall | ★ |
-| 9 | Calibration, conformal, ensembles (OOF) | — | ★ temperature scaling, split-conformal + adaptive (ACI) intervals, conformal anomaly thresholds; ○ ensembles |
+| 9 | Calibration, conformal, ensembles (OOF) | — | ★ temperature scaling, split-conformal + adaptive (ACI) intervals, conformal anomaly thresholds; ★ resource-aware ensembles (greedy forward selection on OOF predictions under the *combined* resources); ★ teacher → student distillation (teacher refitted per fold) |
 | 10 | `runs/<study_id>/…` artefact layout, trial provenance, environment, git commit / dirty | job folder | ★ (JSON instead of Parquet for leaderboard / predictions: no pyarrow dependency in the core) |
 | 10 | Replay within tolerance | rebuild is byte-identical (compiler) | ★ `automl replay` |
 | 10 | Export after parity on held-out development inputs | ONNX QDQ + SAI package | ★ PyTorch → ONNX with onnxruntime parity check; ◐ classical → ONNX needs skl2onnx (not installed: native export) |
-| 11 | YAML config, CLI, Python API | — | ★ `validate run status resume leaderboard freeze evaluate --sealed-test export replay report capabilities` |
+| 11 | YAML config, CLI, Python API | — | ★ `validate run status resume leaderboard freeze evaluate --sealed-test export replay report capabilities bench`; ★ Python estimator API (`from sai_automl import AutoML`) on arrays or data frames |
 | 11 | Dashboard | — | ★ SaaS page *Research › AutoML* (studies, trials, leaderboard with SAI resources, freeze, sealed test, report) |
 | 12 | Optional SAI profiler, evidence classes, unknown fails hard limits | SAI is the core of the platform | ★ `DeploymentProfiler` plugin; the SaaS registers `sai` (random-weight INT8 graph → SAI plan per board); evidence labels kept |
 | 12 | Early cheap screening → compile shortlist → boards | plan search on every size | ★ every configuration pre-screened with SAI before training; ○ board runs of AutoML selections (they go through the project pipeline instead) |
-| 13 | AMLB / TabArena / GIFT-Eval / UEA-UCR / N-CMAPSS / TSB-AD / NAS-Bench suites | MLPerf Tiny resource corpus | ◐ synthetic fixtures (tests); ○ public benchmark suites |
+| 13 | AMLB / TabArena / GIFT-Eval / UEA-UCR / N-CMAPSS / TSB-AD / NAS-Bench suites | MLPerf Tiny resource corpus | ★ `automl bench` (suite YAML or the offline builtin suite; same split and wall budget for every system; FLAML / AutoGluon adapters); ○ public suite manifests (TabArena-lite, UCR / UEA, TSB-AD, N-CMAPSS) |
 | 14 | Separate core / adapters / plugins / tests | — | ★ `automl/sai_automl/{config,data,protocol,preprocess,space,registry,trial,study,profiler,metrics,report,cli,adapters/}` |
 
 ## Acceptance gates
@@ -74,12 +74,12 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | Gate | Status | Evidence |
 |---|---|---|
 | A0 schema, invalid config rejection, deterministic manifests, injected leakage fails, fold-local verified | ★ | `tests/test_automl_engine.py` (config, manifest, 5 leakage injections, time split, fold-local, windows after split) |
-| A1 every P0 adapter passes fit / predict / save / load or is explicitly blocked; failures in the report | ★ for the P0 tabular + sequence tasks; ○ forecasting / anomaly | parametrized contract test over the registry |
-| A2 three benchmark datasets per task vs external baselines | ○ | needs public datasets and AutoGluon / FLAML adapters |
+| A1 every P0 adapter passes fit / predict / save / load or is explicitly blocked; failures in the report | ★ tabular + sequence + anomaly + forecasting | parametrized contract test over the registry |
+| A2 three benchmark datasets per task vs external baselines | ◐ runner and FLAML / AutoGluon adapters ready; public dataset manifests not added | `tests/test_automl_next.py` (bench) |
 | A3 interrupt / resume, no lost or duplicate trials, no test access by workers, timeouts | ★ (OOM classification untested without a GPU) | lifecycle + executor tests |
-| A4 repeated seeds, replay, frozen selection before the test, test once | ★ (ensemble / calibration OOF: ongoing) | lifecycle test |
+| A4 repeated seeds, replay, frozen selection before the test, test once | ★ (ensembles and calibration from OOF predictions included) | lifecycle test, `tests/test_automl_next.py` |
 | A5 N-CMAPSS grouped protocol | ◐ protocol and metrics ready, dataset suite not added | — |
-| A6 advanced optimizers, NAS, foundation models, SAI profiling parity | ◐ SAI profiling only | `tests/test_automl_saas.py` (SAI-gated) |
+| A6 advanced optimizers, NAS, foundation models, SAI profiling parity | ◐ SAI and host profiling, freeze-thaw, foundation adapters (gated); ○ NAS | `tests/test_automl_saas.py` (SAI-gated), `tests/test_automl_next.py` |
 
 ## SAI deployability of the engine's families
 

@@ -149,6 +149,19 @@ class SaiProfiler:
                 out[t]["note"] = "TCN mapped to dilated convolutions; residual adds not modelled"
         return out
 
+    def combine(self, reports: list) -> dict:
+        """An ensemble on one board with SAI's multi-model plugin: members run one after another in one shared
+        workspace, so RAM is the largest member's, flash and latency add up (estimate before the multi-model
+        compile, which decides the exact shared workspace)."""
+        def tot(k, f):
+            v = [r.get(k) for r in reports]
+            return None if any(x is None for x in v) else f(v)
+        return {"ram_bytes": tot("ram_bytes", max), "flash_bytes": tot("flash_bytes", sum),
+                "latency_ms": tot("latency_ms", sum), "params": tot("params", sum),
+                "backend": "multimodel", "fits_board": all(r.get("fits_board") for r in reports),
+                "evidence": {"ram_bytes": "multimodel shared workspace (max of members, estimate)",
+                             "flash_bytes": "sum of members (estimate)", "latency_ms": "sum of members (sequential)"}}
+
 
 # ---- datasets -> engine handle ---------------------------------------------------------------------------------
 def handle_for(dataset_id: str, meta: dict) -> tuple[dict, str]:
@@ -182,11 +195,15 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
            "models": p.get("models") or "auto",
            "search": {"preset": p.get("preset", "smoke"), "sampler": p.get("sampler", "tpe"),
                       "scheduler": p.get("scheduler") or None,
+                      "warm_start": int(p.get("warm_start") or 0),
+                      "portfolio": str(ROOT() / "_portfolio" / f"{p.get('_org') or 'default'}.json"),
                       "objectives": ["primary"] + [o for o in (p.get("objectives") or []) if o != "primary"]
                       if p.get("targets") else ["primary"],
                       "front_end": {k: v for k, v in (p.get("front_end") or {}).items() if v}},
            "execution": {"backend": "local", "cpu_threads_per_trial": int(p.get("threads", 2))},
-           "selection": {"shortlist": int(p.get("shortlist", 3)), "refit": True, "pick": p.get("pick") or "primary"},
+           "selection": {"shortlist": int(p.get("shortlist", 3)), "refit": True, "pick": p.get("pick") or "primary",
+                         "ensemble": bool(p.get("ensemble")) and task not in ("anomaly_detection", "forecasting"),
+                         "distill": bool(p.get("distill")) and task not in ("anomaly_detection", "forecasting")},
            "quantization": {"mode": p.get("quantization") or "ptq", "select_on": "int8"},
            "calibration": {"anomaly_far": float(p.get("anomaly_far") or 0.01)},
            "constraints": {k: v for k, v in (p.get("constraints") or {}).items() if v},
@@ -208,7 +225,8 @@ def run_job(ctx, p: dict):
     meta = (data.load(p["dataset_id"])[3])
     h, task = handle_for(p["dataset_id"], meta)
     from . import store
-    cfg = study_config(ctx.id, {**p, "_template": store.template(p.get("template_id") or "") or {}}, task)
+    org = pipeline_org(ctx.id)
+    cfg = study_config(ctx.id, {**p, "_org": org, "_template": store.template(p.get("template_id") or "") or {}}, task)
     eng_profiler.register("sai", SaiProfiler(ROOT() / ctx.id / "_profile"))
     st = Study.create(cfg, ROOT(), handle=h)
     sp = (st.dir / "splits.json").read_text()
@@ -247,3 +265,11 @@ def open_study(job_id: str):
     engine()
     from sai_automl.study import Study
     return Study(ROOT() / job_id)
+
+
+def pipeline_org(job_id: str) -> str | None:
+    """The organisation of a job: warm-start portfolios are kept per organisation (never shared across tenants)."""
+    from . import db
+    with db.conn() as c:
+        r = c.execute("SELECT org_id FROM jobs WHERE id=?", (job_id,)).fetchone()
+    return r[0] if r else None

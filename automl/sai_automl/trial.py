@@ -64,6 +64,13 @@ def load_subset(path: Path):
 
 def make_adapter(cand, ds, cfg):
     n_classes = len(ds.classes)
+    if cand.adapter == "custom":
+        from .plugins import make_custom
+        return make_custom(cand, task=ds.task, n_classes=n_classes, classification=ds.classification,
+                           causal=bool(cfg["protocol"].get("causal", True)))
+    if cand.adapter == "foundation":
+        from .adapters.foundation import FoundationAdapter
+        return FoundationAdapter(cand.family, ds.classification, n_classes)
     if cand.adapter == "classical":
         from .adapters.classical import ClassicalAdapter
         return ClassicalAdapter(cand.family, ds.classification, n_classes)
@@ -84,8 +91,8 @@ def view_of(cand, kind: str | None = None) -> str:
 
 
 def quantizable(cand) -> bool:
-    """Deep models get a simulated INT8 twin (N3); classical models are evaluated in float."""
-    return cand.adapter in ("deep", "anomaly_ae")
+    """Deep models get a simulated INT8 twin (N3); classical, custom and foundation models are evaluated in float."""
+    return cand is not None and cand.adapter in ("deep", "anomaly_ae")
 
 
 class Pruned(Exception):
@@ -151,6 +158,8 @@ def run_trial(spec: dict) -> dict:
     asha = pr.get("asha")
     rung_values: dict = {}
     try:
+        from . import plugins
+        plugins.register_config_models(cfg)
         cand = registry.get(spec["candidate"])
         why = cand.available()
         if why:
@@ -162,6 +171,9 @@ def run_trial(spec: dict) -> dict:
             bad = cand.space.valid(spec["config"])
             if bad:
                 return {"status": "SKIPPED", "reason": bad}
+        if task == "forecasting":
+            from . import forecasting
+            return forecasting.run_trial(spec, ds, cand, tdir, t0, lambda t0_, info_: _cost(t0_, cpu0, info_))
         n_classes = len(ds.classes)
         fe = preprocess.front_end(cfg, spec["config"])
         do_q = q.get("mode", "none") != "none" and quantizable(cand)
@@ -170,9 +182,14 @@ def run_trial(spec: dict) -> dict:
         if do_q:
             oof["pred_int8"] = []
         info = {}
+        teacher = spec.get("teacher")              # X1: {candidate, config, alpha, temperature}
+        tcand = registry.get(teacher["candidate"]) if teacher else None
+        folds, seeds = spec["folds"], spec["seeds"]
+        if spec.get("probe"):                      # X3 freeze-thaw probe: fold 0, first seed, a few epochs
+            folds, seeds = folds[:1], seeds[:1]
         mlog = open(tdir / "metrics.jsonl", "w")
-        for seed in spec["seeds"]:
-            for fi, (tr, va) in enumerate(spec["folds"]):
+        for seed in seeds:
+            for fi, (tr, va) in enumerate(folds):
                 ex_tr = preprocess.build(ds, np.asarray(tr), cfg, spec["config"])
                 ex_va = preprocess.build(ds, np.asarray(va), cfg, spec["config"])
                 if len(ex_tr) < 2 or len(ex_va) < 1:
@@ -194,6 +211,23 @@ def run_trial(spec: dict) -> dict:
                           "max_seconds": spec["budget"].get("trial_seconds", 1800) / max(1, len(spec["folds"]) * len(spec["seeds"])),
                           "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" else 0}
                 first = fi == 0 and seed == spec["seeds"][0]
+                if first and spec.get("probe"):
+                    budget["save_resume"] = str(tdir / "resume.pt")
+                if first and spec.get("resume_from"):
+                    budget["resume"] = str(Path(spec["resume_from"]) / "resume.pt")
+                ytr = ex_tr.y
+                if tcand is not None:                  # teacher fitted on this fold's training part only
+                    tcfg = {**teacher["config"], **{k: spec["config"][k] for k in ("window", "decimate", "bands")
+                                                    if k in spec["config"]}}
+                    tpipe = preprocess.Pipeline(view_of(tcand, ds.kind), fe["bands"]).fit(ex_tr)
+                    tad = make_adapter(tcand, ds, cfg)
+                    tad.fit((tpipe.transform(ex_tr), ex_tr.y), (tpipe.transform(ex_va), ex_va.y), tcfg,
+                            {**budget, "save_resume": None, "resume": None, "qat_epochs": 0}, None)
+                    tpred = tad.predict(tpipe.transform(ex_tr), output_kind="auto")
+                    if ds.classification:
+                        budget.update(soft_targets=tpred, kd_alpha=teacher["alpha"], kd_temperature=teacher["temperature"])
+                    else:                              # regression: blended targets, any student adapter
+                        ytr = (1 - teacher["alpha"]) * np.asarray(ex_tr.y, np.float64) + teacher["alpha"] * tpred
 
                 def cb(step, fidelity, value=None):
                     hb.write_text(json.dumps({"t": time.time(), "fold": fi, "step": step}))
@@ -208,7 +242,7 @@ def run_trial(spec: dict) -> dict:
                             if float(value) > allv[keep - 1]:
                                 raise Pruned(f"ASHA rung {step} epochs: validation loss {value:.4g} not in the top "
                                              f"1/{asha['eta']} of {len(allv)}")
-                info = ad.fit((Xtr, ex_tr.y), (Xva, ex_va.y) if not is_anom else (Xva[np.asarray(ex_va.y) == 0], None),
+                info = ad.fit((Xtr, ytr), (Xva, ex_va.y) if not is_anom else (Xva[np.asarray(ex_va.y) == 0], None),
                               spec["config"], budget, cb)
                 pred = ad.predict(Xva, output_kind="auto")
                 pred_q = None
@@ -284,10 +318,11 @@ def run_trial(spec: dict) -> dict:
                 "primary_int8": p_int8, "metric_basis": "int8 (simulated PTQ" + (" + QAT)" if q.get("mode") == "qat" else ")")
                 if use_int8 else "float",
                 "first_fold": fold_rows[0][primary], "metrics": agg, "per_group": pg,
-                "worst_group": M.worst_group(pg, primary, lower) if pg else None, "folds": len(spec["folds"]),
+                "worst_group": M.worst_group(pg, primary, lower) if pg else None, "folds": len(folds),
                 "seeds": spec["seeds"], "n_examples": len(oof["id"]), "fit": info, "rungs": rung_values,
                 "best_epoch": int(np.median(best_epochs)) if best_epochs else None,
-                "front_end": fe, "cost": _cost(t0, cpu0, info)}
+                "front_end": fe, "cost": _cost(t0, cpu0, info), "curve": (fold_rows[0]["fit"] or {}).get("curve"),
+                "probe": bool(spec.get("probe")), "teacher": teacher}
     except Pruned as e:
         return {"status": "PRUNED", "reason": str(e), "rungs": rung_values}
     except Exception as e:                       # noqa: BLE001 - every failure is recorded with its reason

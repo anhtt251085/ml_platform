@@ -73,8 +73,8 @@ def _cfg(path, **kw):
 # ---- A0 -----------------------------------------------------------------------------------------------------------
 def test_invalid_configs_are_rejected_with_every_problem():
     with pytest.raises(C.ConfigError) as e:
-        C.validate({"schema_version": 2, "study": "bad name!", "task": "forecasting", "data": {},
-                    "protocol": {"split": "kfold", "inner_folds": 1}, "selection": {"ensemble": True, "final_test": "open"},
+        C.validate({"schema_version": 2, "study": "bad name!", "task": "image_classification", "data": {},
+                    "protocol": {"split": "kfold", "inner_folds": 1}, "selection": {"ensemble": "yes", "final_test": "open"},
                     "search": {"scheduler": "bohb"}, "constraints": {"max_speed": 3}})
     msg = " ".join(e.value.problems)
     for part in ("schema_version", "study:", "ongoing feature", "data.path", "inner_folds", "ensemble",
@@ -172,7 +172,8 @@ def test_windows_are_built_inside_entities_after_the_split(tmp_path):
 def test_adapter_contract_or_explicitly_blocked(tmp_path, cid):
     cand = registry.get(cid)
     if cand.available():
-        assert cand.info()["status"] == "blocked" and "install" in cand.info()["reason"]
+        assert cand.info()["status"] == "blocked" and ("install" in cand.info()["reason"]
+                                                       or "licence" in cand.info()["reason"])
         return
     from sai_automl.trial import make_adapter
     seq = cand.input_kind == "sequence_raw"
@@ -294,8 +295,9 @@ def test_capabilities_list_supported_blocked_and_ongoing():
     cap = registry.capabilities()
     st = {c["id"]: c["status"] for c in cap["candidates"]}
     assert st["dummy"] == "supported" and st["linear"] == "supported"
-    assert {o["id"] for o in cap["ongoing"]} >= {"tabpfn", "deepar", "patchcore_padim"}
+    assert {o["id"] for o in cap["ongoing"]} >= {"patchcore_padim", "late_fusion"}
     assert next(c for c in cap["candidates"] if c["id"] == "random_forest")["deploy"]["sai"] is None
     assert next(c for c in cap["candidates"] if c["id"] == "gru")["deploy"]["sai"] == "xmodels"
+    assert st["tabpfn"] in ("supported", "blocked") and st["chronos_bolt"] in ("supported", "blocked")
     with pytest.raises(KeyError, match="ongoing"):
-        registry.get("tabpfn")
+        registry.get("patchcore_padim")

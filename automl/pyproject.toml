@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sai-automl"
-version = "0.2.0"
-description = "AutoML research engine (local-first, reproducible, leakage-safe) used by the SAI Platform"
+version = "0.3.0"
+description = "AutoML research engine: local-first, reproducible, leakage-safe, target-agnostic (the SAI Platform is one host)"
 license = {text = "Proprietary - TLA Lab. All rights reserved."}
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.26", "PyYAML>=6"]
@@ -16,7 +16,13 @@ deep = ["torch>=2.2", "onnx>=1.15", "onnxruntime>=1.17"]
 search = ["optuna>=3.6"]
 boosting = ["xgboost>=2", "lightgbm>=4", "catboost>=1.2"]
 io = ["pyarrow>=14", "h5py>=3.10"]
-all = ["scikit-learn>=1.4", "torch>=2.2", "onnx>=1.15", "onnxruntime>=1.17", "optuna>=3.6"]
+forecast = ["statsmodels>=0.14"]
+foundation = ["tabpfn>=2", "chronos-forecasting>=2"]
+bench = ["flaml[automl]>=2"]
+all = ["scikit-learn>=1.4", "torch>=2.2", "onnx>=1.15", "onnxruntime>=1.17", "optuna>=3.6", "statsmodels>=0.14"]
+
+[project.entry-points."sai_automl.plugins"]
+# third-party packages register models / profilers here: name = "pkg.module:register"
 
 [project.scripts]
 automl = "sai_automl.cli:main"
