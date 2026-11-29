@@ -35,7 +35,42 @@ def front_end(cfg: dict, trial_cfg: dict | None = None) -> dict:
     d = cfg.get("data") or {}
     W = int(tc.get("window") or d.get("window") or 64)
     align = max([W] + [int(x) for x in sfe.get("window") or []] + [int(d.get("window") or W)])
-    return {"window": W, "align": align, "decimate": int(tc.get("decimate") or 1), "bands": int(tc.get("bands") or 4)}
+    out = {"window": W, "align": align, "decimate": int(tc.get("decimate") or 1), "bands": int(tc.get("bands") or 4)}
+    if sfe.get("stft_nfft"):                    # spectrogram front end for 2-D models on 1-D signals
+        out["stft"] = {"n_fft": int(tc.get("stft_nfft") or sfe["stft_nfft"][0]),
+                       "bands": int(tc.get("stft_bands") or (sfe.get("stft_bands") or [16])[0])}
+    return out
+
+
+def band_edges(nb: int, bands: int) -> np.ndarray:
+    """Exactly min(bands, nb) non-empty, log-spaced frequency bands over nb bins (narrow bands at low frequency)."""
+    B = min(int(bands), nb)
+    e = np.round(np.geomspace(1, nb + 1, B + 1)).astype(int) - 1
+    e[0] = 0
+    for i in range(1, B + 1):                 # at least one bin per band, then keep the top edge at nb
+        e[i] = max(e[i], e[i - 1] + 1)
+    for i in range(B, 0, -1):
+        e[i] = min(e[i], nb - (B - i))
+    e[-1] = nb
+    return e
+
+
+def spectrogram(X: np.ndarray, n_fft: int, bands: int) -> np.ndarray:
+    """Windows [N, C, T] -> log band spectrogram [N, C, bands, frames]: Hann-windowed STFT (hop n_fft / 2), magnitude
+    pooled into `bands` log-spaced frequency bands, log1p. Raises when the window is shorter than n_fft."""
+    X = np.asarray(X, np.float64)
+    N, C, T = X.shape
+    hop = max(1, n_fft // 2)
+    if T < n_fft:
+        raise ValueError(f"window of {T} samples is shorter than the STFT size {n_fft}")
+    frames = 1 + (T - n_fft) // hop
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(frames)[:, None]
+    seg = X[:, :, idx] * np.hanning(n_fft)                   # [N, C, frames, n_fft]
+    mag = np.abs(np.fft.rfft(seg, axis=-1))                  # [N, C, frames, n_fft/2+1]
+    nb = mag.shape[-1]
+    edges = band_edges(nb, bands)
+    pooled = np.stack([mag[..., a:b].mean(-1) for a, b in zip(edges[:-1], edges[1:])], -1)
+    return np.log1p(pooled).transpose(0, 1, 3, 2).astype(np.float32)     # [N, C, bands, frames]
 
 
 def _decimate(X: np.ndarray, d: int) -> np.ndarray:
@@ -145,10 +180,17 @@ class Pipeline:
     """fit(train examples) -> state; transform(examples) -> model input. `view` = 'table' (classical models: the
     tabular matrix, or window features for sequences) or 'sequence' (deep sequence models: [N, C, T])."""
 
-    def __init__(self, view: str, bands: int = 4):
+    def __init__(self, view: str, bands: int = 4, stft: dict | None = None):
         self.view = view
         self.bands = int(bands)
-        self.state: dict = {}
+        self.state: dict = {"stft": stft} if stft else {}
+
+    def _frames(self, X: np.ndarray) -> np.ndarray:
+        """Image view on 1-D windows: the spectrogram front end (settings kept in the pipeline state)."""
+        st = self.state.get("stft")
+        if X.ndim == 3 and st:
+            return spectrogram(X, st["n_fft"], st["bands"])
+        return X
 
     def _table(self, ex: Examples) -> np.ndarray:
         if ex.X.ndim == 4:
@@ -157,10 +199,12 @@ class Pipeline:
 
     def fit(self, ex: Examples) -> "Pipeline":
         if self.view == "image":
-            if ex.X.ndim != 4:
-                raise ValueError("image models need [N, C, H, W] examples")
-            m, s = ex.X.mean(axis=(0, 2, 3)), ex.X.std(axis=(0, 2, 3))
-            self.state = {"mean": m.tolist(), "std": np.where(s < 1e-8, 1.0, s).tolist()}
+            F = self._frames(ex.X)
+            if F.ndim != 4:
+                raise ValueError("image models need [N, C, H, W] examples (or 1-D windows with a spectrogram front end)")
+            m, s = F.mean(axis=(0, 2, 3)), F.std(axis=(0, 2, 3))
+            self.state = {**({"stft": self.state["stft"]} if self.state.get("stft") else {}),
+                          "mean": m.tolist(), "std": np.where(s < 1e-8, 1.0, s).tolist()}
             return self
         if self.view == "sequence":
             if ex.X.ndim != 3:
@@ -187,7 +231,7 @@ class Pipeline:
         if self.view == "image":
             m = np.asarray(st["mean"], np.float32)[None, :, None, None]
             s = np.asarray(st["std"], np.float32)[None, :, None, None]
-            return ((ex.X - m) / s).astype(np.float32)
+            return ((self._frames(ex.X) - m) / s).astype(np.float32)
         if self.view == "sequence":
             m = np.asarray(st["mean"], np.float32)[None, :, None]
             s = np.asarray(st["std"], np.float32)[None, :, None]

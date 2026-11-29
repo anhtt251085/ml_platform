@@ -280,7 +280,9 @@ class Study:
             except KeyError as e:
                 skip.append((cid, str(e).strip("'\"")))
                 continue
-            why = registry.compatible(c, self.cfg["task"], kind, self.cfg["deployment"].get("deployable_only"),
+            stft_on = bool((self.cfg["search"].get("front_end") or {}).get("stft_nfft"))
+            k_ = "image" if (c.input_kind == "image_raw" and kind == "sequence" and stft_on) else kind
+            why = registry.compatible(c, self.cfg["task"], k_, self.cfg["deployment"].get("deployable_only"),
                                       prof, self.input_spec())
             (skip.append((c.id, why)) if why else run.append(c))
         return run, skip
@@ -297,6 +299,10 @@ class Study:
             extra.append(Cat("decimate", sorted(set(fe["decimate"])), default=min(fe["decimate"])))
         if (self.cfg.get("augment") or {}).get("search"):
             extra.append(Cat("augment", [0, 1], default=0))
+        if fe.get("stft_nfft") and c.input_kind == "image_raw" and self._kind() != "image":
+            extra.append(Cat("stft_nfft", sorted(set(fe["stft_nfft"])), default=sorted(set(fe["stft_nfft"]))[0]))
+            sb = sorted(set(fe.get("stft_bands") or [16]))
+            extra.append(Cat("stft_bands", sb, default=sb[0]))
         if fe.get("bands") and view_of(c, self._kind()) == "table" and self._kind() != "tabular":
             extra.append(Cat("bands", sorted(set(fe["bands"])), default=4 if 4 in fe["bands"] else fe["bands"][0]))
         return Space(list(c.space.params) + extra, c.space.forbidden, c.space.version)
@@ -320,6 +326,11 @@ class Study:
         if not name:
             return None
         spec = self.input_spec(cfg)
+        st_ = preprocess.front_end(self.cfg, cfg).get("stft")
+        if st_ and registry.get(cid).input_kind == "image_raw" and spec.get("window"):
+            hop = max(1, st_["n_fft"] // 2)
+            spec = {**spec, "kind": "image", "height": min(st_["bands"], st_["n_fft"] // 2 + 1),
+                    "width": 1 + (int(spec["window"]) - st_["n_fft"]) // hop, "front_end": "spectrogram (not profiled)"}
         key = json.dumps([cid, cfg, spec], sort_keys=True, default=str)
         cache_f = self.dir / "profile_cache.json"
         cache = json.loads(cache_f.read_text()) if cache_f.exists() else {}
@@ -942,7 +953,8 @@ class Study:
             out["raw_window"], out["decimate"] = W, int(cfg.get("decimate") or 1)
             out["window"] = W // out["decimate"]
         if meta["task"] == "anomaly_detection":
-            out["n_out"] = (out.get("channels") or len(meta["features"])) * (out.get("window") or 1)
+            out["n_out"] = (out.get("channels") or len(meta["features"])) * (
+                out["height"] * out["width"] if out.get("height") else (out.get("window") or 1))
             out["autoencoder"] = True
         if meta["kind"] == "series":
             from .forecasting import settings
@@ -1129,7 +1141,7 @@ class Study:
                 shutil.rmtree(fdir)
             ad, pipe, info, meta, recipe = self._refit(cand, pick["config"], t, ds, ex, fe, fdir, teacher)
         else:
-            pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex)
+            pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"], fe.get("stft")).fit(ex)
             ad, recipe = make_adapter(cand, ds, self.cfg), {}
         if anom:
             recipe["fit_on"] = "all development rows (normal only; held-out normals set the threshold)"
@@ -1158,7 +1170,7 @@ class Study:
         from .trial import augmented, augmenting
         if augmenting(self.cfg, config) and self.cfg["task"] != "anomaly_detection":
             ex = augmented(ex, self.cfg, int(self.cfg["protocol"]["seeds"][0]))
-        pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex)
+        pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"], fe.get("stft")).fit(ex)
         ad = make_adapter(cand, ds, self.cfg)
         seed = int(self.cfg["protocol"]["seeds"][0])
         epochs = t["result"].get("best_epoch") or EPOCHS.get(self.cfg["search"]["preset"], 30)
@@ -1175,7 +1187,7 @@ class Study:
             tc = registry.get(teacher["candidate"])
             tt = next((x for x in self.store.trials() if x["id"] == teacher.get("trial")), None)
             tcfg = {**teacher["config"], **{k: config[k] for k in ("window", "decimate", "bands") if k in config}}
-            tpipe = preprocess.Pipeline(view_of(tc, ds.kind), fe["bands"]).fit(ex)
+            tpipe = preprocess.Pipeline(view_of(tc, ds.kind), fe["bands"], fe.get("stft")).fit(ex)
             tad = make_adapter(tc, ds, self.cfg)
             tep = ((tt or {}).get("result") or {}).get("best_epoch") or epochs
             tad.fit((tpipe.transform(ex), ex.y), None, tcfg, {"seed": seed, "epochs": tep, "patience": 10 ** 6,

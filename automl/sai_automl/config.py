@@ -14,9 +14,9 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 TASKS = ("tabular_classification", "tabular_regression", "sequence_classification", "sequence_regression",
-         "forecasting", "anomaly_detection", "image_classification")
+         "forecasting", "anomaly_detection", "image_classification", "image_regression")
 P0_TASKS = ("tabular_classification", "tabular_regression", "sequence_classification", "sequence_regression",
-            "anomaly_detection", "forecasting", "image_classification")
+            "anomaly_detection", "forecasting", "image_classification", "image_regression")
 SPLITS = ("auto", "kfold", "stratified_kfold", "group_kfold", "leave_group_out", "rolling_origin")
 TESTS = ("holdout", "group_holdout", "later_interval", "manifest")
 SAMPLERS = ("random", "tpe", "defaults", "evolution")
@@ -202,7 +202,7 @@ def validate(raw: dict) -> dict:
     if s["mo_sampler"] not in ("tpe", "nsga2"):
         p.append("search.mo_sampler: tpe or nsga2")
     fe = s.setdefault("front_end", {})
-    for k in ("window", "decimate", "bands"):
+    for k in ("window", "decimate", "bands", "stft_nfft", "stft_bands"):
         v = fe.get(k)
         if v is not None and (not isinstance(v, list) or not v or not all(isinstance(x, int) and x >= 1 for x in v)):
             p.append(f"search.front_end.{k} must be a list of positive integers")

@@ -173,3 +173,121 @@ def openml(did: int) -> dict:
     return {"columns": out, "target": target, "task": task,
             "source": {"archive": "OpenML", "id": int(did), "name": d.get("name"), "version": d.get("version"),
                        "sha256": sha, "licence": d.get("licence"), "rows": len(out[target])}}
+
+
+# ---- RUL, anomaly and forecasting suites (round 6) -----------------------------------------------------------------
+CMAPSS_URL = "https://phm-datasets.s3.amazonaws.com/NASA/6.+Turbofan+Engine+Degradation+Simulation+Data+Set.zip"
+NAB_DATA = "https://raw.githubusercontent.com/numenta/NAB/master/data/{key}"
+NAB_LABELS = "https://raw.githubusercontent.com/numenta/NAB/master/labels/combined_windows.json"
+M4_URL = "https://raw.githubusercontent.com/Mcompetitions/M4-methods/master/Dataset/{part}/{freq}-{part_l}.csv"
+M4_SPEC = {"Monthly": (18, 12), "Quarterly": (8, 4), "Yearly": (6, None), "Weekly": (13, None)}
+RUL_CAP = 125                      # the usual piecewise-linear RUL target for C-MAPSS
+
+
+def cmapss(fd: str = "FD001") -> dict:
+    """NASA C-MAPSS turbofan run-to-failure. Official split: train engines -> development, test engines (truncated
+    trajectories) -> sealed test; test RUL = the official RUL_FDxxx value + cycles remaining to the truncation point.
+    Targets capped at 125 cycles. The official score uses each test engine's last cycle (bench reports it too)."""
+    if fd not in ("FD001", "FD002", "FD003", "FD004"):
+        raise ValueError("C-MAPSS subsets: FD001..FD004")
+    raw, sha = fetch(CMAPSS_URL)
+    outer = zipfile.ZipFile(io.BytesIO(raw))
+    inner = zipfile.ZipFile(io.BytesIO(outer.read([n for n in outer.namelist() if n.endswith("CMAPSSData.zip")][0])))
+    read = lambda n: np.loadtxt(io.StringIO(inner.read(n).decode()))                      # noqa: E731
+    tr, te = read(f"train_{fd}.txt"), read(f"test_{fd}.txt")
+    true_rul = np.loadtxt(io.StringIO(inner.read(f"RUL_{fd}.txt").decode()))
+    names = ["setting1", "setting2", "setting3"] + [f"s{i}" for i in range(1, 22)]
+    cols = {"unit": [], "cycle": [], "rul": [], **{n: [] for n in names}}
+    manifest = {}
+    for part, arr in (("tr", tr), ("te", te)):
+        for u in np.unique(arr[:, 0]).astype(int):
+            r = arr[arr[:, 0] == u]
+            last = r[:, 1].max()
+            rul = last - r[:, 1] + (true_rul[u - 1] if part == "te" else 0)
+            uid = f"{part}{u}"
+            manifest[uid] = "dev" if part == "tr" else "test"
+            cols["unit"] += [uid] * len(r)
+            cols["cycle"] += r[:, 1].tolist()
+            cols["rul"] += np.minimum(rul, RUL_CAP).tolist()
+            for j, n in enumerate(names):
+                cols[n] += r[:, 2 + j].tolist()
+    out = {k: (np.array(v, dtype=object) if k == "unit" else np.array(v, np.float64)) for k, v in cols.items()}
+    return {"columns": out, "manifest": manifest, "task": "sequence_regression",
+            "data": {"target": "rul", "entity": "unit", "time": "cycle", "features": names, "window": 30, "hop": 5},
+            "source": {"archive": "NASA C-MAPSS (PHM data repository)", "name": fd, "sha256": sha,
+                       "split": f"official: {len(np.unique(tr[:, 0]))} train / {len(np.unique(te[:, 0]))} test engines",
+                       "target": f"RUL capped at {RUL_CAP}", "licence": "NASA open data (cite Saxena et al., 2008)"}}
+
+
+def nab(keys: list) -> dict:
+    """Numenta Anomaly Benchmark series with their labelled anomaly windows (a row inside a window is 'anomaly').
+    Each series' later part is the sealed test (protocol later_interval on the per-series step index)."""
+    import datetime as _dt
+    labels = json.loads(fetch(NAB_LABELS)[0])
+    cols = {"series": [], "t": [], "value": [], "state": []}
+    shas = {}
+    for key in keys:
+        if key not in labels:
+            raise ValueError(f"NAB has no labelled series {key}")
+        raw, shas[key] = fetch(NAB_DATA.format(key=key))
+        lines = raw.decode().strip().splitlines()[1:]
+        p = lambda s: _dt.datetime.fromisoformat(s.strip()[:19])                   # noqa: E731
+        wins = [(p(a), p(b)) for a, b in labels[key]]
+        for i, line in enumerate(lines):
+            ts, v = line.split(",")[:2]
+            when = p(ts)
+            cols["series"].append(key.split("/")[-1].removesuffix(".csv"))
+            cols["t"].append(float(i))
+            cols["value"].append(float(v))
+            cols["state"].append("anomaly" if any(a <= when <= b for a, b in wins) else "normal")
+    out = {"series": np.array(cols["series"], dtype=object), "t": np.array(cols["t"]),
+           "value": np.array(cols["value"]), "state": np.array(cols["state"], dtype=object)}
+    return {"columns": out, "task": "anomaly_detection",
+            "data": {"target": "state", "entity": "series", "time": "t", "features": ["value"], "window": 32, "hop": 4},
+            "protocol": {"test": "later_interval", "test_fraction": 0.4},
+            "source": {"archive": "Numenta Anomaly Benchmark", "name": ",".join(keys), "sha256": shas,
+                       "split": "later 40% of each series' steps", "licence": "AGPL-3.0 (NAB repository)",
+                       "note": "event metrics, not the NAB score"}}
+
+
+def m4(freq: str = "Monthly", n_series: int = 50, min_length: int = 100) -> dict:
+    """M4 competition series (first n with at least min_length training points); the official test horizon is
+    appended and becomes the sealed test (forecast.test_windows 1, horizon = the official horizon)."""
+    if freq not in M4_SPEC:
+        raise ValueError(f"M4 frequencies: {', '.join(M4_SPEC)}")
+    H, season = M4_SPEC[freq]
+    tr_raw, sha_tr = fetch(M4_URL.format(part="Train", freq=freq, part_l="train"))
+    te_raw, sha_te = fetch(M4_URL.format(part="Test", freq=freq, part_l="test"))
+    import csv
+    test = {r[0]: [float(v) for v in r[1:] if v] for r in csv.reader(io.StringIO(te_raw.decode())) if r and r[0] != "V1"}
+    cols = {"series": [], "t": [], "y": []}
+    n = 0
+    for r in csv.reader(io.StringIO(tr_raw.decode())):
+        if not r or r[0] == "V1":
+            continue
+        y = [float(v) for v in r[1:] if v]
+        if len(y) < min_length or r[0] not in test:
+            continue
+        full = y + test[r[0]][:H]
+        cols["series"] += [r[0]] * len(full)
+        cols["t"] += list(map(float, range(len(full))))
+        cols["y"] += full
+        n += 1
+        if n >= n_series:
+            break
+    out = {"series": np.array(cols["series"], dtype=object), "t": np.array(cols["t"]), "y": np.array(cols["y"])}
+    return {"columns": out, "task": "forecasting",
+            "data": {"target": "y", "entity": "series", "time": "t"},
+            "forecast": {"horizon": H, "season": season, "context": max(2 * H, 36), "test_windows": 1},
+            "source": {"archive": "M4 competition", "name": f"{freq} (first {n} series, >= {min_length} points)",
+                       "sha256": {"train": sha_tr, "test": sha_te}, "split": f"official test horizon {H}",
+                       "licence": "M4 competition data (cite Makridakis et al., 2020)"}}
+
+
+SUITES.update({
+    "rul-lite": [{"name": "C-MAPSS FD001", "cmapss": "FD001"}],
+    "anomaly-lite": [{"name": "NAB realKnownCause", "nab": ["realKnownCause/machine_temperature_system_failure.csv",
+                                                             "realKnownCause/ambient_temperature_system_failure.csv",
+                                                             "realKnownCause/cpu_utilization_asg_misconfiguration.csv"]}],
+    "forecast-lite": [{"name": "M4 Monthly (50)", "m4": "Monthly", "series": 50}],
+})

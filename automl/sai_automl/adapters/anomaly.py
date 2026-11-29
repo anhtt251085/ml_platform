@@ -23,6 +23,20 @@ import numpy as np
 from .base import Unsupported, file_hash, read_meta, write_meta
 
 
+def _patch_stats(X: np.ndarray, grid: int) -> np.ndarray:
+    """Frames [N, C, H, W] -> per grid cell: mean, std, max, mean gradient of each channel -> [N, grid*grid, 4C]."""
+    N, C, H, W = X.shape
+    gh, gw = min(grid, H), min(grid, W)
+    hb, wb = np.linspace(0, H, gh + 1).astype(int), np.linspace(0, W, gw + 1).astype(int)
+    cells = []
+    for i in range(gh):
+        for j in range(gw):
+            p = X[:, :, hb[i]:hb[i + 1], wb[j]:wb[j + 1]]
+            g = np.abs(np.diff(p, axis=2)).mean((2, 3)) if p.shape[2] > 1 else np.zeros((N, C))
+            cells.append(np.concatenate([p.mean((2, 3)), p.std((2, 3)), p.max((2, 3)), g], 1))
+    return np.stack(cells, 1)
+
+
 class ClassicalAnomaly:
     def __init__(self, family: str):
         self.family = family
@@ -33,6 +47,8 @@ class ClassicalAnomaly:
         if len(X) < 4:
             raise ValueError("fewer than 4 normal training examples")
         f = self.family
+        if f == "patch_gaussian" and X.ndim != 4:
+            raise Unsupported("patch_gaussian reads frames [N, C, H, W]")
         if f == "robust_z":
             med = np.median(X, 0)
             mad = np.median(np.abs(X - med), 0) * 1.4826
@@ -46,6 +62,18 @@ class ClassicalAnomaly:
             self.state = IsolationForest(n_estimators=config.get("n_estimators", 200),
                                          max_samples=config.get("max_samples", "auto"),
                                          random_state=int(budget.get("seed", 0)), n_jobs=int(budget.get("threads", 1))).fit(X)
+        elif f == "patch_gaussian":
+            P = _patch_stats(np.asarray(train[0], np.float64), int(config.get("grid", 4)))   # [N, cells, d]
+            mu = P.mean(0)
+            d = P.shape[2]
+            inv = []
+            for c in range(P.shape[1]):
+                Z = P[:, c] - mu[c]
+                cov = Z.T @ Z / max(1, len(Z) - 1)
+                shrink = float(config.get("shrinkage", 0.1))
+                cov = (1 - shrink) * cov + shrink * np.trace(cov) / d * np.eye(d) + 1e-6 * np.eye(d)
+                inv.append(np.linalg.inv(cov))
+            self.state = {"grid": int(config.get("grid", 4)), "mu": mu, "inv": np.stack(inv)}
         elif f == "one_class_svm":
             from sklearn.svm import OneClassSVM
             self.state = OneClassSVM(nu=config.get("nu", 0.05), gamma=config.get("gamma", "scale")).fit(X)
@@ -58,6 +86,9 @@ class ClassicalAnomaly:
     def score(self, X) -> np.ndarray:
         X = np.asarray(X, np.float64)
         f, s = self.family, self.state
+        if f == "patch_gaussian":                   # the most anomalous patch decides (localized defects)
+            Z = _patch_stats(X, s["grid"]) - s["mu"][None]
+            return np.einsum("ncd,cde,nce->nc", Z, s["inv"], Z).max(1)
         if f == "robust_z":
             return np.max(np.abs(X - s["med"]) / s["mad"], 1)
         if f == "pca":
@@ -120,6 +151,26 @@ def build_ae(c_in: int, T: int | None, cfg: dict):
         def forward(self, x):
             return self.dec(self.enc(x))
 
+    class ImgAE(nn.Module):
+        """Frames: conv k x k stride 2 x L -> flatten -> dense bottleneck -> dense C*H*W."""
+        def __init__(self):
+            super().__init__()
+            k = int(cfg.get("kernel", 3)) | 1
+            H, W = T
+            layers, c, h, w_ = [], c_in, H, W
+            for _ in range(L):
+                layers += [nn.Conv2d(c, w, k, stride=2, padding=k // 2), nn.ReLU()]
+                c, h, w_ = w, (h + 1) // 2, (w_ + 1) // 2
+            self.enc, self.flat = nn.Sequential(*layers), c * h * w_
+            self.bott = nn.Linear(self.flat, z)
+            self.dec = nn.Linear(z, c_in * H * W)
+
+        def forward(self, x):
+            h = torch.relu(self.bott(self.enc(x).flatten(1)))
+            return self.dec(h).view(x.shape[0], c_in, *T)
+
+    if isinstance(T, (list, tuple)):
+        return ImgAE()
     return SeqAE() if T else TabAE()
 
 
@@ -135,10 +186,11 @@ class AEAnomaly:
         torch.set_num_threads(int(budget.get("threads", 1)))
         X = np.asarray(train[0], np.float32)
         Xv = np.asarray(valid[0], np.float32) if valid is not None and len(valid[0]) else X[:0]
-        T = X.shape[2] if X.ndim == 3 else None
+        T = [int(X.shape[2]), int(X.shape[3])] if X.ndim == 4 else (X.shape[2] if X.ndim == 3 else None)
         c_in = X.shape[1]
-        if T and c_in * T > 4096:
-            raise Unsupported(f"window {c_in}x{T} too large for the dense decoder (max 4096 values)")
+        size = c_in * (T[0] * T[1] if isinstance(T, list) else (T or 1))
+        if T and size > 4096:
+            raise Unsupported(f"input of {size} values too large for the dense decoder (max 4096)")
         self.net = build_ae(c_in, T, config)
         self.meta = {"config": config, "c_in": c_in, "T": T}
         opt = torch.optim.AdamW(self.net.parameters(), lr=float(config.get("lr", 1e-3)),
@@ -210,7 +262,9 @@ class AEAnomaly:
 
     def export_onnx(self, path: Path) -> Path:
         import torch
-        shape = (1, self.meta["c_in"], self.meta["T"]) if self.meta["T"] else (1, self.meta["c_in"])
+        T = self.meta["T"]
+        shape = (1, self.meta["c_in"], *T) if isinstance(T, list) else \
+            ((1, self.meta["c_in"], T) if T else (1, self.meta["c_in"]))
         torch.onnx.export(self.net, torch.zeros(*shape), str(path), input_names=["x"], output_names=["y"],
                           dynamic_axes={"x": {0: "n"}, "y": {0: "n"}}, opset_version=17, dynamo=False)
         return Path(path)

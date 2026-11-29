@@ -85,7 +85,7 @@ def make_adapter(cand, ds, cfg):
 
 
 def view_of(cand, kind: str | None = None) -> str:
-    if cand.input_kind == "image_raw":
+    if cand.input_kind == "image_raw" or (cand.input_kind == "auto" and kind == "image"):
         return "image"
     if cand.input_kind == "sequence_raw" or (cand.input_kind == "auto" and kind and kind not in ("tabular", "image")):
         return "sequence"
@@ -230,7 +230,7 @@ def run_trial(spec: dict) -> dict:
                     ex_tr = _subset(ex_tr, fit_idx)
                 if augmenting(cfg, spec["config"]) and not is_anom:
                     ex_tr = augmented(ex_tr, cfg, int(seed) * 1000 + fi)
-                pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex_tr)
+                pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"], fe.get("stft")).fit(ex_tr)
                 Xtr, Xva = pipe.transform(ex_tr), pipe.transform(ex_va)
                 ad = make_adapter(cand, ds, cfg)
                 budget = {"seed": int(seed) * 1000 + fi, "threads": spec["budget"].get("threads", 1),
@@ -247,7 +247,7 @@ def run_trial(spec: dict) -> dict:
                 if tcand is not None:                  # teacher fitted on this fold's training part only
                     tcfg = {**teacher["config"], **{k: spec["config"][k] for k in ("window", "decimate", "bands")
                                                     if k in spec["config"]}}
-                    tpipe = preprocess.Pipeline(view_of(tcand, ds.kind), fe["bands"]).fit(ex_tr)
+                    tpipe = preprocess.Pipeline(view_of(tcand, ds.kind), fe["bands"], fe.get("stft")).fit(ex_tr)
                     tad = make_adapter(tcand, ds, cfg)
                     tad.fit((tpipe.transform(ex_tr), ex_tr.y), (tpipe.transform(ex_va), ex_va.y), tcfg,
                             {**budget, "save_resume": None, "resume": None, "qat_epochs": 0}, None)
