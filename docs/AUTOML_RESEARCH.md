@@ -1,0 +1,143 @@
+# AutoML engine: research on enhancements and new features (November 2026)
+
+Scope: what to add to `sai_automl` (see [`AUTOML_SPEC_v1.0.md`](AUTOML_SPEC_v1.0.md) and
+[`AUTOML_COMPATIBILITY.md`](AUTOML_COMPATIBILITY.md)) given the current research and tooling landscape, and
+given what makes *this* engine different: its winners must compile with SAI onto MCUs with kilobytes of RAM.
+Claims below come from the cited papers and release notes; most benchmark numbers are self-reported by their
+authors and are marked as such. Effort: S (days), M (1-3 weeks), L (a month or more).
+
+## 1. What the landscape says
+
+**Hardware-aware NAS for microcontrollers is active and moving to cheaper, hardware-in-the-loop searches.**
+Recent work targets ultra-low-power MCUs rather than high-end ones, runs the search in hours without a GPU
+[1], even on a 512 MB gateway so data never leaves the site [2], uses a static feasibility check before any
+training [3], separates peak SRAM from latency so subnets share one memory figure [4], and puts the front end
+(STFT / Mel parameters) into the search space with hardware in the loop [5]. MCUNet / TinyNAS remain the
+reference baselines [6]. *For us:* SAI already gives exact static RAM and linked flash in seconds, i.e. the
+"static feasibility check" others approximate. We use it only after the search (shortlist profiling).
+
+**Zero-cost proxies are unreliable on tiny models; INT8 is what toolchains deploy.** An MCU NAS paper reports
+that the rank correlation of zero-cost proxies with final accuracy degrades below ~100 KB architectures [3].
+A NeurIPS 2025 study finds INT4 / mixed precision attractive in simulation but INT8 the only practical
+deployment format today [7], consistent with a 2025 review [8]. *For us:* do not invest in zero-cost proxies or
+mixed precision; invest in short-training fidelities and INT8-aware evaluation (SAI is INT8).
+
+**Multi-fidelity HPO: freeze-thaw with learned curve extrapolation beats ASHA / Hyperband under tight budgets.**
+ifBO's FT-PFN extrapolates learning curves in one forward pass and is reported 10-100x faster than DPL / DyHPO
+with better predictions [9]; a NeurIPS 2025 cost-sensitive freeze-thaw method reports a better cost /
+performance trade-off than prior freeze-thaw and transfer-BO baselines [10]; a 2025 review catalogues the field
+[11]. *For us:* the engine has median pruning only; deep trials dominate wall time (the live study: one GRU trial
+took 340 s of a 15-minute budget).
+
+**Tabular foundation models now match tuned ensembles in one forward pass (self-reported).** TabPFN-2.5 reports
+beating tuned methods on TabArena-Lite (<=10k rows, <=500 features) and matching 4-hour tuned ensembles [12];
+TabICLv2 reports rank 2 behind AutoGluon 1.5 extreme on binary tasks [13]; TabPFN-3.5 reports first place on
+TabArena views [14]. AutoGluon 1.5 / 1.6 ship RealTabPFN-2.5, TabPFN-3, TabICLv2, TabDPT and Chronos-2 as
+regular candidates [15]. *For us:* none of these run on an MCU, but they are excellent baselines, label
+smoothers and *teachers* for small students.
+
+**Time-series foundation models lead forecasting benchmarks, rankings depend on the benchmark.** Chronos-2
+reports the top GIFT-Eval win rate (79.8%) ahead of TiRex, TimesFM-2.5 and Moirai 2.0 [16]; Moirai 2.0 reports
+rank 5 of 37 [17]; an independent 2026 benchmark puts Chronos-2 first overall, narrowly ahead of TiRex, with
+TimesFM-2.5 best on point MSE [18]; calibration of these models is studied separately [19]. *For us:* forecasting
+and anomaly are P0 gaps; foundation models are the strongest baselines and teachers, not deployables.
+
+**Conformal prediction for time series has matured into adaptive methods for non-exchangeable data** (residual
+reweighting, online coverage targeting), with a 2025 tutorial and a 2026 benchmark [20, 21]. *For us:* the
+platform already monitors drift; adaptive conformal intervals give a deployable, cheap uncertainty signal and
+principled anomaly thresholds.
+
+**Post-hoc ensembling has better options than greedy selection, including hardware-aware ones.** PSEO selects
+base models by quadratic programming (diversity vs performance) and tunes multi-layer stacking, best average
+rank of 16 methods on 80 datasets (self-reported) [22]; population-based and CMA-ES ensembling beat Caruana's
+greedy selection on AMLB datasets [23, 24]; a 2026 method adds hardware cost to ensemble selection [25].
+*For us:* SAI's multi-model plugin already runs several small models with one shared workspace, so a
+**hardware-aware ensemble of small SAI models is deployable**, which most AutoML systems cannot offer.
+
+**LLM agents for ML engineering are improving but are research-grade.** AIDE, AutoKaggle, MLE-STAR, ML-Agent,
+R&D-Agent are evaluated on MLE-bench and successors; reported scores are modest (e.g. 22.4% vs 16.9% overall on
+MLE-Live) and benchmarks raise contamination concerns [26-30]. *For us:* the spec rules out an autonomous agent
+in P0; an *assistive* agent that proposes search spaces and explains results, sandboxed from the test set, is
+reasonable later.
+
+## 2. Recommended roadmap
+
+Ranked by value for SAI customers per unit of effort. Each item lists the acceptance check that would let us
+mark it supported (spec rule: no "supported" without tests).
+
+### Now (next 1-2 releases)
+
+| # | Feature | Why (evidence) | Fit | Effort | Acceptance |
+|---|---|---|---|---|---|
+| N1 | **SAI-in-the-loop search**: run the SAI static estimate (seconds, random weights) for every sampled configuration *before* training; reject infeasible ones (SKIPPED: "over budget on md6605") and feed RAM / flash / latency to the search as constraints | static feasibility first [3], memory decoupled from latency [4]; our live study trained a 39 KB TCN for 5 minutes before finding it 10x over budget | uses the existing `DeploymentProfiler`; cache by architecture hash | M | a constrained study never trains an infeasible config; trials saved vs unconstrained run reported |
+| N2 | **Multi-objective Pareto selection** (accuracy x RAM x latency x energy) with NSGA-II / Optuna multi-objective, frontier in the UI; the leaderboard picks the declared point, never a hidden weighted sum | spec section 7; EdgeVolution [5] | Optuna already in; energy from the battery model / board measurements | M | frontier plot; feasible-first ordering kept; deterministic on a synthetic bi-objective |
+| N3 | **INT8-aware evaluation in trials**: score shortlist candidates on their quantized (QDQ, the platform's exporter) model, optionally QAT; selection on INT8 metrics for SAI-deployable families | INT8 is the deployable format [7, 8]; the platform already reports float / INT8 / bit-exact gaps | reuse `qexport`; bit-exact SAI host run for the frozen model only | M | INT8 metric per shortlist trial; frozen model's INT8 = bit-exact within tolerance |
+| N4 | **Asynchronous successive halving** (one pruning owner) for deep candidates, epochs as fidelity, rung comparisons on equal folds | spec section 7; base for freeze-thaw later [9-11] | replaces median pruning; works with the subprocess executor | S-M | pruned trials never on the leaderboard; synthetic curves prune the right ones |
+| N5 | **Front end / window in the search space**: window length, hop, decimation, band-energy / MFCC parameters searched jointly, with windows still cut after the split | front-end parameters in HW-NAS [5]; our what-if sliders already estimate the cost | conditional space; cohort-comparable evaluation by entity | M | same target cohort across window choices (spec section 7), leakage tests still green |
+| N6 | **Anomaly detection task (P0 gap)**: robust z / MAD, PCA, Isolation Forest (baselines) and the reconstruction autoencoder (SAI-deployable), event metrics (precision / recall, false alarms per hour, detection delay), normal-only fitting | spec sections 4 and 9; TSB-AD [spec R11]; the platform's anomaly model types | AE maps to existing archspec autoencoders | M | event-metric tests with a synthetic fault fixture; no point-adjust inflation |
+| N7 | **Calibration + adaptive conformal intervals / thresholds** on out-of-fold predictions; exported as constants into the package (threshold, interval width) | [19-21]; spec section 9 | cheap on the MCU (one comparison); ties into drift monitoring | S-M | coverage tests on exchangeable and drifting synthetic data |
+
+### Next (quarter)
+
+| # | Feature | Why | Fit | Effort |
+|---|---|---|---|---|
+| X1 | **Teacher -> student distillation**: train a large teacher (TabPFN-2.5 / TabICLv2 for tabular, Chronos-2 / TiRex for series, or the best ensemble) and distil into SAI-deployable students (CNN / TCN / GRU) inside the search | foundation models beat tuned ensembles but cannot run on an MCU [12-18] | the student is the deployable; teacher licence and weight hashes recorded (spec section 2) | M-L |
+| X2 | **Hardware-aware ensembles deployable with sai-multimodel**: post-hoc ensemble selection (PSEO-style or population-based) constrained by the *combined* SAI workspace / flash of the multi-model build | [22-25]; the platform's multi-model page already builds shared-workspace bundles | turns the spec's "disable ensemble when not deployable" into "ensemble when it fits" | M |
+| X3 | **Freeze-thaw multi-fidelity (ifBO / cost-aware)** for deep candidates | [9, 10] | pause / resume needs per-epoch checkpoints in trials | M |
+| X4 | **Foundation-model baselines** as candidates (research only, not deployable): TabPFN / TabICL / TabDPT, Chronos-2 / TimesFM / TiRex / Moirai, zero-shot and fine-tuned evaluated separately, pretraining-overlap marked unknown | [12-18]; spec section 4 rules | isolated environment, licence check at registration | M |
+| X5 | **Forecasting task (P0 gap)**: naive / seasonal naive, ETS / ARIMA, lagged trees, direct / recursive deep models, rolling-origin backtests, MASE / sMAPE / pinball / coverage | spec sections 4 and 9 | SAI-deployable when the forecaster is a small CNN / GRU | L |
+| X6 | **Meta-learned warm start**: a portfolio of configurations that won on past studies (per task, size, channels, board), tried first; the platform accumulates this metadata from every project and study | zero-shot AutoML / portfolio work; AutoGluon presets [15] | per-organisation privacy: portfolios learned from configs and scores only, never data | M |
+| X7 | **Public benchmark suites (gate A2)**: TabArena-lite, UCR / UEA subsets, TSB-AD, N-CMAPSS with explicit manifests, run against AutoGluon / FLAML adapters at matched budgets | spec section 13 | extends the existing MLPerf Tiny corpus job | M |
+
+### Later / watch
+
+| # | Feature | Notes |
+|---|---|---|
+| L1 | **Discrete NAS over SAI-compatible operators** (regularized evolution with SAI static cost; train-short fidelity rather than zero-cost proxies) | [1-5]; zero-cost proxies degrade on <100 KB models [3] |
+| L2 | **Search on the customer's site**: the VPC worker runs trials (not just data access), so data never leaves; small-RAM search as in [2] | extends the existing VPC worker protocol |
+| L3 | **Assistive LLM agent**: proposes search spaces, feature ideas and explanations; never sees the sealed test, every suggestion becomes an ordinary validated config | [26-30]; spec forbids an autonomous agent in P0 |
+| L4 | **Data-centric loop**: label-error detection on out-of-fold predictions feeding the labelling tool; active learning to pick which recordings to label next | ties to recordings and live capture |
+| L5 | **Robustness suite**: missing sensor, noise, gain drift, unseen machine / operating condition, physics-based perturbations (the platform's physics module) | spec section 9 shift tests |
+| L6 | **Mixed precision / INT4** | not worth it until SAI supports it; INT8 is the practical format today [7, 8] |
+
+## 3. What this means for the product
+
+The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines
+[15]. It is **AutoML whose search space, objectives and winners are defined by what SAI can compile, with exact
+memory numbers during the search instead of after it**, plus things only we can deploy: INT8 bit-exact selection,
+shared-workspace ensembles on one MCU, and foundation-model knowledge distilled into kilobyte students.
+Suggested order: N1 -> N3 -> N2 -> N4 (search efficiency and correctness against SAI), then N6 / N7 (closing the
+anomaly gap with deployable thresholds), then X1 / X2 (the two features competitors cannot match).
+
+## Sources
+
+1. [Affordable HW-NAS for ultra-low-power platforms (arXiv 2606.16290)](https://arxiv.org/abs/2606.16290)
+2. [HW-NAS on embedded devices under 512 MB RAM (arXiv 2606.14824)](https://arxiv.org/abs/2606.14824)
+3. [ENAS: efficient HW-NAS for TinyML on MCUs (arXiv 2609.30272)](https://arxiv.org/abs/2609.30272)
+4. [MCUFlowNet: HW-NAS for optical flow on MCUs (arXiv 2611.08147)](https://arxiv.org/abs/2611.08147v1)
+5. [EdgeVolution: multi-objective NAS and deployment on MCUs (Communications Engineering, 2026)](https://www.nature.com/articles/s44172-026-00708-2)
+6. [MCUNet: Tiny Deep Learning on IoT Devices (arXiv 2007.10319)](https://arxiv.org/pdf/2007.10319)
+7. [Bridging AI quantization and edge deployment: INT4 and INT8 (NeurIPS 2025)](https://neurips.cc/virtual/2025/132986)
+8. [Quantized neural networks for microcontrollers: a review (arXiv 2508.15008)](https://arxiv.org/html/2508.15008v1)
+9. [In-context freeze-thaw BO (ifBO, arXiv 2404.16795)](https://arxiv.org/pdf/2404.16795)
+10. [Cost-sensitive freeze-thaw BO (NeurIPS 2025)](https://papers.nips.cc/paper_files/paper/2025/file/f7b75ff5fa544897ed71217de2aad865-Paper-Conference.pdf)
+11. [Review of multi-fidelity HPO (ScienceDirect, 2025)](https://www.sciencedirect.com/science/article/pii/S2405959525000244)
+12. [TabPFN-2.5 (arXiv 2511.08667)](https://arxiv.org/html/2511.08667v2)
+13. [TabICLv2 (arXiv 2602.11139)](https://arxiv.org/pdf/2602.11139)
+14. [TabPFN-3.5 technical report (arXiv 2609.17895)](https://arxiv.org/pdf/2609.17895)
+15. [AutoGluon 1.5.0 release notes](https://auto.gluon.ai/stable/whats_new/v1.5.0.html) and [1.6.0](https://auto.gluon.ai/dev/whats_new/v1.6.0.html)
+16. [Chronos-2 (arXiv 2510.15821)](https://arxiv.org/pdf/2510.15821)
+17. [Moirai 2.0 (arXiv 2511.11698)](https://arxiv.org/pdf/2511.11698)
+18. [LiveHouse-TS living benchmark (arXiv 2608.17299)](https://arxiv.org/pdf/2608.17299)
+19. [Are time-series foundation models well calibrated? (arXiv 2510.16060)](https://arxiv.org/pdf/2510.16060)
+20. [A gentle introduction to conformal time-series forecasting (arXiv 2511.13608)](https://arxiv.org/html/2511.13608v1)
+21. [Conformal prediction for time-series forecasting: methods and benchmark (arXiv 2601.18509)](https://arxiv.org/html/2601.18509v1)
+22. [PSEO: post-hoc stacking ensemble optimisation (AAAI)](https://ojs.aaai.org/index.php/AAAI/article/view/39934)
+23. [Q(D)O-ES: population-based post-hoc ensemble selection](https://ar5iv.labs.arxiv.org/html/2307.08364)
+24. [CMA-ES for post-hoc ensembling in AutoML](https://arxiv.org/html/2307.00286v1)
+25. [Hardware-aware post-hoc ensembling (arXiv 2603.10582)](https://arxiv.org/pdf/2603.10582)
+26. [MLE-STAR (arXiv 2506.15692)](https://arxiv.org/pdf/2506.15692)
+27. [AutoKaggle (arXiv 2410.20424)](https://arxiv.org/pdf/2410.20424)
+28. [MLE-Dojo (arXiv 2505.07782)](https://arxiv.org/pdf/2505.07782)
+29. [MLE-Live, ICLR 2026](https://proceedings.iclr.cc/paper_files/paper/2026/file/61089463148cdbfe3f10d113af939285-Paper-Conference.pdf)
+30. [Open-source AutoML projects in 2026 (MLJAR)](https://mljar.com/blog/open-source-automl-projects-in-2026/)
