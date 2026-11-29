@@ -18,6 +18,11 @@ sent to the platform.
          {"plant MinIO": {"secret_key": "..."}, "historian": {"password": "..."}}
        (or set SAI_VPC_SECRET_<NAME> to a JSON object, NAME upper-cased with non-alphanumerics as _).
 
+    On-site AutoML (Research > AutoML > "on your site"): the worker also runs whole studies here, with the AutoML
+    engine from this repository (automl/). The data, predictions and models never leave this machine; only the
+    allow-listed report of sai_automl.site.share() is sent back. SAI resource numbers come from the platform, which
+    receives only the architecture description. Set SAI_VPC_KEEP_DIR to keep the study folders here.
+
 Private and plain-http endpoints are allowed here (this process runs inside your network)."""
 
 from __future__ import annotations
@@ -63,10 +68,58 @@ def secrets_for(name: str, table: dict) -> dict:
     return table.get(name, {})
 
 
-def handle(task: dict, table: dict) -> tuple[str, object]:
+def run_site_study(task: dict, raw: bytes, name: str, pf) -> dict:
+    """A whole AutoML study on this machine (roadmap L2). Only sai_automl.site.share()'s report goes back; the data,
+    predictions and models stay here (in --keep-dir if given, else a temporary directory that is removed)."""
+    import shutil
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root / "automl"))
+    os.environ["PYTHONPATH"] = str(root / "automl") + os.pathsep + os.environ.get("PYTHONPATH", "")
+    from sai_automl import profiler, site
+    from sai_automl.study import Study
+    p = task["payload"]
+    keep = os.environ.get("SAI_VPC_KEEP_DIR")
+    work = Path(keep) / task["id"] if keep else Path(tempfile.mkdtemp(prefix="sai-site-"))
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        src = work / (Path(name).name or "data.csv")
+        src.write_bytes(raw)
+        cfg = json.loads(json.dumps(p["config"]))
+        cfg["data"]["path"] = str(src)
+        if cfg["deployment"].get("profiler") == "sai":      # SAI stays on the platform: profile remotely
+            profiler.register("sai", profiler.HTTPProfiler(pf.server + "/api/vpc/profile", pf.token, "sai"))
+        st = Study.create(cfg, work / "runs")
+        n = [0]
+
+        def on_trial(t):
+            n[0] += 1
+            try:
+                pf.call(f"/api/vpc/tasks/{task['id']}/progress", json.dumps(
+                    {"completed": n[0], "last_candidate": t["candidate"], "last_status": t["status"],
+                     "stage": t["stage"]}).encode())
+            except Exception:                              # noqa: BLE001 - progress is best effort
+                pass
+        st.run(on_trial=on_trial)
+        st.freeze()
+        if p.get("run_test", True):
+            st.evaluate_sealed()
+        return {"ok": True, "result": site.share(st)}
+    finally:
+        if not keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def handle(task: dict, table: dict, pf=None) -> tuple[str, object]:
     """Returns ("json", {ok, result | error}) or ("file", (bytes, filename))."""
     c = task["connection"]
     kind, cfg, sec = c["kind"], c["config"], secrets_for(c["name"], table)
+    if task["kind"] == "automl":
+        o = task["payload"]
+        if o.get("key"):
+            raw, name = connectors.fetch_with(kind, cfg, sec, o["key"])
+        else:
+            raw, name = connectors.time_to_seconds(connectors.query_with(kind, cfg, sec, o["query"])), "query.csv"
+        return "json", run_site_study(task, raw, name, pf)
     if task["kind"] == "browse":
         return "json", {"ok": True, "result": {"items": connectors.browse_with(kind, cfg, sec, task["payload"].get("prefix", ""))}}
     if task["kind"] == "test":
@@ -116,7 +169,7 @@ def main():
         idle = 0
         tid = task["id"]
         try:
-            kind, out = handle(task, table)
+            kind, out = handle(task, table, pf)
             if kind == "file":
                 raw, name = out
                 pf.call(f"/api/vpc/tasks/{tid}/file", raw, "application/octet-stream", {"X-Filename": name})

@@ -50,7 +50,7 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | 7 | Typed conditional spaces, forbidden combinations, versioning | — | ★ categorical / int / float / log / ordinal, `when` conditions (incl. task family), forbidden sets, digest per space |
 | 7 | Stages: defaults → random → TPE → shortlist → refit; random as comparator | — | ★ |
 | 7 | One pruning owner; pruned ≠ leaderboard | — | ★ ASHA (rungs on fold 0, same fidelity and cohort) or median pruning, engine-owned; pruned trials excluded |
-| 7 | SMAC / GP BO / CMA-ES / BOHB / PBT / evolution / NAS / multi-objective | — | ★ multi-objective (Optuna MO-TPE / NSGA-II, Pareto front, declared knee pick); ★ freeze-thaw for deep candidates (probe, power-law curve extrapolation, resume from saved state); ★ warm start from a per-tenant portfolio of past winners; ○ SMAC / GP BO / CMA-ES / BOHB / PBT / NAS |
+| 7 | SMAC / GP BO / CMA-ES / BOHB / PBT / evolution / NAS / multi-objective | — | ★ multi-objective (Optuna MO-TPE / NSGA-II, Pareto front, declared knee pick); ★ freeze-thaw for deep candidates (probe, power-law curve extrapolation, resume from saved state); ★ warm start from a per-tenant portfolio of past winners; ★ NAS by regularized evolution over SAI Core operators (`nas1d`); ○ SMAC / GP BO / CMA-ES / BOHB / PBT / differentiable NAS |
 | 7 | Constraints; feasible first; unknown never passes; declared tie-breakers | budgets on the selected plan | ★ |
 | 8 | Isolated workers, thread quotas, timeouts kill the process tree, OOM classified | in-process workers | ★ subprocess per trial, `OMP/MKL/OPENBLAS` quotas, process-group kill, failure kinds recorded |
 | 8 | Heartbeats, leases, atomic checkpoints, idempotent retry | job leases | ★ heartbeat file, atomic result write, coordinator lock; ○ multi-node (PostgreSQL) |
@@ -79,7 +79,7 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | A3 interrupt / resume, no lost or duplicate trials, no test access by workers, timeouts | ★ (OOM classification untested without a GPU) | lifecycle + executor tests |
 | A4 repeated seeds, replay, frozen selection before the test, test once | ★ (ensembles and calibration from OOF predictions included) | lifecycle test, `tests/test_automl_next.py` |
 | A5 N-CMAPSS grouped protocol | ◐ protocol and metrics ready, dataset suite not added | — |
-| A6 advanced optimizers, NAS, foundation models, SAI profiling parity | ◐ SAI and host profiling, freeze-thaw, foundation adapters (gated); ○ NAS | `tests/test_automl_saas.py` (SAI-gated), `tests/test_automl_next.py` |
+| A6 advanced optimizers, NAS, foundation models, SAI profiling parity | ◐ SAI and host profiling, freeze-thaw, foundation adapters (gated), evolutionary NAS; ○ differentiable NAS | `tests/test_automl_saas.py` (SAI-gated), `tests/test_automl_next.py`, `tests/test_automl_later.py` |
 
 ## SAI deployability of the engine's families
 

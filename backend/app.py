@@ -899,6 +899,12 @@ def vpc_complete(tid: str, body: dict, w: dict = Depends(_vpc_worker)):
     if t["kind"] == "import" and body.get("ok"):
         raise HTTPException(400, "import results are uploaded as a file")
     res = body.get("result") if isinstance(body.get("result"), dict) else None
+    if t["kind"] == "automl":                 # allow-listed site report; nothing else is stored
+        from . import automl_bridge
+        res = automl_bridge.site_report(res) if res else None
+        vpc.finish(tid, bool(body.get("ok")) and res is not None, res, body.get("error") or
+                   (None if res is not None else "the worker returned no usable report"))
+        return {"ok": True}
     if res and "items" in res:
         res = {"items": [{"key": str(i.get("key"))[:500], "size": i.get("size"), "modified": i.get("modified")}
                          for i in res["items"][:connectors.MAX_LIST]]}
@@ -931,6 +937,95 @@ async def vpc_file(tid: str, request: Request, x_filename: str = Header("import.
         raise
     vpc.finish(tid, True, out)
     return {"ok": True}
+
+
+@app.post("/api/vpc/tasks/{tid}/progress")
+def vpc_progress(tid: str, body: dict, w: dict = Depends(_vpc_worker)):
+    _worker_task(tid, w)
+    keep = ("trials", "completed", "last_candidate", "last_status", "stage")
+    vpc.progress(tid, {k: body.get(k) for k in keep if k in body})
+    return {"ok": True}
+
+
+@app.post("/api/vpc/profile")
+def vpc_profile(body: dict, w: dict = Depends(_vpc_worker)):
+    """SAI resource profile for an on-site AutoML search (L2): the worker sends an architecture description
+    (candidate, configuration, input shape), never data; the SAI compiler stays on the platform."""
+    from . import automl_bridge
+    targets = [t for t in (body.get("targets") or []) if t in sai_engine.MCU_TARGETS][:4]
+    spec = body.get("input_spec") or {}
+    if not isinstance(spec, dict) or not isinstance(body.get("config"), dict) or not targets:
+        raise HTTPException(400, "candidate, config, input_spec and SAI targets are required")
+    prof = automl_bridge.SaiProfiler(automl_bridge.ROOT() / "_site_profile" / w["org_id"])
+    return prof.evaluate(str(body.get("candidate"))[:40], body["config"], spec, targets)
+
+
+class SiteStudyIn(BaseModel):
+    connection_id: str
+    key: str | None = None                    # object in the private store, or
+    query: str | None = None                  # a query against the private database
+    task: str
+    target: str
+    entity: str | None = None
+    time: str | None = None
+    features: list[str] | None = None
+    window: int | None = None
+    hop: int | None = None
+    models: list[str] | str = "auto"
+    preset: str = "smoke"
+    max_trials: int | None = None
+    targets: list[str] = []
+    constraints: dict = {}
+    run_test: bool = True
+    ensemble: bool = False
+
+
+@app.post("/api/automl/site-studies")
+def site_study_start(body: SiteStudyIn, u: dict = Depends(auth.require("research"))):
+    """An AutoML study run entirely by the customer's VPC worker (L2): data never reaches the platform; the worker
+    returns an allow-listed report (metrics, configurations, resources, split hashes)."""
+    from . import automl_bridge
+    c = connectors.get(body.connection_id)
+    if not c:
+        raise HTTPException(404, "unknown connection")
+    _own(u, c["org_id"], "connection")
+    if not c["config"].get("via_worker"):
+        raise HTTPException(400, "on-site studies need a connection marked 'through a VPC worker'")
+    if not (body.key or body.query):
+        raise HTTPException(400, "give the object key or the query to read on site")
+    targets = [t for t in body.targets if t in sai_engine.MCU_TARGETS]
+    data_cfg = {k: v for k, v in {"path": "on-site", "target": body.target, "entity": body.entity, "time": body.time,
+                                  "features": body.features, "window": body.window, "hop": body.hop}.items()
+                if v is not None}
+    cfg = {"schema_version": 1, "study": "site_" + uuid.uuid4().hex[:10], "task": body.task, "data": data_cfg,
+           "models": body.models, "search": {"preset": body.preset},
+           "selection": {"ensemble": bool(body.ensemble) and body.task not in ("anomaly_detection", "forecasting")},
+           "constraints": {k: v for k, v in body.constraints.items() if v},
+           "deployment": {"profiler": "sai" if targets else None, "targets": targets,
+                          "deployable_only": bool(targets)},
+           "execution": {"backend": "local"}}
+    if body.max_trials:
+        cfg["search"]["max_trials"] = int(body.max_trials)
+    try:
+        cfg = automl_bridge.engine().validate(cfg)
+    except Exception as e:                    # noqa: BLE001
+        _bad(e)
+    t = vpc.submit(c["org_id"] or u["org_id"], c["id"], "automl",
+                   {"config": cfg, "key": body.key, "query": body.query, "run_test": body.run_test})
+    auth.audit(u, "site_study_started", t["id"], {"connection": c["id"], "task": body.task})
+    return {k: t[k] for k in ("id", "status", "created")}
+
+
+@app.get("/api/automl/site-studies")
+def site_studies(u: dict = Depends(auth.require("research"))):
+    out = []
+    for t in vpc.list_kind(auth.scope(u), "automl"):
+        r = t["result"] or {}
+        out.append({"id": t["id"], "status": t["status"], "created": t["created"], "updated": t["updated"],
+                    "error": t.get("error"), "task": t["payload"]["config"]["task"],
+                    "connection_id": t["connection_id"], "progress": r.get("progress"),
+                    "report": r if "leaderboard" in r else None})
+    return out
 
 
 @app.get("/api/vpc/tasks/{tid}")
@@ -1413,6 +1508,8 @@ class AutoMLIn(BaseModel):
     ensemble: bool = False                    # resource-aware post-hoc ensemble (X2)
     distill: bool = False                     # teacher -> deployable student distillation (X1)
     warm_start: int = 0                       # configurations from this organisation's past studies (X6)
+    advisor: bool = False                     # rule-based advisor proposes search settings, recorded (L3)
+    int4: bool = False                        # also report simulated INT4 weights (research only, L6)
 
 
 @app.post("/api/automl/studies")
@@ -1468,6 +1565,9 @@ def automl_get(jid: str, u: dict = Depends(auth.require("research"))):
                splits=_json.loads((st.dir / "splits.json").read_text()),
                dataset=_json.loads((st.dir / "dataset_manifest.json").read_text()),
                environment=_json.loads((st.dir / "environment.json").read_text()))
+    if (st.dir / "advisor.json").exists():
+        a = _json.loads((st.dir / "advisor.json").read_text())
+        out["advisor"] = {k: a.get(k) for k in ("advisor", "accepted", "rejected", "notes")}
     for f in ("selection_manifest.json", "final_test_metrics.json"):
         if (st.dir / f).exists():
             out[f.split(".")[0]] = _json.loads((st.dir / f).read_text())
@@ -1510,6 +1610,62 @@ def automl_report(jid: str, u: dict = Depends(auth.require("research"))):
     st = automl_bridge.open_study(jid)
     st.write_report()
     return FileResponse(st.dir / "report.html", media_type="text/html")
+
+
+@app.get("/api/automl/studies/{jid}/explain")
+def automl_explain(jid: str, u: dict = Depends(auth.require("research"))):
+    from . import automl_bridge
+    _automl_job(jid, u)
+    return {"text": automl_bridge.open_study(jid).explain()}
+
+
+@app.get("/api/automl/studies/{jid}/label-issues")
+def automl_label_issues(jid: str, u: dict = Depends(auth.require("research"))):
+    """Suspicious labels (L4) from the out-of-fold predictions of the frozen selection (or the best trial);
+    `row` is the window index in the study's dataset."""
+    from . import automl_bridge
+    j = _automl_job(jid, u)
+    st = automl_bridge.open_study(jid)
+    try:
+        automl_bridge.engine()
+        from sai_automl import datacentric
+        out = datacentric.label_issues(st, limit=200)
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from None
+    out["dataset_id"] = j["params"]["dataset_id"]
+    return out
+
+
+class RelabelIn(BaseModel):
+    changes: list[dict]                       # [{"row": int, "label": str}]
+    reason: str = "label review"
+
+
+@app.post("/api/datasets/{did}/relabeled-copy")
+def dataset_relabeled_copy(did: str, body: RelabelIn, u: dict = Depends(auth.current)):
+    """A new dataset with some labels corrected. Datasets are immutable (studies and projects hash them), so a
+    review creates a copy that records its parent and every change."""
+    d = _ds(did, u)
+    X, y, labels, meta = data.load(did)
+    if meta.get("task") not in ("classification", "anomaly"):
+        raise HTTPException(400, "label review applies to classification / anomaly datasets")
+    y = np.array(y, copy=True)
+    done = []
+    for ch in body.changes[:5000]:
+        r, lab = ch.get("row"), ch.get("label")
+        if not isinstance(r, int) or not 0 <= r < len(y) or lab not in labels:
+            raise HTTPException(400, f"bad change {ch}: row 0..{len(y) - 1}, label one of {labels}")
+        done.append({"row": r, "from": labels[int(y[r])], "to": lab})
+        y[r] = labels.index(lab)
+    if not done:
+        raise HTTPException(400, "no change")
+    keep = {k: meta[k] for k in ("task", "template", "licence", "source", "frontend", "synthetic") if k in meta}
+    new = data.save(X, y, labels, {**keep, "name": f"{d.get('name', did)} (labels reviewed)", "parent": did,
+                                   "relabeled": done, "relabel_reason": body.reason[:200]},
+                    groups=data.load_groups(did))
+    store.add_dataset(new, d.get("org_id") or u["org_id"])
+    auth.audit(u, "dataset_relabeled_copy", new["id"], {"parent": did, "changes": len(done)})
+    return {"id": new["id"], "name": new["name"], "changes": len(done)}
 
 
 @app.post("/api/automl/studies/{jid}/project")

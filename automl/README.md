@@ -32,6 +32,11 @@ resource-aware ensembles (`selection.ensemble`), teacher → student distillatio
 freeze-thaw for deep models (`search.scheduler: freeze_thaw`), warm start from past studies
 (`search.warm_start`, portfolio per tenant via `search.portfolio`).
 
+Also: architecture search (`models: [nas1d]`, `search.sampler: evolution`), an assistive advisor
+(`search.advisor`; `Study.explain()`), label-issue detection and active learning (`sai_automl.datacentric`),
+a robustness suite in the sealed-test report (`robustness`), simulated INT4 next to INT8
+(`quantization.research_bits: [4]`), and on-site studies whose shareable report is `sai_automl.site.share()`.
+
 Extending: register a model or a deployment profiler from Python (`sai_automl.plugins`), from an installed
 package (entry point group `sai_automl.plugins`), or name a custom adapter class in the study file:
 `models: [{id: my_net, adapter: "my_pkg.models:MyAdapter", tasks: [tabular_regression]}]`.

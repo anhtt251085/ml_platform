@@ -33,7 +33,27 @@ def engine():
     except ImportError:
         sys.path.insert(0, str(_ENGINE))
         import sai_automl
+    _platform_plugins()
     return sai_automl
+
+
+_PLUGINS = []
+
+
+def _platform_plugins():
+    """What the platform adds to the engine: the physics model as a robustness perturbation (L5)."""
+    if _PLUGINS:
+        return
+    _PLUGINS.append(1)
+    from sai_automl import robustness
+
+    from . import physics
+
+    def field_variation(X, rng):
+        if X.ndim != 3:
+            return None                               # tabular inputs: not applicable
+        return physics.augment_real(X[:, :, None, :].astype(np.float32), rng)[:, :, 0, :]
+    robustness.register("physics_field_variation", field_variation)
 
 
 ROOT = lambda: config.DATA_DIR / "automl"           # noqa: E731
@@ -73,6 +93,15 @@ def to_spec(candidate: str, cfg: dict, input_spec: dict) -> dict:
             layers.append({"op": "conv", "out": w, "k": k, "relu": True})
             if i < L - 1:
                 layers.append({"op": "maxpool", "k": 2})
+        return archspec.normalize({"input": inp, "layers": layers + [{"op": "gap"}], "outputs": n_out})
+    if candidate == "nas1d":                      # architecture-search genome (L1): SAI Core operators only
+        layers, t = [], T
+        for b in range(int(cfg.get("blocks", 2))):
+            layers.append({"op": "conv", "out": int(cfg.get(f"w{b}", 32)), "k": int(cfg.get(f"k{b}", 5)),
+                           "dilation": int(cfg.get(f"d{b}", 1)), "relu": True})
+            if int(cfg.get(f"p{b}", 0)) and t >= 4:
+                layers.append({"op": "maxpool", "k": 2})
+                t //= 2
         return archspec.normalize({"input": inp, "layers": layers + [{"op": "gap"}], "outputs": n_out})
     if candidate == "tcn":
         k = int(cfg.get("kernel", 3))
@@ -196,6 +225,7 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
            "search": {"preset": p.get("preset", "smoke"), "sampler": p.get("sampler", "tpe"),
                       "scheduler": p.get("scheduler") or None,
                       "warm_start": int(p.get("warm_start") or 0),
+                      "advisor": "heuristic" if p.get("advisor") else None,
                       "portfolio": str(ROOT() / "_portfolio" / f"{p.get('_org') or 'default'}.json"),
                       "objectives": ["primary"] + [o for o in (p.get("objectives") or []) if o != "primary"]
                       if p.get("targets") else ["primary"],
@@ -204,7 +234,8 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
            "selection": {"shortlist": int(p.get("shortlist", 3)), "refit": True, "pick": p.get("pick") or "primary",
                          "ensemble": bool(p.get("ensemble")) and task not in ("anomaly_detection", "forecasting"),
                          "distill": bool(p.get("distill")) and task not in ("anomaly_detection", "forecasting")},
-           "quantization": {"mode": p.get("quantization") or "ptq", "select_on": "int8"},
+           "quantization": {"mode": p.get("quantization") or "ptq", "select_on": "int8",
+                            "research_bits": [4] if p.get("int4") and (p.get("quantization") or "ptq") != "none" else []},
            "calibration": {"anomaly_far": float(p.get("anomaly_far") or 0.01)},
            "constraints": {k: v for k, v in (p.get("constraints") or {}).items() if v},
            "deployment": {"profiler": "sai" if p.get("targets") else None, "targets": p.get("targets") or [],
@@ -265,6 +296,21 @@ def open_study(job_id: str):
     engine()
     from sai_automl.study import Study
     return Study(ROOT() / job_id)
+
+
+def site_report(rep: dict) -> dict | None:
+    """Keep only the allow-listed keys of an on-site study report (sai_automl.site.share) and cap its size."""
+    import json
+    keep = ("engine_report", "study", "task", "primary_metric", "state", "trials", "stages", "notes", "skipped",
+            "splits", "leaderboard", "selection", "test", "advisor")
+    out = {k: rep.get(k) for k in keep if k in rep}
+    if not isinstance(out.get("leaderboard"), list):
+        return None
+    out["leaderboard"] = out["leaderboard"][:50]
+    raw = json.dumps(out, default=str)
+    if len(raw) > 2_000_000:
+        return None
+    return json.loads(raw)
 
 
 def pipeline_org(job_id: str) -> str | None:

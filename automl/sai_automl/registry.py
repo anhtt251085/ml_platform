@@ -53,6 +53,7 @@ class Candidate:
     foundation: bool = False              # pretrained foundation model (weights downloaded, licence recorded)
     check: object = None                  # optional callable() -> None | "blocked: reason" (licences, tokens)
     origin: str = "builtin"               # builtin | plugin:<name> | config
+    opt_in: bool = False                  # not part of models: auto (architecture search, research baselines)
 
     def entrypoint(self) -> str:
         if self.adapter_path:
@@ -105,6 +106,15 @@ def _extra(mod: str) -> str:
 DEEP_COMMON = [I("width", 16, 256, log=True, default=32), I("layers", 1, 4, default=2), F("dropout", 0.0, 0.5, default=0.1),
                F("lr", 1e-5, 3e-3, log=True, default=1e-3), F("weight_decay", 1e-7, 1e-2, log=True, default=1e-4),
                C("batch", [16, 32, 64, 128, 256], default=64)]
+# discrete architecture space over SAI Core operators (conv / maxpool / global average pool / dense head)
+NAS_SPACE = [I("blocks", 1, 5, default=2)] + [
+    p for b in range(5) for p in (
+        C(f"w{b}", [8, 16, 24, 32, 48, 64], default=16 if b == 0 else 32, when={"blocks": list(range(b + 1, 6))}),
+        C(f"k{b}", [3, 5, 7], default=5, when={"blocks": list(range(b + 1, 6))}),
+        C(f"d{b}", [1, 2, 4], default=1, when={"blocks": list(range(b + 1, 6))}),
+        C(f"p{b}", [0, 1], default=1 if b < 2 else 0, when={"blocks": list(range(b + 1, 6))}))] + [
+    F("dropout", 0.0, 0.5, default=0.1), F("lr", 1e-4, 3e-3, log=True, default=1e-3),
+    F("weight_decay", 1e-7, 1e-2, log=True, default=1e-4), C("batch", [32, 64, 128], default=64)]
 SAI_CORE = {"sai": "core", "onnx": True}
 SAI_XMODELS = {"sai": "xmodels", "onnx": True}
 NO_SAI = {"sai": None, "onnx": False}
@@ -153,6 +163,10 @@ CANDIDATES: list[Candidate] = [
     Candidate("cnn1d", "cnn1d", SEQ, "sequence_raw", "deep", Space(DEEP_COMMON + [C("kernel", [3, 5, 7], default=5)]),
               ("torch",), supports_missing=False, fit_mode="iterative", resources=("cpu", "gpu"),
               license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE),
+    Candidate("nas1d", "nas1d", SEQ, "sequence_raw", "deep", Space(NAS_SPACE), ("torch",), supports_missing=False,
+              fit_mode="iterative", resources=("cpu", "gpu"), license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
+              opt_in=True, notes="architecture search (L1): 1-5 conv blocks, per-block width / kernel / dilation / "
+                                 "pooling, SAI Core operators only; search it with sampler: evolution"),
     Candidate("tcn", "tcn", SEQ, "sequence_raw", "deep", Space(DEEP_COMMON + [C("kernel", [3, 5, 7], default=3)]),
               ("torch",), supports_missing=False, fit_mode="iterative", resources=("cpu", "gpu"),
               license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE, notes="causal dilated convolutions"),

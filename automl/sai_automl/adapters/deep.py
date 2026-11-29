@@ -91,7 +91,24 @@ def build_net(family: str, c_in: int, T: int, n_out: int, cfg: dict, causal: boo
             h = self.enc(h, mask=self.mask)
             return self.head(h[:, -1] if causal else h.mean(1))
 
-    nets = {"cnn1d": CNN, "tcn": TCN, "gru": lambda: RNN(nn.GRU), "lstm": lambda: RNN(nn.LSTM),
+    class NAS(nn.Module):
+        """nas1d genome: blocks x (conv k{b} dilation d{b} -> BN -> ReLU [-> maxpool 2 if p{b}]), GAP, dense."""
+        def __init__(self):
+            super().__init__()
+            layers, c, t = [], c_in, T
+            for b in range(int(cfg.get("blocks", 2))):
+                wb, k, d = int(cfg.get(f"w{b}", 32)), int(cfg.get(f"k{b}", 5)), int(cfg.get(f"d{b}", 1))
+                layers += [nn.Conv1d(c, wb, k, padding=d * (k // 2), dilation=d), nn.BatchNorm1d(wb), nn.ReLU()]
+                if int(cfg.get(f"p{b}", 0)) and t >= 4:
+                    layers.append(nn.MaxPool1d(2))
+                    t //= 2
+                c = wb
+            self.body, self.drop, self.head = nn.Sequential(*layers), nn.Dropout(drop), nn.Linear(c, n_out)
+
+        def forward(self, x):
+            return self.head(self.drop(self.body(x).mean(-1)))
+
+    nets = {"cnn1d": CNN, "tcn": TCN, "nas1d": NAS, "gru": lambda: RNN(nn.GRU), "lstm": lambda: RNN(nn.LSTM),
             "transformer_small": Former}
     if family not in nets:
         raise Unsupported(f"unknown deep family {family}")

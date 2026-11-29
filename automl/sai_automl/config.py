@@ -19,7 +19,7 @@ P0_TASKS = ("tabular_classification", "tabular_regression", "sequence_classifica
             "anomaly_detection", "forecasting")
 SPLITS = ("auto", "kfold", "stratified_kfold", "group_kfold", "leave_group_out", "rolling_origin")
 TESTS = ("holdout", "group_holdout", "later_interval", "manifest")
-SAMPLERS = ("random", "tpe", "defaults")
+SAMPLERS = ("random", "tpe", "defaults", "evolution")
 PRESETS = {
     "smoke": {"max_trials": 10, "max_wall_seconds": 15 * 60},
     "standard": {"max_trials": 50, "max_wall_seconds": 4 * 3600},
@@ -161,6 +161,13 @@ def validate(raw: dict) -> dict:
         s.setdefault(k, v)
     s["preset"] = preset
     s.setdefault("sampler", "tpe")
+    ev = s.setdefault("evolution", {})
+    ev.setdefault("population", 12)
+    ev.setdefault("tournament", 4)
+    ev.setdefault("fidelity", 0.5)
+    if not (isinstance(ev["population"], int) and ev["population"] >= 2 and isinstance(ev["tournament"], int)
+            and 1 <= ev["tournament"] <= ev["population"] and 0.05 <= float(ev["fidelity"]) <= 1.0):
+        p.append("search.evolution: population >= 2, 1 <= tournament <= population, fidelity in [0.05, 1]")
     if s["sampler"] not in SAMPLERS:
         p.append(f"search.sampler must be one of {', '.join(SAMPLERS)}")
     s.setdefault("startup_random_trials", min(10, max(1, s.get("max_trials", 10) // 3)))
@@ -181,6 +188,9 @@ def validate(raw: dict) -> dict:
     if not isinstance(obj, list) or not obj or obj[0] != "primary" or any(o not in OBJECTIVES for o in obj) \
             or len(set(obj)) != len(obj):
         p.append(f"search.objectives: a list starting with primary, from {', '.join(OBJECTIVES)}")
+    s.setdefault("advisor", None)                 # None | "heuristic" | a host-registered advisor (L3)
+    if s["advisor"] is not None and not isinstance(s["advisor"], str):
+        p.append("search.advisor: the name of a registered advisor")
     s.setdefault("warm_start", 0)
     s.setdefault("portfolio", None)
     if not isinstance(s["warm_start"], int) or s["warm_start"] < 0:
@@ -241,6 +251,9 @@ def validate(raw: dict) -> dict:
     q.setdefault("select_on", "int8")
     q.setdefault("calibration_examples", 256)
     q.setdefault("qat_epochs", 3)
+    q.setdefault("research_bits", [])
+    if not isinstance(q["research_bits"], list) or any(b not in (4,) for b in q["research_bits"]):
+        p.append("quantization.research_bits: [] or [4] (simulated INT4 weights, reported next to INT8, never selected on)")
     if q["mode"] not in ("none", "ptq", "qat"):
         p.append("quantization.mode: none, ptq (simulated INT8 evaluation) or qat")
     if q["select_on"] not in ("int8", "float"):
@@ -255,6 +268,11 @@ def validate(raw: dict) -> dict:
     for k, lo, hi in (("alpha", 0.001, 0.5), ("adaptive_gamma", 0.0, 0.5), ("anomaly_far", 0.0001, 0.5)):
         if not isinstance(cal[k], (int, float)) or not lo <= cal[k] <= hi:
             p.append(f"calibration.{k} must be in [{lo}, {hi}]")
+    rb = c.setdefault("robustness", {})
+    rb.setdefault("enabled", True)
+    rb.setdefault("perturbations", None)          # None = robustness.DEFAULT plus host-registered ones
+    if rb["perturbations"] is not None and not isinstance(rb["perturbations"], list):
+        p.append("robustness.perturbations: a list of names (see sai_automl.robustness)")
     an = c.setdefault("anomaly", {})
     an.setdefault("debounce", 1)
     an.setdefault("tolerance", 0)
