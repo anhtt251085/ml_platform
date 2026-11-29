@@ -132,8 +132,8 @@ class HTTPProfiler:
 
     def combine(self, reports):
         out = {"evidence": {}}
-        for k, f in (("ram_bytes", max), ("flash_bytes", sum), ("latency_ms", sum), ("params", sum)):
+        for k, f in (("ram_bytes", sum), ("flash_bytes", sum), ("latency_ms", sum), ("params", sum)):
             v = [r.get(k) for r in reports]
             out[k] = None if any(x is None for x in v) else f(v)
-        out["evidence"] = {"ram_bytes": "max of members (shared workspace, estimate)", "flash_bytes": "sum of members"}
+        out["evidence"] = {"ram_bytes": "upper bound: sum of members", "flash_bytes": "sum of members"}
         return out

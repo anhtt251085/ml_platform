@@ -58,6 +58,7 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 | 9 | Classification / regression metrics, undefined = reason | accuracy, F1, R², AUC | ★ accuracy, balanced accuracy, macro F1, AUROC, log loss, Brier, confusion; MAE, RMSE, R², median AE, RUL score |
 | 9 | Forecasting / anomaly metrics | — | ★ anomaly: event precision / recall / F1, false alarms per hour, detection delay, debounce, tolerance, point AUROC / AUPRC (no point-adjust); ★ forecasting: MASE, sMAPE, MAE / RMSE, pinball loss, interval coverage, error by horizon, rolling-origin backtests |
 | 9 | Per-group, worst-group, bootstrap by group | per-class recall | ★ |
+| 9 | Shift / robustness tests | physics augmentation (training) | ★ robustness suite on the sealed test; training with field variation (`augment`); declared robust selection basis (`robustness.select_on`) |
 | 9 | Calibration, conformal, ensembles (OOF) | — | ★ temperature scaling, split-conformal + adaptive (ACI) intervals, conformal anomaly thresholds; ★ resource-aware ensembles (greedy forward selection on OOF predictions under the *combined* resources); ★ teacher → student distillation (teacher refitted per fold) |
 | 10 | `runs/<study_id>/…` artefact layout, trial provenance, environment, git commit / dirty | job folder | ★ (JSON instead of Parquet for leaderboard / predictions: no pyarrow dependency in the core) |
 | 10 | Replay within tolerance | rebuild is byte-identical (compiler) | ★ `automl replay` |

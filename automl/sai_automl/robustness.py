@@ -27,6 +27,57 @@ def register(name: str, fn):
     _EXTRA[name] = fn
 
 
+def resolve(cfg: dict) -> list:
+    """Register the perturbations a study declares as import paths (robustness.extra: {name: "pkg.mod:fn"}), so
+    trial workers in other processes have them too. Returns problems (a failing import is reported, not fatal)."""
+    import importlib
+    bad = []
+    for name, path in ((cfg.get("robustness") or {}).get("extra") or {}).items():
+        if name in _EXTRA:
+            continue
+        try:
+            mod, fn = str(path).split(":", 1)
+            register(name, getattr(importlib.import_module(mod), fn))
+        except Exception as e:                  # noqa: BLE001
+            bad.append(f"{name}: {type(e).__name__}: {e}"[:200])
+    return bad
+
+
+def names_for(cfg: dict, key: str = "perturbations") -> list:
+    sec = cfg.get("augment" if key == "train" else "robustness") or {}
+    given = sec.get("perturbations")
+    return list(given) if given else DEFAULT + sorted(set(registered()) | set(((cfg.get("robustness") or {})
+                                                                               .get("extra") or {})))
+
+
+def augment(X: np.ndarray, names: list, rng: np.random.Generator, copies: int = 1):
+    """Training-time field augmentation (the same perturbations the robustness suite tests): `copies` extra
+    copies of the examples, each example perturbed by one perturbation drawn at random. Returns (X_aug, index into
+    the original examples)."""
+    X = np.asarray(X, np.float64)
+    outs, idx = [], []
+    usable = [n for n in names if n != "dead_channel"] + (["dead_channel"] if "dead_channel" in names else [])
+    for _ in range(max(0, int(copies))):
+        pick = rng.integers(len(usable), size=len(X))
+        Y = X.copy()
+        for k, name in enumerate(usable):
+            m = np.flatnonzero(pick == k)
+            if not len(m):
+                continue
+            if name == "dead_channel":
+                c = rng.integers(X.shape[1], size=len(m))
+                Y[m, c] = 0.0 if X.ndim == 3 else np.nan
+                continue
+            got = dict(perturbations(X[m], [name], int(rng.integers(1 << 30))))
+            if name in got:
+                Y[m] = got[name]
+        outs.append(Y)
+        idx.append(np.arange(len(X)))
+    if not outs:
+        return X[:0], np.zeros(0, np.int64)
+    return np.concatenate(outs), np.concatenate(idx)
+
+
 def registered() -> list:
     return sorted(_EXTRA)
 

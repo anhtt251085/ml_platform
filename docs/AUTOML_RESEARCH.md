@@ -124,6 +124,26 @@ Status (engine 0.4.0): built as follows.
 | L5 | **Robustness suite**: missing sensor, noise, gain drift, unseen machine / operating condition, physics-based perturbations (the platform's physics module) | spec section 9 shift tests |
 | L6 | **Mixed precision / INT4** | not worth it until SAI supports it; INT8 is the practical format today [7, 8] |
 
+### Follow-ups after the roadmap (engine 0.5.0)
+
+- **Training with field variation** (`augment`): extra copies of the training windows with the robustness suite's perturbations, including the platform's physics model. **Robust selection** (`robustness.select_on: mean_perturbed`) ranks configurations by the mean of clean and perturbed validation scores; it is a declared basis, shown as the metric basis.
+  - Bearing dataset, same CNN study, sealed test:
+
+    | Variant | Clean | Speed ±5% | Physics field variation | Noise SNR 10 dB |
+    |---|---|---|---|---|
+    | Baseline | 1.000 | 0.721 | 0.766 | 0.788 |
+    | + augmentation | 1.000 | 0.950 | 0.958 | 1.000 |
+    | + augmentation and robust selection | 1.000 | 1.000 | 1.000 | 1.000 |
+
+  - Caveat: the test perturbations come from the same families as the training ones (different draws).
+- **Search focus** (`search.focus`, default 3): after the defaults, the search samples only the best few families. The boosting spaces gained regularization and sampling parameters.
+  - Against FLAML at a 15 s budget (2 repeats): regression RMSE went from 0.61 to 0.45-0.52, against FLAML's 0.42-0.46.
+  - Classification macro-F1 went from 0.68 to 0.73, against FLAML's 0.77. With about 120 test rows the remaining gap is within noise (one repeat's standard error is about 0.04).
+  - Part of the gap is the protocol: the engine spends about 40% of the budget on multi-seed confirmation, refit and the sealed test.
+- **Ensemble to one multi-model package:** one action builds a project per member, and an after-job hook starts the SAI multi-model build when they have all finished.
+  - Live run (CNN + TCN, MD6605): shared RAM 2,856 B against 5,232 B separate; flash 25.2 KB.
+  - This measurement corrected the ensemble RAM estimate. The larger member's RAM (1,996 B) underestimates the shared workspace, which also holds each model's static and I/O buffers. Hard limits now use the sum of members as an upper bound, and the build reports the exact figure.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines
