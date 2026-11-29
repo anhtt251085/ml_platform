@@ -1,0 +1,75 @@
+# Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
+"""What a feature front end costs on the device, for any deployment profiler (static estimate).
+
+A model that reads features (spectrogram, ROCKET / MiniRocket kernels) needs, besides the model's own memory:
+RAM for the raw input (the window, or for a streaming int16 spectrogram only n_fft samples per channel), a work
+buffer, a float feature buffer (none when features are quantized straight into the int8 model input) and the model
+input; flash for the generated tables; and time. The search uses these numbers as part of every resource
+constraint and objective (ram_total_bytes, flash_total_bytes), so a configuration whose front end does not fit is
+rejected before it is trained. A profiler that measures the front end itself (the SAI Platform compiles it)
+reports a "frontend" entry and this estimate is not used."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+
+def _shape(fe: dict) -> tuple[int, int]:
+    """(feature count, work floats) of a front end."""
+    T, C = int(fe["raw_length"]), int(fe.get("channels") or 1)
+    if fe["type"] == "logband_stft":
+        nf = int(fe["n_fft"])
+        frames = 1 + (T - nf) // max(1, nf // 2) if T >= nf else 0
+        return C * min(int(fe["bands"]), nf // 2 + 1) * frames, 2 * nf
+    if fe["type"] == "rocket":
+        return 2 * int(fe["kernels"]), T
+    if fe["type"] == "minirocket":
+        n = int(fe.get("n_features") or (fe.get("params") or {}).get("n_features") or 840)
+        return 84 * max(1, n // 84), 2 * T
+    raise ValueError(f"unknown front end {fe['type']}")
+
+
+def cost(fe: dict) -> dict:
+    T, C = int(fe["raw_length"]), int(fe.get("channels") or 1)
+    i16 = fe.get("input") == "int16"
+    n_feat, work = _shape(fe)
+    held = int(fe["n_fft"]) if (i16 and fe["type"] == "logband_stft") else T
+    raw = (2 if i16 else 4) * C * held
+    table, ops = (8 * C if i16 else 0), 0
+    if fe["type"] == "logband_stft":
+        nf = int(fe["n_fft"])
+        frames = n_feat // max(1, C * min(int(fe["bands"]), nf // 2 + 1))
+        table += 4 * (int(fe["bands"]) + 1)
+        ops = C * frames * (5 * nf * int(math.log2(nf)) + 4 * nf)
+    elif fe["type"] == "rocket":
+        from .adapters.rocket import _kernels
+        ks = _kernels(int(fe["kernels"]), C, T, int(fe.get("seed", 0)))
+        table += sum(16 + 4 * len(w) + len(ch) for w, _, _, _, ch in ks)
+        ops = sum(len(ch) * T + len(w) * (T + 2 * pad - (len(w) - 1) * A) for w, _, A, pad, ch in ks)
+    else:
+        from .adapters.rocket import minirocket_fit
+        p = fe.get("params") or minirocket_fit(np.zeros((1, C, T)), n_feat, int(fe.get("seed", 0)))
+        u = p["units"]
+        table += sum(14 + 12 * len(x["biases"]) + len(x["channels"]) for x in u)      # + per-feature scaler
+        ops = sum(len(x["channels"]) * T + max(0, T + 2 * x["pad"] - 8 * x["dilation"]) * (11 + len(x["biases"]))
+                  for x in u)
+    feat = 0 if i16 else 4 * n_feat
+    return {"type": fe["type"], "input": "int16" if i16 else "float32", "raw_bytes": raw, "work_bytes": 4 * work,
+            "feature_bytes": feat, "input_bytes": n_feat, "ram_bytes": raw + 4 * work + feat + n_feat,
+            "table_bytes": table, "code_bytes": None, "flash_bytes": table, "ops": int(ops),
+            "latency_ms": None, "streaming": bool(i16 and fe["type"] == "logband_stft"),
+            "evidence": {"ram_bytes": "static_estimate (engine)", "flash_bytes": "static_estimate (tables only)",
+                         "ops": "operation count (estimate)"}}
+
+
+def add_estimate(rep: dict, fe: dict) -> dict:
+    """Add the front end to a profiler's report: rep["frontend"], ram_total_bytes, flash_total_bytes."""
+    fr = cost(fe)
+    rep["frontend"] = fr
+    if rep.get("ram_bytes") is not None:
+        rep["ram_total_bytes"] = rep["ram_bytes"] + fr["ram_bytes"]
+    if rep.get("flash_bytes") is not None:
+        rep["flash_total_bytes"] = rep["flash_bytes"] + fr["flash_bytes"]
+    return rep

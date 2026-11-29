@@ -36,6 +36,8 @@ def front_end(cfg: dict, trial_cfg: dict | None = None) -> dict:
     W = int(tc.get("window") or d.get("window") or 64)
     align = max([W] + [int(x) for x in sfe.get("window") or []] + [int(d.get("window") or W)])
     out = {"window": W, "align": align, "decimate": int(tc.get("decimate") or 1), "bands": int(tc.get("bands") or 4)}
+    fmts = sfe.get("input_format") or [d.get("input_format") or "float32"]
+    out["input_format"] = tc.get("input_format") or fmts[0]
     if sfe.get("stft_nfft"):                    # spectrogram front end for 2-D models on 1-D signals
         out["stft"] = {"n_fft": int(tc.get("stft_nfft") or sfe["stft_nfft"][0]),
                        "bands": int(tc.get("stft_bands") or (sfe.get("stft_bands") or [16])[0])}
@@ -73,6 +75,28 @@ def spectrogram(X: np.ndarray, n_fft: int, bands: int) -> np.ndarray:
     return np.log1p(pooled).transpose(0, 1, 3, 2).astype(np.float32)     # [N, C, bands, frames]
 
 
+def input_scale(cfg: dict, ds: Dataset) -> float:
+    """Sensor units per int16 count for int16 inputs: data.input_scale (the device's ADC scale) when given, else the
+    development data's peak with 25 % headroom (the platform's rule), so no training value saturates."""
+    given = (cfg.get("data") or {}).get("input_scale")
+    if given:
+        return float(given)
+    cached = getattr(ds, "_input_scale", None)
+    if cached is None:
+        if ds.kind == "sequence_windows":
+            m = float(np.nanmax(np.abs(ds.windows))) if ds.windows.size else 0.0
+        else:
+            m = max([float(np.nanmax(np.abs(ds.columns[c].astype(np.float64)))) for c in ds.features] or [0.0])
+        cached = (m * 1.25 / 32767.0) if m > 0 else 1.0
+        ds._input_scale = cached
+    return cached
+
+
+def as_int16(X: np.ndarray, scale: float) -> np.ndarray:
+    """What an int16 device input keeps of a window: values rounded to the count grid, saturated at int16."""
+    return (np.clip(np.round(X / scale), -32768, 32767) * scale).astype(np.float32)
+
+
 def _decimate(X: np.ndarray, d: int) -> np.ndarray:
     if d <= 1:
         return X
@@ -106,6 +130,8 @@ def build(ds: Dataset, rows: np.ndarray, cfg: dict, trial_cfg: dict | None = Non
             if int(tc["window"]) > X.shape[-1]:
                 raise ValueError(f"window {tc['window']} is longer than the stored windows ({X.shape[-1]})")
             X = X[..., X.shape[-1] - int(tc["window"]):]
+        if fe["input_format"] == "int16":
+            X = as_int16(X, input_scale(cfg, ds))
         src = getattr(ds, "source_rows", None)
         order = (src[rows] if src is not None else rows).astype(np.float64)
         return Examples(_decimate(X, fe["decimate"]), ds.target[rows],
@@ -132,7 +158,10 @@ def build(ds: Dataset, rows: np.ndarray, cfg: dict, trial_cfg: dict | None = Non
     if not Xs:
         return Examples(np.zeros((0, len(ds.features), W), np.float32), ds.target[:0], np.array([], dtype=object),
                         np.array([], dtype=object))
-    X = _decimate(np.stack(Xs).astype(np.float32), fe["decimate"])
+    X = np.stack(Xs).astype(np.float32)
+    if fe["input_format"] == "int16":
+        X = as_int16(X, input_scale(cfg, ds))
+    X = _decimate(X, fe["decimate"])
     if not np.isfinite(X).all():
         X = np.nan_to_num(X)              # missing samples inside a window: zero after scaling (masking is ongoing)
     return Examples(X, np.asarray(ys), np.array(ids, dtype=object), np.array(gs, dtype=object),

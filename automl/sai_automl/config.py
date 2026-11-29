@@ -209,6 +209,14 @@ def validate(raw: dict) -> dict:
         v = fe.get(k)
         if v is not None and (not isinstance(v, list) or not v or not all(isinstance(x, int) and x >= 1 for x in v)):
             p.append(f"search.front_end.{k} must be a list of positive integers")
+    fmt = fe.get("input_format")
+    if fmt is not None and (not isinstance(fmt, list) or not fmt or any(f not in ("float32", "int16") for f in fmt)):
+        p.append("search.front_end.input_format: a list from float32, int16 (int16: the device reads int16 samples)")
+    dd = c.get("data") or {}
+    if dd.get("input_format", "float32") not in ("float32", "int16"):
+        p.append("data.input_format: float32 or int16")
+    if dd.get("input_scale") is not None and not (isinstance(dd["input_scale"], (int, float)) and dd["input_scale"] > 0):
+        p.append("data.input_scale: sensor units per int16 count (a positive number)")
     if fe.get("stft_nfft") and any((v & (v - 1)) or not 4 <= v <= 1024 for v in fe["stft_nfft"]
                                    if isinstance(v, int)):
         p.append("search.front_end.stft_nfft: powers of two from 4 to 1024 (the on-device FFT is radix-2)")

@@ -405,10 +405,13 @@ def run_train(ctx: Ctx, p: dict):
     from . import seqfront
     Xseq = None                         # [N, T, F] for sequence models (LSTM / GRU / attention), made on first use
     for si, size in enumerate(sizes):
-        layers = custom.get(size) or tpl["variants"].get(size)
+        # an explicit custom variant wins even when it has no hidden layers (a dense head on front-end features:
+        # [] means "output layer only", not "use the template's architecture")
+        layers = custom[size] if size in custom else tpl["variants"].get(size)
         if size in custom:
-            ctx.log(f"size {size}: architecture from the recommender ({len(layers)} layers)")
-        if not layers:
+            ctx.log(f"size {size}: architecture from the recommender ({len(layers)} hidden layers"
+                    + (": dense head only" if not layers else "") + ")")
+        if layers is None:
             continue
         try:
             spec = trainer.build_spec(layers, X, task, len(labels))
@@ -645,7 +648,7 @@ def run_train(ctx: Ctx, p: dict):
         f"dataset licence '{meta.get('licence')}' does not allow commercial use" if not meta.get("commercial_use")
         else "the organisation has no SAI deployment rights yet (royalty or buyout)")
     fe_res = None
-    if meta.get("frontend") and meta["frontend"]["type"] in ("logband_stft", "rocket"):
+    if meta.get("frontend") and meta["frontend"]["type"] in ("logband_stft", "rocket", "minirocket"):
         from .automl_bridge import add_frontend         # the C front end also needs RAM / flash on the board
         fe_res = add_frontend({"ram_bytes": None, "latency_ms": None}, meta["frontend"], chosen["target"])["frontend"]
         ctx.log(f"front end {fe_res['type']}: {fe_res['ram_bytes']:,} B RAM (raw {fe_res['raw_bytes']:,} + work "
@@ -1151,6 +1154,9 @@ def _app_header(pre: dict, tpl: dict, deployable: bool = True) -> str:
         "    static const float B[] = { " + ", ".join(_cf(v) for v in b) + " };",
         "    float q = x * A[c] + B[c]; q = q < -128.f ? -128.f : q > 127.f ? 127.f : q;",
         "    return (int8_t)(q >= 0 ? q + 0.5f : q - 0.5f);", "}", "",
+        "/* The same per-channel quantizer as tables (C feature front ends write the int8 input directly). */",
+        "static const float sai_app_qa[] = { " + ", ".join(_cf(v) for v in a) + " };",
+        "static const float sai_app_qb[] = { " + ", ".join(_cf(v) for v in b) + " };", "",
         f"#define SAI_APP_OUT_SCALE {_cf(os_)}", f"#define SAI_APP_OUT_ZP {oz}",
     ]
     if pre["task"] == "classification":
@@ -1206,12 +1212,24 @@ int sai_infer(const int32_t *raw, int T) {{
 
 
 def _example_main_frontend(pre: dict, tpl: dict, fe: dict) -> str:
+    if features.int16_input(fe):
+        return _example_main_frontend_i16(pre, tpl, fe)
     call = ("sai_mfcc(raw, SAI_FRONTEND_RAW_LENGTH, &sai_frontend_mfcc, work, feat)" if fe["type"] == "mfcc" else
             "sai_band_energy(raw, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_N_FFT, SAI_FRONTEND_BANDS, work, feat)")
-    pre_fn = ""
+    pre_fn, norm = "", ""
     if fe["type"] == "rocket":
         call = ("sai_rocket(raw, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_KERNELS, "
                 "sai_frontend_kernels, sai_frontend_weights, sai_frontend_channels, work, feat)")
+    if fe["type"] == "minirocket":
+        call = ("sai_minirocket(raw, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_UNITS, "
+                "sai_frontend_units, sai_frontend_biases, sai_frontend_channels, SAI_FRONTEND_FEAT_A, "
+                "SAI_FRONTEND_FEAT_B, work, feat)")
+    if fe["type"] in features.KERNEL_TYPES and fe.get("norm"):   # the normalisation the kernels were trained on
+        norm = """    for (int c = 0; c < SAI_FRONTEND_CHANNELS; c++)        /* in place: compile with -ffp-contract=off */
+        for (int t = 0; t < SAI_FRONTEND_RAW_LENGTH; t++)
+            raw[c * SAI_FRONTEND_RAW_LENGTH + t] = raw[c * SAI_FRONTEND_RAW_LENGTH + t] * sai_frontend_in_a[c]
+                                                   + sai_frontend_in_b[c];
+"""
     if fe["type"] == "logband_stft":      # every channel: raw is channel-major, feat is [channel][band][frame]
         call = "logband_all(raw)"
         pre_fn = """
@@ -1241,17 +1259,83 @@ int sai_setup(void) {{
     return sai_model_init(&model, &ctx) == SAI_OK ? 0 : -1;
 }}
 
-/* raw: SAI_FRONTEND_RAW_LENGTH samples ({'audio in [-1, 1]' if fe['type'] == 'mfcc' else 'sensor units'}). */
-int sai_infer(const float *raw) {{
-    if ({call} != SAI_FEAT_OK) return -1;
-    for (unsigned i = 0; i < SAI_MODEL_INPUT0_BYTES; i++)
-        input[i] = sai_app_quantize_f(feat[i], 0);
-    size_t ni, no;
+/* raw: SAI_FRONTEND_RAW_LENGTH samples per channel, channel-major ({'audio in [-1, 1]' if fe['type'] == 'mfcc' else 'sensor units'}){'; normalised in place' if norm else ''}. */
+int sai_infer({'' if norm else 'const '}float *raw) {{
+{norm}    if ({call} != SAI_FEAT_OK) return -1;
+    for (unsigned i = 0; i < SAI_MODEL_INPUT0_BYTES; i++)   /* model input channel = feature block */
+        input[i] = sai_app_quantize_f(feat[i], (int)(i / (SAI_MODEL_INPUT0_BYTES / SAI_APP_CHANNELS)));
+{_invoke_tail(pre)}
+}}
+"""
+
+
+def _invoke_tail(pre: dict) -> str:
+    ret = "return sai_app_argmax(output);" if pre["task"] == "classification" else \
+        "return 0; /* decode output[] with sai_app.h */"
+    return f"""    size_t ni, no;
     const int64_t *si = sai_model_input_shape(0, &ni), *so = sai_model_output_shape(0, &no);
     sai_tensor_view_t in = {{ input, sizeof input, si, ni, SAI_MODEL_INPUT0_DTYPE }};
     sai_tensor_buffer_t out = {{ output, sizeof output, so, no, SAI_MODEL_OUTPUT0_DTYPE }};
     if (sai_model_invoke(&model, &in, 1, &out, 1) != SAI_OK) return -1;
-    {"return sai_app_argmax(output);" if pre["task"] == "classification" else "return 0; /* decode output[] with sai_app.h */"}
+    {ret}"""
+
+
+def _example_main_frontend_i16(pre: dict, tpl: dict, fe: dict) -> str:
+    """int16 samples in; features quantized straight into the model's int8 input (no float feature buffer).
+    The spectrogram streams: push one sample per channel as it arrives, inference runs when a window completes."""
+    head = f"""/* {tpl['name']}: int16 sensor samples -> SAI feature front end (same C as training) -> model. No heap.
+   Sensor value = count * SAI_FRONTEND_INPUT_SCALE; feed the ADC counts at that scale. */
+#include <stdint.h>
+#include "model/sai_model.h"
+#include "sai_app.h"
+#include "frontend/sai_frontend_config.h"
+
+static uint8_t workspace[SAI_MODEL_WORKSPACE_BYTES + 1] __attribute__((aligned(SAI_MODEL_WORKSPACE_ALIGNMENT)));
+static float work[SAI_FRONTEND_WORK_FLOATS];
+static int8_t input[SAI_MODEL_INPUT0_BYTES];
+static int8_t output[SAI_MODEL_OUTPUT0_BYTES];
+static sai_model_t model;
+static sai_feat_q8_t q8[SAI_APP_CHANNELS];
+"""
+    setup_q = """    for (int c = 0; c < SAI_APP_CHANNELS; c++) { q8[c].a = sai_app_qa[c]; q8[c].b = sai_app_qb[c]; }
+"""
+    if fe["type"] == "logband_stft":
+        return head + f"""static int16_t ring[SAI_FRONTEND_RING_SAMPLES];
+static sai_logband_stream_t stream;
+
+int sai_setup(void) {{
+    sai_run_context_t ctx = {{ workspace, SAI_MODEL_WORKSPACE_BYTES, 0 }};
+{setup_q}    if (sai_logband_stream_init(&stream, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_N_FFT,
+                                SAI_FRONTEND_BANDS, sai_frontend_edges, sai_frontend_in_a, sai_frontend_in_b,
+                                ring) != SAI_FEAT_OK) return -1;
+    return sai_model_init(&model, &ctx) == SAI_OK ? 0 : -1;
+}}
+
+/* Push one sample of every channel (sample[c]) as it arrives. Returns -2 while the window is filling, the model's
+   answer when a window of SAI_FRONTEND_RAW_LENGTH samples completes, -1 on error. Only SAI_FRONTEND_N_FFT samples
+   per channel are kept: a spectrogram frame is computed every SAI_FRONTEND_N_FFT / 2 samples. */
+int sai_push(const int16_t *sample) {{
+    int r = sai_logband_stream_push(&stream, sample, work, 0, input, q8);
+    if (r < 0) return -1;
+    if (r == 0) return -2;
+{_invoke_tail(pre)}
+}}
+"""
+    fn = "sai_rocket_i16" if fe["type"] == "rocket" else "sai_minirocket_i16"
+    tabs = ("SAI_FRONTEND_KERNELS, sai_frontend_kernels, sai_frontend_weights" if fe["type"] == "rocket" else
+            "SAI_FRONTEND_UNITS, sai_frontend_units, sai_frontend_biases")
+    std = "" if fe["type"] == "rocket" else " SAI_FRONTEND_FEAT_A, SAI_FRONTEND_FEAT_B,"
+    return head + f"""
+int sai_setup(void) {{
+    sai_run_context_t ctx = {{ workspace, SAI_MODEL_WORKSPACE_BYTES, 0 }};
+{setup_q}    return sai_model_init(&model, &ctx) == SAI_OK ? 0 : -1;
+}}
+
+/* raw: SAI_FRONTEND_RAW_LENGTH int16 samples per channel, channel-major. */
+int sai_infer(const int16_t *raw) {{
+    if ({fn}(raw, sai_frontend_in_a, sai_frontend_in_b, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, {tabs},
+             sai_frontend_channels,{std} work, 0, input, &q8[0]) != SAI_FEAT_OK) return -1;
+{_invoke_tail(pre)}
 }}
 """
 

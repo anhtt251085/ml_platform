@@ -52,6 +52,64 @@ typedef struct {
 sai_feat_status_t sai_rocket(const float *x, int channels, int n, int n_kernels, const sai_rocket_kernel_t *kernels,
                              const float *weights, const uint8_t *chans, float *work, float *out);
 
+/* ---- int16 inputs, int8 outputs (round 9) ----------------------------------------------------------------------
+   Sensors deliver int16 samples; a per-channel affine turns them into the float the model was trained on:
+   value = (float)x * a[c] + b[c] (ADC scale and the training normalisation folded together). Features can be
+   written straight into the model's int8 input: q = clamp(round_half_away(v * q8.a + q8.b), -128, 127), the
+   formula of sai_app_quantize_f, so no float feature buffer is needed. */
+typedef struct {
+    float a, b;
+} sai_feat_q8_t;
+
+/* ROCKET on an int16 window [channels][n]; out (float) or outq (int8 via q) - one of them, the other NULL. */
+sai_feat_status_t sai_rocket_i16(const int16_t *x, const float *a, const float *b, int channels, int n, int n_kernels,
+                                 const sai_rocket_kernel_t *kernels, const float *weights, const uint8_t *chans,
+                                 float *work, float *out, int8_t *outq, const sai_feat_q8_t *q);
+
+/* Streaming log-band spectrogram: push one int16 sample per channel as it arrives; a frame is computed every
+   n_fft / 2 samples, so only n_fft samples per channel are held (ring: channels * n_fft int16, the caller's),
+   never the whole window. Bit-identical to sai_logband_stft on the same float values. The features of a window
+   (layout [channel][band][frame]) are complete when push returns 1; the next push starts a new window. */
+typedef struct {
+    int channels, n, n_fft, bands, frames;
+    const int *edges;
+    const float *a, *b;
+    int16_t *ring;
+    int t, fill, frame;
+} sai_logband_stream_t;
+
+sai_feat_status_t sai_logband_stream_init(sai_logband_stream_t *s, int channels, int n, int n_fft, int bands,
+                                          const int *edges, const float *a, const float *b, int16_t *ring);
+/* 1: window complete, 0: more samples needed, -1: bad arguments. work: 2 * n_fft floats. With outq, q holds
+   one quantizer per channel (q[c]). */
+int sai_logband_stream_push(sai_logband_stream_t *s, const int16_t *sample, float *work, float *out, int8_t *outq,
+                            const sai_feat_q8_t *q);
+
+/* MiniRocket features (Dempster, Schmidt and Webb, 2021): 84 fixed kernels of length 9 (weight 2 at three taps,
+   -1 at the other six) at several dilations, on the sum of a few channels; each (kernel, dilation) unit has
+   n_bias biases fitted on training data and gives the proportion of positive values (PPV) per bias.
+   out[b_off + j] = PPV of bias j of the unit, standardised when feat_a / feat_b are given (value * feat_a[k] +
+   feat_b[k] per feature k: the scaler the head was trained with; NULL for raw PPVs). PPVs of a few useful
+   kernels move by a fraction of a percent, so standardising before the int8 model input keeps them.
+   work: 2 * n floats. Tables are generated with the model. */
+typedef struct {
+    uint16_t dilation;
+    uint16_t pad;
+    uint8_t taps[3];    /* taps (0..8) with weight 2 */
+    uint8_t n_ch;       /* channels summed */
+    uint16_t ch_off;    /* offset into the channel table */
+    uint16_t b_off;     /* offset into the bias table = offset of the unit's features */
+    uint16_t n_bias;
+} sai_minirocket_unit_t;
+
+sai_feat_status_t sai_minirocket(const float *x, int channels, int n, int n_units, const sai_minirocket_unit_t *units,
+                                 const float *biases, const uint8_t *chans, const float *feat_a, const float *feat_b,
+                                 float *work, float *out);
+sai_feat_status_t sai_minirocket_i16(const int16_t *x, const float *a, const float *b, int channels, int n,
+                                     int n_units, const sai_minirocket_unit_t *units, const float *biases,
+                                     const uint8_t *chans, const float *feat_a, const float *feat_b, float *work,
+                                     float *out, int8_t *outq, const sai_feat_q8_t *q);
+
 typedef struct {
     int sample_rate;   /* Hz */
     int frame;         /* samples per frame (<= n_fft) */

@@ -43,6 +43,14 @@ from .trial import asha_rungs, load_subset, make_adapter, quantizable, run_trial
 
 STATES = ("CREATED", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED")
 TRIAL_STATES = ("QUEUED", "RUNNING", "PRUNED", "COMPLETED", "FAILED", "SKIPPED", "CANCELLED")
+def total(rep: dict, key: str):
+    """A resource of the whole deployment: model + C feature front end when the report has one (ram_total_bytes,
+    flash_total_bytes; latency_ms already includes the front end), else the model's own number."""
+    if key in ("ram_bytes", "flash_bytes") and rep.get(key.replace("_bytes", "_total_bytes")) is not None:
+        return rep[key.replace("_bytes", "_total_bytes")]
+    return rep.get(key)
+
+
 SEARCH_STAGES = ("defaults", "warmstart", "random", "tpe", "thaw", "evolution")
 LEADER_STAGES = ("shortlist", "distill", "ensemble")
 EPOCHS = {"smoke": 12, "standard": 40, "thorough": 80, "research": 60}
@@ -304,6 +312,8 @@ class Study:
             extra.append(Cat("decimate", sorted(set(fe["decimate"])), default=min(fe["decimate"])))
         if (self.cfg.get("augment") or {}).get("search"):
             extra.append(Cat("augment", [0, 1], default=0))
+        if len(fe.get("input_format") or []) > 1 and self._kind() not in ("image", "tabular"):
+            extra.append(Cat("input_format", list(fe["input_format"]), default=fe["input_format"][0]))
         if fe.get("stft_nfft") and c.input_kind == "image_raw" and self._kind() != "image":
             extra.append(Cat("stft_nfft", sorted(set(fe["stft_nfft"])), default=sorted(set(fe["stft_nfft"]))[0]))
             sb = sorted(set(fe.get("stft_bands") or [16]))
@@ -331,18 +341,21 @@ class Study:
         if not name:
             return None
         spec = self.input_spec(cfg)
-        st_ = preprocess.front_end(self.cfg, cfg).get("stft")
+        fe_ = preprocess.front_end(self.cfg, cfg)
+        st_ = fe_.get("stft")
+        inp = {"input": "int16"} if fe_["input_format"] == "int16" else {}
         if st_ and registry.get(cid).input_kind == "image_raw" and spec.get("window"):
             hop = max(1, st_["n_fft"] // 2)
             spec = {**spec, "kind": "image", "height": min(st_["bands"], st_["n_fft"] // 2 + 1),
                     "width": 1 + (int(spec["window"]) - st_["n_fft"]) // hop,
                     "front_end": {"type": "logband_stft", "raw_length": int(spec["window"]), "n_fft": st_["n_fft"],
-                                  "bands": st_["bands"], "channels": int(spec.get("channels") or 1)}}
-        if cid == "rocket" and spec.get("window"):
-            spec = {**spec, "front_end": {"type": "rocket", "raw_length": int(spec["window"]),
+                                  "bands": st_["bands"], "channels": int(spec.get("channels") or 1), **inp}}
+        if cid in ("rocket", "minirocket") and spec.get("window"):
+            spec = {**spec, "front_end": {"type": cid, "raw_length": int(spec["window"]),
                                           "channels": int(spec.get("channels") or 1),
-                                          "kernels": int(cfg.get("kernels", 500)),
-                                          "seed": int(self.cfg["protocol"]["seeds"][0])}}
+                                          **({"kernels": int(cfg.get("kernels", 500))} if cid == "rocket" else
+                                             {"n_features": int(cfg.get("features", 840))}),
+                                          "seed": int(self.cfg["protocol"]["seeds"][0]), **inp}}
         key = json.dumps([cid, cfg, spec], sort_keys=True, default=str)
         cache_f = self.dir / "profile_cache.json"
         cache = json.loads(cache_f.read_text()) if cache_f.exists() else {}
@@ -352,6 +365,11 @@ class Study:
             rep = profiler.get(name).evaluate(cid, cfg, spec, self.cfg["deployment"].get("targets") or [])
         except Exception as e:                  # noqa: BLE001 - a profiler failure is unknown resources, not a crash
             rep = {"error": f"{type(e).__name__}: {e}"[:300]}
+        if isinstance(spec.get("front_end"), dict):          # a profiler that does not cost the front end itself
+            from . import frontend
+            for r in rep.values():
+                if isinstance(r, dict) and "frontend" not in r and ("ram_bytes" in r or "flash_bytes" in r):
+                    frontend.add_estimate(r, spec["front_end"])
         cache[key] = rep
         cache_f.write_text(json.dumps(cache, default=str))
         return rep
@@ -364,7 +382,7 @@ class Study:
         tg = (self.cfg["deployment"].get("targets") or [None])[0]
         rep = (resources or {}).get(tg) if tg else next((v for v in (resources or {}).values() if isinstance(v, dict)), None)
         for o in self.objectives[1:]:
-            v = (rep or {}).get(o)
+            v = total(rep or {}, o)
             if v is None:
                 return None
             vals.append(float(v))
@@ -886,7 +904,7 @@ class Study:
                 continue
             v = 0.0
             for ck, lim in cons.items():
-                x = r.get(keymap[ck])
+                x = total(r, keymap[ck])
                 v += 1.0 if x is None else max(0.0, (x - lim) / max(lim, 1e-9))
             best = v if best is None else min(best, v)
         return 1.0 if best is None else max(best, 1e-6)
@@ -1053,6 +1071,12 @@ class Study:
         cons = self.cfg.get("constraints") or {}
         need_fit = self.cfg["deployment"].get("require_board_fit", True)
         reports_ = {k: v for k, v in (resources or {}).items() if isinstance(v, dict) and k != "error"}
+        if self.cfg["deployment"].get("deployable_only") and reports_ and \
+                all(r.get("status") == "unsupported" for r in reports_.values()):
+            # deployable models only, and the deployment path refuses this configuration (e.g. more inputs than the
+            # compiler takes): not a candidate for selection, whatever its score
+            return False, [f"unsupported on {t}: {r.get('reason') or 'no reason given'}"[:200]
+                           for t, r in reports_.items()], {}
         if not cons:
             # a profiler that says whether the plan fits the board (SAI: AI arena / ROM) makes that a hard limit
             fit_info = {t: r["fits_board"] for t, r in reports_.items() if "fits_board" in r}
@@ -1069,7 +1093,7 @@ class Study:
         for tgt, rep in reports.items():
             viol = []
             for ck, lim in cons.items():
-                v = rep.get(keymap[ck])
+                v = total(rep, keymap[ck])
                 if v is None:
                     viol.append(f"{ck}: unknown on {tgt}")
                 elif v > lim:
@@ -1202,6 +1226,8 @@ class Study:
             return self._freeze_forecast(pick, t, cand, ds)
         ex = preprocess.build(ds, np.arange(ds.n), self.cfg, pick["config"])
         fe = preprocess.front_end(self.cfg, pick["config"])
+        if fe["input_format"] == "int16":         # the device's int16 scale ships with the model
+            fe["input_scale"] = preprocess.input_scale(self.cfg, ds)
         anom = self.cfg["task"] == "anomaly_detection"
         cal_part = None
         if anom:                                   # fit on normal development data; hold normal data out for the threshold
@@ -1442,7 +1468,7 @@ class Study:
             ad = AEAnomaly()
         elif cand.adapter == "rocket":
             from .adapters.rocket import RocketAdapter
-            ad = RocketAdapter(meta_ds["task"].endswith("classification"), len(meta_ds["classes"]))
+            ad = RocketAdapter(meta_ds["task"].endswith("classification"), len(meta_ds["classes"]), cand.family)
         elif cand.adapter == "pretrained_anomaly":
             from .adapters.pretrained_anomaly import PretrainedAnomaly
             ad = PretrainedAnomaly(cand.family)
@@ -1620,8 +1646,13 @@ class Study:
         if fmt == "native":
             shutil.copytree(self.dir / "final", out / "native", dirs_exist_ok=True)
             return {"format": "native", "path": str(out / "native")}
+        if fmt == "c":                             # on-device forecasters: the engine's C runtime
+            if cand is None or not cand.deploy.get("c"):
+                raise StudyError("C export is for on-device forecasters (ets_online, theta_online)")
+            from . import cexport
+            return cexport.forecast(self, man, cand, ad, out)
         if fmt != "onnx":
-            raise StudyError("export formats: onnx, native")
+            raise StudyError("export formats: onnx, native, c")
         if cand is None:
             raise StudyError("an ensemble exports natively (use --format native): one model file per member")
         if cand.adapter in ("anomaly", "forecast", "foundation", "custom", "pretrained_anomaly", "rocket"):
