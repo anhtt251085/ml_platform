@@ -1,7 +1,9 @@
 /* Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE. */
 /* SAI feature front ends: the same C runs on the MCU and (through a Python binding) in training. The arithmetic is
-   identical (no FMA contraction, fixed summation order); sinf/cosf/logf come from each toolchain's libm, so values
-   may differ in the last bit between the host and an MCU libm - far below the model's INT8 input resolution.
+   identical (no FMA contraction, fixed summation order). The AutoML front ends (log-band spectrogram, ROCKET,
+   MiniRocket) use no libm function except sqrtf (correctly rounded everywhere): FFT tables come with the model and
+   the log is computed here, so host and MCU are bit-identical. MFCC and band energies still call sinf / cosf /
+   logf / log10f from each toolchain's libm: values may differ in the last bit, far below INT8 resolution.
 
    No heap, no libc beyond <math.h> (sinf, cosf, logf, sqrtf). Work memory is the caller's (SAI_FEAT_WORK_FLOATS). */
 #ifndef SAI_FEATURES_H
@@ -20,6 +22,15 @@ extern "C" {
 
 typedef enum { SAI_FEAT_OK = 0, SAI_FEAT_BAD_ARG = 1 } sai_feat_status_t;
 
+/* FFT tables generated with the model (no trigonometry at run time, identical on every toolchain):
+   window[i] = Hann window of the frame (n_fft samples), cos_tw[j] / sin_tw[j] = cos / sin of -2 pi j / n_fft,
+   j < n_fft / 2. NULL: computed with sinf / cosf. */
+typedef struct {
+    const float *window;
+    const float *cos_tw;
+    const float *sin_tw;
+} sai_fft_tables_t;
+
 /* Log band energies of one window (vibration, current, ...): Hann window, zero pad to n_fft (power of two,
    <= SAI_FEAT_MAX_FFT), power spectrum of bins 1..n_fft/2, `bands` equal-width bands,
    out[b] = log10(energy_b / n + 1e-6). */
@@ -30,8 +41,8 @@ sai_feat_status_t sai_band_energy(const float *x, int n, int n_fft, int bands, f
    `bands` bands given by edges[0..bands] (bin indices, increasing, edges[bands] = n_fft/2 + 1; generated with the
    model), out[b * frames + f] = log(1 + mean magnitude). Frames: 1 + (n - n_fft) / (n_fft / 2). */
 int sai_logband_frames(int n, int n_fft);
-sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, const int *edges, float *work,
-                                   float *out);
+sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, const int *edges,
+                                   const sai_fft_tables_t *tab, float *work, float *out);
 /* work for sai_logband_stft: 2 * n_fft floats (re + im of one frame) */
 #define SAI_LOGBAND_WORK_FLOATS(n_fft) (2 * (n_fft))
 
@@ -50,7 +61,10 @@ typedef struct {
 } sai_rocket_kernel_t;
 
 sai_feat_status_t sai_rocket(const float *x, int channels, int n, int n_kernels, const sai_rocket_kernel_t *kernels,
-                             const float *weights, const uint8_t *chans, float *work, float *out);
+                             const float *weights, const uint8_t *chans, const float *feat_a, const float *feat_b,
+                             float *work, float *out);
+/* feat_a / feat_b (ROCKET and MiniRocket): optional per-feature standardisation, value * feat_a[k] + feat_b[k]
+   (the scaler the head was trained with); NULL for raw features. */
 
 /* ---- int16 inputs, int8 outputs (round 9) ----------------------------------------------------------------------
    Sensors deliver int16 samples; a per-channel affine turns them into the float the model was trained on:
@@ -64,7 +78,8 @@ typedef struct {
 /* ROCKET on an int16 window [channels][n]; out (float) or outq (int8 via q) - one of them, the other NULL. */
 sai_feat_status_t sai_rocket_i16(const int16_t *x, const float *a, const float *b, int channels, int n, int n_kernels,
                                  const sai_rocket_kernel_t *kernels, const float *weights, const uint8_t *chans,
-                                 float *work, float *out, int8_t *outq, const sai_feat_q8_t *q);
+                                 const float *feat_a, const float *feat_b, float *work, float *out, int8_t *outq,
+                                 const sai_feat_q8_t *q);
 
 /* Streaming log-band spectrogram: push one int16 sample per channel as it arrives; a frame is computed every
    n_fft / 2 samples, so only n_fft samples per channel are held (ring: channels * n_fft int16, the caller's),
@@ -73,13 +88,15 @@ sai_feat_status_t sai_rocket_i16(const int16_t *x, const float *a, const float *
 typedef struct {
     int channels, n, n_fft, bands, frames;
     const int *edges;
+    const sai_fft_tables_t *tab;
     const float *a, *b;
     int16_t *ring;
     int t, fill, frame;
 } sai_logband_stream_t;
 
 sai_feat_status_t sai_logband_stream_init(sai_logband_stream_t *s, int channels, int n, int n_fft, int bands,
-                                          const int *edges, const float *a, const float *b, int16_t *ring);
+                                          const int *edges, const sai_fft_tables_t *tab, const float *a,
+                                          const float *b, int16_t *ring);
 /* 1: window complete, 0: more samples needed, -1: bad arguments. work: 2 * n_fft floats. With outq, q holds
    one quantizer per channel (q[c]). */
 int sai_logband_stream_push(sai_logband_stream_t *s, const int16_t *sample, float *work, float *out, int8_t *outq,

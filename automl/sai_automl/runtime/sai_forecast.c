@@ -59,6 +59,11 @@ void sai_fc_update(sai_fc_state_t *st, float y) {
     st->l = ln; st->b = bn;
 }
 
+static int fc_ready(const sai_fc_state_t *st) {
+    int m = st->p->season;
+    return st->t >= (uint32_t)(m > 1 ? m : 1);
+}
+
 void sai_fc_forecast(const sai_fc_state_t *st, int H, float *out) {
     const sai_fc_params_t *p = st->p;
     int m = p->season;
@@ -79,4 +84,58 @@ void sai_fc_forecast(const sai_fc_state_t *st, int H, float *out) {
             out[h - 1] = st->l + cum + sh;
         }
     }
+}
+
+int sai_fc_bank_init(sai_fc_bank_t *bk, int n, const sai_fc_params_t *params, sai_fc_state_t *st, float *seasons,
+                     float *score, uint8_t *seen, float lam, int combine) {
+    if (!bk || n < 1 || !params || !st || !seasons || !score || !seen || combine < 0 || combine > 1) return -1;
+    bk->n = n; bk->params = params; bk->st = st; bk->score = score; bk->seen = seen;
+    bk->lam = lam; bk->combine = combine;
+    float *s = seasons;
+    for (int i = 0; i < n; i++) {
+        if (sai_fc_init(&st[i], &params[i], s)) return -1;
+        s += params[i].season;
+        score[i] = 0.0f;
+        seen[i] = 0;
+    }
+    return 0;
+}
+
+void sai_fc_bank_update(sai_fc_bank_t *bk, float y) {
+    for (int i = 0; i < bk->n; i++) {
+        sai_fc_state_t *st = &bk->st[i];
+        if (fc_ready(st)) {                        /* the member's one-step forecast, before it sees y */
+            float f;
+            sai_fc_forecast(st, 1, &f);
+            float e = y - f;
+            e = e < 0.0f ? -e : e;
+            bk->score[i] = bk->seen[i] ? bk->lam * bk->score[i] + (1.0f - bk->lam) * e : e;
+            bk->seen[i] = 1;
+        }
+        sai_fc_update(st, y);
+    }
+}
+
+int sai_fc_bank_forecast(const sai_fc_bank_t *bk, int H, float *out, float *tmp) {
+    if (bk->combine == 1 && tmp) {
+        float tot = 0.0f;
+        for (int h = 0; h < H; h++) out[h] = 0.0f;
+        for (int i = 0; i < bk->n; i++) {
+            if (!bk->seen[i]) continue;
+            float s = bk->score[i] > 1e-12f ? bk->score[i] : 1e-12f;
+            float w = 1.0f / (s * s);
+            sai_fc_forecast(&bk->st[i], H, tmp);
+            for (int h = 0; h < H; h++) out[h] = out[h] + w * tmp[h];
+            tot = tot + w;
+        }
+        if (tot > 0.0f) {
+            for (int h = 0; h < H; h++) out[h] = out[h] / tot;
+            return -1;
+        }
+    }
+    int best = 0, any = 0;
+    for (int i = 0; i < bk->n; i++)
+        if (bk->seen[i] && (!any || bk->score[i] < bk->score[best])) { best = i; any = 1; }
+    sai_fc_forecast(&bk->st[best], H, out);
+    return best;
 }

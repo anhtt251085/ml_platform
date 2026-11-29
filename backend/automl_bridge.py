@@ -67,7 +67,9 @@ def to_spec(candidate: str, cfg: dict, input_spec: dict) -> dict:
     n_out = int(input_spec.get("n_out") or 1)
     kind = input_spec["kind"]
     if candidate in ("rocket", "minirocket"):      # C kernel front end -> dense head (ridge-like) on its features
-        nf = 2 * int(cfg.get("kernels", 500)) if candidate == "rocket" else 84 * max(1, int(cfg.get("features", 840)) // 84)
+        engine()
+        from sai_automl.adapters.rocket import n_features
+        nf = n_features(candidate, {"kernels": 500, "features": 840, **cfg})
         return archspec.normalize({"input": {"channels": 1, "height": 1, "width": nf}, "layers": [],
                                    "outputs": n_out})
     w, L = int(cfg.get("width", 32)), int(cfg.get("layers", 2))
@@ -229,6 +231,9 @@ class SaiProfiler:
 
 # ---- datasets -> engine handle ---------------------------------------------------------------------------------
 def handle_for(dataset_id: str, meta: dict) -> tuple[dict, str]:
+    if meta.get("kind") == "series":            # long-format time series -> a forecasting study
+        cols, _ = data.load_series(dataset_id)
+        return {"columns": cols, "name": dataset_id}, "forecasting"
     X, y, labels, _ = data.load(dataset_id)
     groups = data.load_groups(dataset_id)
     task = meta.get("task", "classification")
@@ -282,6 +287,21 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
            "constraints": {k: v for k, v in (p.get("constraints") or {}).items() if v},
            "deployment": {"profiler": "sai" if p.get("targets") else None, "targets": p.get("targets") or [],
                           "deployable_only": bool(p.get("deployable_only", True))}}
+    if task == "forecasting":                    # long-format series: rolling-origin backtests, last horizon sealed
+        H = int(p.get("horizon") or 12)
+        cfg["data"] = {"handle": True, "target": "y", "entity": "series", "time": "t"}
+        cfg["forecast"] = {"horizon": H, "season": int(p["season"]) if p.get("season") else None,
+                           "context": int(p.get("context") or max(2 * H, 24)), "test_windows": 1}
+        cfg["protocol"]["primary_metric"] = p.get("primary_metric") or "mase"
+        cfg["protocol"].pop("test", None)
+        cfg["protocol"]["split"] = "auto"
+        cfg["quantization"] = {"mode": "none"}
+        cfg["robustness"] = {"select_on": "clean"}
+        cfg["search"]["front_end"] = {}
+        cfg["search"]["objectives"] = ["primary"]
+        cfg["constraints"] = {}
+        # on-device forecasters (C runtime) are the deployable ones; SAI profiles neural networks, not these
+        cfg["deployment"] = {"profiler": None, "targets": [], "deployable_only": bool(p.get("deployable_only", True))}
     if p.get("max_trials"):
         cfg["search"]["max_trials"] = int(p["max_trials"])
     if p.get("max_minutes"):
@@ -295,7 +315,7 @@ def run_job(ctx, p: dict):
     from sai_automl import profiler as eng_profiler
     from sai_automl.study import Study
     ctx.stage("data")
-    meta = (data.load(p["dataset_id"])[3])
+    meta = data.load_meta(p["dataset_id"])
     h, task = handle_for(p["dataset_id"], meta)
     from . import store
     org = pipeline_org(ctx.id)

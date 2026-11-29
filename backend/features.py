@@ -60,9 +60,34 @@ class _Q8(ctypes.Structure):
     _fields_ = [("a", ctypes.c_float), ("b", ctypes.c_float)]
 
 
+class _FFTTab(ctypes.Structure):
+    _fields_ = [("window", ctypes.POINTER(ctypes.c_float)), ("cos_tw", ctypes.POINTER(ctypes.c_float)),
+                ("sin_tw", ctypes.POINTER(ctypes.c_float))]
+
+
+def fft_tables(n_fft: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Hann window (symmetric, n_fft points) and twiddles cos / sin(-2 pi j / n_fft), j < n_fft / 2, as float32: the
+    tables the model ships with (computed in double precision once, never on the MCU)."""
+    n = int(n_fft)
+    i = np.arange(n)
+    win = (0.5 - 0.5 * np.cos(2 * np.pi * i / (n - 1))) if n > 1 else np.zeros(1)
+    j = np.arange(n // 2)
+    return (win.astype(np.float32), np.cos(-2 * np.pi * j / n).astype(np.float32),
+            np.sin(-2 * np.pi * j / n).astype(np.float32))
+
+
+def _tab(n_fft: int):
+    """ctypes view of the tables (the arrays are kept alive on the struct)."""
+    w, c, s = fft_tables(n_fft)
+    t = _FFTTab(_p(w), _p(c), _p(s))
+    t._keep = (w, c, s)
+    return t
+
+
 class _Stream(ctypes.Structure):
     _fields_ = [("channels", ctypes.c_int), ("n", ctypes.c_int), ("n_fft", ctypes.c_int), ("bands", ctypes.c_int),
                 ("frames", ctypes.c_int), ("edges", ctypes.POINTER(ctypes.c_int)),
+                ("tab", ctypes.POINTER(_FFTTab)),
                 ("a", ctypes.POINTER(ctypes.c_float)), ("b", ctypes.POINTER(ctypes.c_float)),
                 ("ring", ctypes.POINTER(ctypes.c_int16)), ("t", ctypes.c_int), ("fill", ctypes.c_int),
                 ("frame", ctypes.c_int)]
@@ -73,8 +98,9 @@ KERNEL_TYPES = ("rocket", "minirocket")
 
 
 def feature_affine(fe: dict) -> tuple[np.ndarray, np.ndarray] | None:
-    """MiniRocket's per-feature standardisation (value * a + b, float32), from the scaler the engine fitted."""
-    st = (fe.get("params") or {}).get("standardize")
+    """ROCKET / MiniRocket per-feature standardisation (value * a + b, float32), from the scaler the engine's head
+    was fitted with (frozen in the model's frontend.json)."""
+    st = fe.get("standardize") or (fe.get("params") or {}).get("standardize")
     if not st:
         return None
     sc = np.asarray(st["scale"], np.float64)
@@ -132,7 +158,12 @@ def rocket_tables(fe: dict) -> tuple[list, list, list]:
     engine()
     from sai_automl.adapters.rocket import _kernels
     rows, w, ch = [], [], []
-    for wk, b, A, pad, chs in _kernels(int(fe["kernels"]), int(fe["channels"]), int(fe["raw_length"]), int(fe["seed"])):
+    ks = _kernels(int(fe["kernels"]), int(fe["channels"]), int(fe["raw_length"]), int(fe["seed"]))
+    if isinstance(fe.get("keep"), list):          # pruned: only the kernels the head reads, in the head's order
+        ks = [ks[i] for i in fe["keep"]]
+    elif float(fe.get("keep_fraction") or 1.0) < 1:   # before training: the size of a pruned front end
+        ks = ks[:max(1, int(round(float(fe["keep_fraction"]) * len(ks))))]
+    for wk, b, A, pad, chs in ks:
         rows.append((len(wk), len(chs), int(A), int(pad), len(w), len(ch), float(b)))
         w += [float(v) for v in wk]
         ch += [int(c) for c in chs]
@@ -164,19 +195,20 @@ def lib():
             L.sai_mfcc_frames.argtypes = [ctypes.POINTER(_Cfg), ctypes.c_int]
             L.sai_logband_frames.argtypes = [ctypes.c_int, ctypes.c_int]
             L.sai_rocket.argtypes = [fp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(_RocketKernel), fp,
-                                     ctypes.POINTER(ctypes.c_uint8), fp, fp]
+                                     ctypes.POINTER(ctypes.c_uint8), fp, fp, fp, fp]
             L.sai_logband_stft.argtypes = [fp, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                           ctypes.POINTER(ctypes.c_int), fp, fp]
+                                           ctypes.POINTER(ctypes.c_int), ctypes.POINTER(_FFTTab), fp, fp]
             i16, u8, i8 = ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_int8)
             q8 = ctypes.POINTER(_Q8)
             L.sai_rocket_i16.argtypes = [i16, fp, fp, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                         ctypes.POINTER(_RocketKernel), fp, u8, fp, fp, i8, q8]
+                                         ctypes.POINTER(_RocketKernel), fp, u8, fp, fp, fp, fp, i8, q8]
             L.sai_minirocket.argtypes = [fp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(_MiniUnit), fp,
                                          u8, fp, fp, fp, fp]
             L.sai_minirocket_i16.argtypes = [i16, fp, fp, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                              ctypes.POINTER(_MiniUnit), fp, u8, fp, fp, fp, fp, i8, q8]
             L.sai_logband_stream_init.argtypes = [ctypes.POINTER(_Stream), ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                                  ctypes.c_int, ctypes.POINTER(ctypes.c_int), fp, fp, i16]
+                                                  ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                                                  ctypes.POINTER(_FFTTab), fp, fp, i16]
             L.sai_logband_stream_push.argtypes = [ctypes.POINTER(_Stream), i16, fp, fp, i8, q8]
             _lib = L
     return _lib
@@ -266,15 +298,20 @@ def resources(fe: dict, channels: int) -> dict:
         ops = C * frames * (5 * nf * int(math.log2(nf)) + 4 * nf)
     elif fe["type"] == "rocket":
         rows, w, ch = rocket_tables({**fe, "channels": C})
-        table += 16 * len(rows) + 4 * len(w) + len(ch)
+        table += 16 * len(rows) + 4 * len(w) + len(ch) + 8 * 2 * len(rows)      # + the per-feature scaler
         ops = sum(r[1] * T + r[0] * (T + 2 * r[3] - (r[0] - 1) * r[2]) for r in rows)
     elif fe["type"] == "minirocket":
         if not fe.get("params"):              # before training (search prescreen): the structure, biases unknown
             from .automl_bridge import engine
             engine()
             from sai_automl.adapters.rocket import minirocket_fit
-            fe = {**fe, "params": minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840),
-                                                 int(fe.get("seed", 0)))}
+            p_ = minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840), int(fe.get("seed", 0)))
+            kf = float(fe.get("keep_fraction") or 1.0)
+            if kf < 1:                            # a pruned front end keeps features spread over the units
+                from sai_automl.adapters.rocket import prune_minirocket
+                n = p_["n_features"]
+                p_ = prune_minirocket(p_, np.unique(np.linspace(0, n - 1, max(8, int(round(kf * n)))).astype(int)))
+            fe = {**fe, "params": p_}
             shape = output_shape(fe, C)
         rows, bs, ch = minirocket_tables(fe)
         table += 14 * len(rows) + 12 * len(bs) + len(ch)          # + the per-feature scaler (always shipped)
@@ -296,7 +333,11 @@ def resources(fe: dict, channels: int) -> dict:
 
 def output_shape(fe: dict, channels: int) -> tuple[int, int, int]:
     if fe["type"] == "rocket":
-        return 1, 1, 2 * int(fe["kernels"])
+        if isinstance(fe.get("keep"), list):
+            return 1, 1, 2 * len(fe["keep"])
+        kf = float(fe.get("keep_fraction") or 1.0)
+        k = int(fe["kernels"])
+        return 1, 1, 2 * (k if kf >= 1 else max(1, int(round(kf * k))))
     if fe["type"] == "minirocket":
         return 1, 1, int(fe["params"]["n_features"]) if fe.get("params") else 84 * max(1, int(fe.get("n_features") or 840) // 84)
     if fe["type"] == "logband_stft":
@@ -340,10 +381,11 @@ def apply(fe: dict, raw: np.ndarray) -> np.ndarray:
         ed = (ctypes.c_int * len(edges))(*edges)
         out = np.zeros((n, ch, B, frames), np.float32)
         buf = np.zeros(B * frames, np.float32)
+        tab = _tab(nfft)
         for i in range(n):
             for c in range(ch):
                 x = np.ascontiguousarray(raw[i, c])
-                if L.sai_logband_stft(_p(x), t, nfft, B, ed, _p(work), _p(buf)):
+                if L.sai_logband_stft(_p(x), t, nfft, B, ed, ctypes.byref(tab), _p(work), _p(buf)):
                     raise ValueError("logband_stft: bad arguments (n_fft power of two <= 1024, window >= n_fft)")
                 out[i, c] = buf.reshape(B, frames)
         return out
@@ -388,9 +430,8 @@ def _apply_kernels(L, fe: dict, raw: np.ndarray, a: np.ndarray, b: np.ndarray, q
     fn = {("rocket", True): L.sai_rocket_i16, ("rocket", False): L.sai_rocket,
           ("minirocket", True): L.sai_minirocket_i16, ("minirocket", False): L.sai_minirocket}[(fe["type"], i16)]
     q = _Q8(*q8) if q8 else None
-    fa = feature_affine(fe) if fe["type"] == "minirocket" else None
+    fa = feature_affine(fe)
     extra = (_p(fa[0]), _p(fa[1])) if fa else (None, None)
-    extra = extra if fe["type"] == "minirocket" else ()
     for i in range(n):
         x = np.ascontiguousarray(xs[i])
         buf = np.zeros(nf, np.int8 if q8 else np.float32)
@@ -422,7 +463,8 @@ def stream_logband(fe: dict, raw: np.ndarray, q8: list | None = None) -> np.ndar
     a, b = input_affine(fe, C)
     ring = np.zeros(C * nfft, np.int16)
     st = _Stream()
-    if L.sai_logband_stream_init(ctypes.byref(st), C, t, nfft, B, ed, _p(a), _p(b),
+    tab = _tab(nfft)
+    if L.sai_logband_stream_init(ctypes.byref(st), C, t, nfft, B, ed, ctypes.byref(tab), _p(a), _p(b),
                                  ring.ctypes.data_as(ctypes.POINTER(ctypes.c_int16))):
         raise ValueError("logband stream: bad arguments")
     xs = quantize_input(fe, raw)
@@ -474,6 +516,12 @@ def config_header(fe: dict) -> str:
                   if fa else ["#define SAI_FRONTEND_FEAT_A 0", "#define SAI_FRONTEND_FEAT_B 0"])
     elif fe["type"] == "rocket":
         rows, w, ch = rocket_tables(fe)
+        fa = feature_affine(fe)
+        lines += (["/* per-feature standardisation the head was trained with: value * a + b */",
+                   "#define SAI_FRONTEND_FEAT_A sai_frontend_feat_a", "#define SAI_FRONTEND_FEAT_B sai_frontend_feat_b",
+                   "static const float sai_frontend_feat_a[] = {" + ", ".join(f"{float(v)!r}f" for v in fa[0]) + "};",
+                   "static const float sai_frontend_feat_b[] = {" + ", ".join(f"{float(v)!r}f" for v in fa[1]) + "};"]
+                  if fa else ["#define SAI_FRONTEND_FEAT_A 0", "#define SAI_FRONTEND_FEAT_B 0"])
         lines += [f"#define SAI_FRONTEND_WORK_FLOATS {int(fe['raw_length'])}",
                   f"#define SAI_FRONTEND_CHANNELS {int(fe['channels'])}", f"#define SAI_FRONTEND_KERNELS {len(rows)}",
                   "static const sai_rocket_kernel_t sai_frontend_kernels[] = {",
@@ -492,6 +540,14 @@ def config_header(fe: dict) -> str:
                   *([f"#define SAI_FRONTEND_RING_SAMPLES {C * int(fe['n_fft'])} /* streaming: n_fft per channel */"]
                     if int16_input(fe) else []),
                   "static const int sai_frontend_edges[] = {" + ", ".join(map(str, e)) + "};"]
+        w, cs, sn = fft_tables(int(fe["n_fft"]))
+        flt = lambda a: ", ".join(f"{float(v)!r}f" for v in a)  # noqa: E731
+        lines += ["/* FFT tables the model was trained with: no trigonometry on the MCU */",
+                  f"static const float sai_frontend_window[] = {{{flt(w)}}};",
+                  f"static const float sai_frontend_cos[] = {{{flt(cs)}}};",
+                  f"static const float sai_frontend_sin[] = {{{flt(sn)}}};",
+                  "static const sai_fft_tables_t sai_frontend_fft = { sai_frontend_window, sai_frontend_cos, "
+                  "sai_frontend_sin };"]
     else:
         lines += ["#define SAI_FRONTEND_WORK_FLOATS SAI_FEAT_WORK_FLOATS", "static const sai_mfcc_cfg_t sai_frontend_mfcc = {",
                   f"    {int(fe['sample_rate'])}, {int(fe['frame'])}, {int(fe['stride'])}, {int(fe['n_fft'])},"

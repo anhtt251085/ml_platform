@@ -23,11 +23,14 @@ def _shape(fe: dict) -> tuple[int, int]:
         nf = int(fe["n_fft"])
         frames = 1 + (T - nf) // max(1, nf // 2) if T >= nf else 0
         return C * min(int(fe["bands"]), nf // 2 + 1) * frames, 2 * nf
+    from .adapters.rocket import n_features
+    keep = float(fe.get("keep_fraction") or 1.0)
     if fe["type"] == "rocket":
-        return 2 * int(fe["kernels"]), T
+        return n_features("rocket", {"kernels": int(fe["kernels"]), "keep": keep}), T
     if fe["type"] == "minirocket":
-        n = int(fe.get("n_features") or (fe.get("params") or {}).get("n_features") or 840)
-        return 84 * max(1, n // 84), 2 * T
+        if fe.get("params"):
+            return int(fe["params"]["n_features"]), 2 * T
+        return n_features("minirocket", {"features": int(fe.get("n_features") or 840), "keep": keep}), 2 * T
     raise ValueError(f"unknown front end {fe['type']}")
 
 
@@ -45,12 +48,17 @@ def cost(fe: dict) -> dict:
         ops = C * frames * (5 * nf * int(math.log2(nf)) + 4 * nf)
     elif fe["type"] == "rocket":
         from .adapters.rocket import _kernels
-        ks = _kernels(int(fe["kernels"]), C, T, int(fe.get("seed", 0)))
-        table += sum(16 + 4 * len(w) + len(ch) for w, _, _, _, ch in ks)
+        ks = _kernels(int(fe["kernels"]), C, T, int(fe.get("seed", 0)))[:n_feat // 2]
+        table += sum(16 + 4 * len(w) + len(ch) + 16 for w, _, _, _, ch in ks)       # + the per-feature scaler
         ops = sum(len(ch) * T + len(w) * (T + 2 * pad - (len(w) - 1) * A) for w, _, A, pad, ch in ks)
     else:
         from .adapters.rocket import minirocket_fit
-        p = fe.get("params") or minirocket_fit(np.zeros((1, C, T)), n_feat, int(fe.get("seed", 0)))
+        p = fe.get("params")
+        if not p:
+            from .adapters.rocket import prune_minirocket
+            p = minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840), int(fe.get("seed", 0)))
+            if p["n_features"] > n_feat:          # pruned: features spread over the units
+                p = prune_minirocket(p, np.unique(np.linspace(0, p["n_features"] - 1, n_feat).astype(int)))
         u = p["units"]
         table += sum(14 + 12 * len(x["biases"]) + len(x["channels"]) for x in u)      # + per-feature scaler
         ops = sum(len(x["channels"]) * T + max(0, T + 2 * x["pad"] - 8 * x["dilation"]) * (11 + len(x["biases"]))

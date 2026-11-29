@@ -180,12 +180,14 @@ CANDIDATES: list[Candidate] = [
               notes="small 2-D CNN for frames / spectrograms (conv k x k SAME, max-pool 2, GAP, dense): SAI Core; "
                     "on 1-D signals when search.front_end.stft_nfft is set (spectrogram front end)"),
     Candidate("rocket", "rocket", SEQ, "sequence_raw", "rocket",
-              Space([C("kernels", [50, 100, 250, 500, 1000, 2000], default=500)]),
+              Space([C("kernels", [50, 100, 250, 500, 1000, 2000], default=500),
+                     C("keep", [1.0, 0.5, 0.25, 0.1, 0.05], default=1.0)]),
               ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
               notes="ROCKET: random dilated kernels + ridge (Dempster et al., 2020); on the MCU the kernels run in "
                     "the C front end (sai_rocket) and SAI Core compiles the dense head"),
     Candidate("minirocket", "minirocket", SEQ, "sequence_raw", "rocket",
-              Space([C("features", [168, 420, 840, 1680, 3360, 6720], default=840)]),
+              Space([C("features", [168, 420, 840, 1680, 3360, 6720], default=840),
+                     C("keep", [1.0, 0.5, 0.25, 0.1, 0.05], default=1.0)]),
               ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
               notes="MiniRocket: 84 fixed kernels, fitted biases, PPV features + ridge (Dempster et al., 2021); "
                     "on the MCU the kernels run in the C front end (sai_minirocket), SAI Core compiles the dense head"),
@@ -264,6 +266,12 @@ CANDIDATES += [
               ("numpy", "scipy"), license_status="engine", prediction_type="point", deploy=C_RUNTIME,
               notes="on-device exponential smoothing: global parameters, O(1) state update per sample; exports as C "
                     "(runtime/sai_forecast.c, export --format c)"),
+    Candidate("ets_bank", "ets_bank", FC, "series", "forecast",
+              Space([C("lam", [0.8, 0.9, 0.95, 0.98], default=0.9), C("combine", ["select", "weighted"],
+                                                                         default="select")]),
+              ("numpy", "scipy"), license_status="engine", prediction_type="point", deploy=C_RUNTIME,
+              notes="on-device bank of ETS / Theta forms (global parameters) with per-series online selection by "
+                    "the running one-step error: constant memory, no refit; exports as C"),
     Candidate("theta_online", "theta_online", FC, "series", "forecast",
               Space([C("seasonal", ["none", "add"], default="add"), F("alpha", 0.05, 0.9, default=0.3),
                      F("gamma", 0.0, 0.3, default=0.1)]),

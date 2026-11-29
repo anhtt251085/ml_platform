@@ -355,6 +355,7 @@ class Study:
                                           "channels": int(spec.get("channels") or 1),
                                           **({"kernels": int(cfg.get("kernels", 500))} if cid == "rocket" else
                                              {"n_features": int(cfg.get("features", 840))}),
+                                          "keep_fraction": float(cfg.get("keep", 1.0)),
                                           "seed": int(self.cfg["protocol"]["seeds"][0]), **inp}}
         key = json.dumps([cid, cfg, spec], sort_keys=True, default=str)
         cache_f = self.dir / "profile_cache.json"

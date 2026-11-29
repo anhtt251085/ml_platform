@@ -41,7 +41,8 @@ PORTS = {
                                      "-kernel"], "clock_hz": None},
     "qemu-virt-rv32": {"target": "md6605", "isa": "riscv", "flags": RV_FLAGS, "startup": "startup_rv32.S",
                        "emulator": ["qemu-system-riscv32", "-M", "virt", "-bios", "none", "-nographic",
-                                    "-monitor", "none", "-icount", "shift=0", "-kernel"], "clock_hz": None},
+                                    "-monitor", "none", "-icount", "shift=0", "-kernel"], "clock_hz": None,
+                       "counts": "instructions"},
     "stm32h753-nucleo": {"target": "cortex-m7", "isa": "arm", "flags": M7_FLAGS, "startup": "startup_cm7.c",
                          "emulator": None, "clock_hz": 480_000_000},
     "md6605-evb": {"target": "md6605", "isa": "riscv", "flags": RV_FLAGS, "startup": "startup_rv32.S",
@@ -97,7 +98,50 @@ def build(sai_build: Path, port: str, vectors: np.ndarray, out: Path) -> dict:
     return {"elf": str(elf), "port": port, "text": text, "data": data, "bss": bss}
 
 
-LINE = re.compile(r"^(SAI-HIL|CFG|OUT|CYC|STACK|DONE)\b(.*)$")
+def write_fe_vectors(path: Path, raw: np.ndarray, int16: bool, stream: bool):
+    """Raw windows [n, C, T] for the front-end harness (int16 counts or float sensor units), channel-major."""
+    if len(raw) == 0:
+        raise HilError("no test vectors")
+    n, C, T = raw.shape
+    flat = raw.reshape(n, -1)
+    ctype = "int16_t" if int16 else "float"
+    fmt = (lambda v: str(int(v))) if int16 else (lambda v: f"{float(np.float32(v))!r}f")
+    rows = ",\n".join("  {" + ",".join(fmt(v) for v in r) + "}" for r in flat)
+    path.write_text("/* Generated: SAI HIL raw windows for the front-end harness. */\n#include <stdint.h>\n"
+                    f"#define SAI_FE_N {n}u\n#define SAI_FE_C {C}\n#define SAI_FE_T {T}\n"
+                    f"#define SAI_FE_INT16 {int(int16)}\n#define SAI_FE_STREAM {int(stream)}\n"
+                    f"static const {ctype} sai_fe_raw[{n}][{C * T}] = {{\n{rows}\n}};\n")
+
+
+def build_frontend(sai_build: Path, app_dir: Path, port: str, raw: np.ndarray, int16: bool, stream: bool,
+                   out: Path) -> dict:
+    """The front-end harness: harness/sai_fe_hil.c + the package's own example firmware (app_dir: main_example.c,
+    sai_app.h, frontend/ with sai_frontend_config.h and the sai_features sources) + the build's libsai_model.a."""
+    p = PORTS[port]
+    out.mkdir(parents=True, exist_ok=True)
+    write_fe_vectors(out / "hil_fe_vectors.h", raw, int16, stream)
+    elf = out / f"sai_fe_hil_{port}.elf"
+    cc = cc_for(port)
+    fe = app_dir / "frontend"
+    srcs = [H / "sai_fe_hil.c", app_dir / "main_example.c", fe / "sai_features.c",
+            H / "ports" / f"{port.replace('-', '_')}.c", H / p["startup"]]
+    cmd = [cc, *p["flags"], "-ffp-contract=off", "-I", str(out), "-I", str(app_dir), "-I", str(fe), "-I",
+           str(sai_build), "-I", str(sai_build / "model"), "-I", str(H), *map(str, srcs),
+           str(sai_build / "lib" / "libsai_model.a"), "-nostartfiles", "--specs=nano.specs", "--specs=nosys.specs",
+           "-Wl,--gc-sections", "-T", str(H / "ld" / f"{port.replace('-', '_')}.ld"), "-lm", "-lgcc", "-o", str(elf)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if proc.returncode:
+        raise HilError(f"front-end harness build for {port} failed: {proc.stderr[-1500:]}")
+    size_tool = cc[:-3] + "size" if cc.endswith("gcc") else "size"
+    sz = subprocess.run([size_tool, str(elf)], capture_output=True, text=True)
+    text = data = bss = None
+    m = re.search(r"^\s*(\d+)\s+(\d+)\s+(\d+)", sz.stdout, re.M)
+    if m:
+        text, data, bss = map(int, m.groups())
+    return {"elf": str(elf), "port": port, "text": text, "data": data, "bss": bss}
+
+
+LINE = re.compile(r"^(SAI-HIL|CFG|OUT|CYCFE|CYC|STACK|DONE)\b(.*)$")
 
 
 def parse(stdout: str) -> dict:
@@ -124,6 +168,8 @@ def parse(stdout: str) -> dict:
                 outs[i] = np.frombuffer(bytes.fromhex(hexs), dtype=np.int8).astype(int).tolist()
             elif kind == "CYC":
                 res["cycles"], res["cycles_min"], res["cycles_max"] = map(int, rest[:3])
+            elif kind == "CYCFE":
+                res["frontend_cycles"], res["frontend_cycles_min"], res["frontend_cycles_max"] = map(int, rest[:3])
             elif kind == "STACK":
                 res["stack_painted"] = int(rest[0])
             elif kind == "DONE":

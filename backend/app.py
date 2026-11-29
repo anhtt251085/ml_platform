@@ -429,6 +429,36 @@ async def dataset_upload(template_id: str = Form(...), file: UploadFile = File(.
     return meta
 
 
+@app.post("/api/datasets/series")
+async def dataset_series_upload(file: UploadFile = File(...), series_col: str | None = Form(None),
+                                time_col: str | None = Form(None), value_col: str | None = Form(None),
+                                licence: str | None = Form(None), u: dict = Depends(auth.current)):
+    """Long-format time series (one row per series and time) for forecasting studies."""
+    staged = await _stage_upload(file, config.MAX_UPLOAD_BYTES)
+    try:
+        raw = staged.read_bytes()
+        meta = await run_in_threadpool(data.from_series_csv, raw, file.filename or "series.csv", licence or "unknown",
+                                       series_col or None, time_col or None, value_col or None)
+    except data.DataError as e:
+        _bad(e)
+    finally:
+        staged.unlink(missing_ok=True)
+    store.add_dataset(meta, u["org_id"])
+    auth.audit(u, "dataset_uploaded", meta["id"], {"name": meta.get("name"), "n": meta.get("n"), "kind": "series"})
+    return meta
+
+
+@app.post("/api/datasets/series-demo")
+def dataset_series_demo(body: dict | None = None, u: dict = Depends(auth.current)):
+    b = body or {}
+    try:
+        meta = data.series_demo(int(b.get("series", 12)), int(b.get("length", 144)), int(b.get("season", 12)))
+    except (data.DataError, ValueError) as e:
+        _bad(e)
+    store.add_dataset(meta, u["org_id"])
+    return meta
+
+
 class UrlIn(BaseModel):
     template_id: str
     url: str
@@ -1066,7 +1096,12 @@ def dataset_delete(did: str, u: dict = Depends(auth.current)):
 @app.get("/api/datasets/{did}/stats")
 def dataset_stats(did: str, u: dict = Depends(auth.current)):
     """Per-channel statistics overall and per class, recordings per class, for the data page."""
-    _ds(did, u)
+    if _ds(did, u).get("kind") == "series":
+        cols, meta = data.load_series(did)
+        ids, counts = np.unique(cols["series"].astype(str), return_counts=True)
+        return {"task": "forecasting", "series": [{"id": str(s), "points": int(n)} for s, n in zip(ids[:200], counts[:200])],
+                "value": {"mean": float(cols["y"].mean()), "std": float(cols["y"].std()), "min": float(cols["y"].min()),
+                          "max": float(cols["y"].max())}, "channels": [], "per_class": []}
     X, y, labels, meta = data.load(did)
     C = X.shape[1]
     flat = np.moveaxis(X, 1, 0).reshape(C, -1)
@@ -1092,7 +1127,15 @@ def dataset_stats(did: str, u: dict = Depends(auth.current)):
 @app.get("/api/datasets/{did}/samples")
 def dataset_samples(did: str, label: int | None = None, offset: int = 0, n: int = 6, u: dict = Depends(auth.current)):
     """Windows for the sample browser (series decimated to <= 256 points per channel; images as-is)."""
-    _ds(did, u)
+    if _ds(did, u).get("kind") == "series":        # time series: whole series, one per item
+        cols, _ = data.load_series(did)
+        ids = list(dict.fromkeys(cols["series"].astype(str).tolist()))
+        sel = ids[max(0, offset):max(0, offset) + max(1, min(int(n), 24))]
+        out = []
+        for s in sel:
+            v = cols["y"][cols["series"].astype(str) == s]
+            out.append({"index": ids.index(s), "group": s, "label": s, "series": [v[::max(1, len(v) // 256)].round(5).tolist()]})
+        return {"total": len(ids), "offset": int(offset), "items": out}
     X, y, labels, meta = data.load(did)
     groups = data.load_groups(did)
     idx = np.arange(len(X)) if label is None or meta.get("task") == "regression" else np.where(y == label)[0]
@@ -1513,6 +1556,9 @@ class AutoMLIn(BaseModel):
     int4: bool = False                        # also report simulated INT4 weights (research only, L6)
     augment: bool = False                     # train on field-perturbed copies (noise, drift, speed, physics)
     robust_select: bool = False               # select on the mean of clean + field-perturbed validation scores
+    horizon: int | None = None                # forecasting (time-series datasets): steps ahead
+    season: int | None = None                 # forecasting: season length in steps (12 for monthly data)
+    context: int | None = None                # forecasting: history the global models read
 
 
 @app.post("/api/automl/studies")
@@ -1647,6 +1693,41 @@ def automl_ensemble_package(jid: str, body: dict | None = None, u: dict = Depend
     return rec
 
 
+@app.post("/api/automl/studies/{jid}/c-package")
+def automl_c_package(jid: str, u: dict = Depends(auth.require("research"))):
+    """The frozen on-device forecaster as C (runtime, model header, example, test vectors), verified on the host."""
+    from . import automl_bridge
+    _automl_job(jid, u)
+    st = automl_bridge.open_study(jid)
+    if not (st.dir / "selection_manifest.json").exists():
+        raise HTTPException(409, "freeze the selection first")
+    try:
+        r = st.export("c")
+    except Exception as e:                    # noqa: BLE001 - StudyError: not an on-device forecaster
+        _bad(e)
+    auth.audit(u, "automl_c_package", jid, {"family": r.get("family")})
+    return {k: r[k] for k in ("family", "ram_bytes_per_series", "host_check")} | {
+        "files": sorted(p.name for p in Path(r["path"]).iterdir()),
+        "download": f"/api/automl/studies/{jid}/c-package.zip"}
+
+
+@app.get("/api/automl/studies/{jid}/c-package.zip")
+def automl_c_package_zip(jid: str, u: dict = Depends(auth.require("research"))):
+    from . import automl_bridge
+    _automl_job(jid, u)
+    d = automl_bridge.open_study(jid).dir / "export" / "c"
+    if not (d / "MANIFEST.json").exists():
+        raise HTTPException(404, "build the C package first (POST .../c-package)")
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(d.iterdir()):
+            z.write(f, Path("sai_forecaster") / f.name)
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{jid}_forecaster.zip"'})
+
+
 @app.get("/api/automl/studies/{jid}/packages")
 def automl_packages(jid: str, u: dict = Depends(auth.require("research"))):
     from . import automl_bridge
@@ -1728,6 +1809,9 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
             raise HTTPException(400, f"the selection is an ensemble of {len(mem)} models: choose one with "
                                      "{\"member\": index} (build one project per member, then a multi-model package)")
         man = {**man, "candidate": mem[i]["candidate"], "config": mem[i]["config"], "calibration": None}
+    if st.cfg["task"] == "forecasting":
+        raise HTTPException(400, "forecasters are not SAI networks: download the C forecaster package instead "
+                                 "(POST /api/automl/studies/{id}/c-package)")
     ispec = st.input_spec(man["config"])
     params = j["params"]
     dataset_id = params["dataset_id"]
@@ -1739,13 +1823,17 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
         fdir = st.dir / "final"
         if man["candidate"] in ("rocket", "minirocket"):
             fe = {"type": man["candidate"], "raw_length": int(X.shape[3]), "channels": int(X.shape[1])}
+            fj = fdir / "model" / "frontend.json"     # tables, pruning and the head's per-feature scaler
+            if not fj.exists():
+                raise HTTPException(409, f"the frozen {man['candidate']} model has no front-end tables: freeze it again")
+            frozen = _json.loads(fj.read_text())
             if man["candidate"] == "rocket":
                 fe.update(kernels=int(man["config"].get("kernels", 500)),
-                          seed=int((man.get("refit") or {}).get("seed", 0)))
+                          seed=int((man.get("refit") or {}).get("seed", 0)), standardize=frozen["standardize"])
+                if frozen.get("keep") is not None:
+                    fe["keep"] = [int(i) for i in frozen["keep"]]
             else:
-                if not (fdir / "model" / "frontend.json").exists():
-                    raise HTTPException(409, "the frozen MiniRocket model has no front-end tables: freeze it again")
-                fe["params"] = _json.loads((fdir / "model" / "frontend.json").read_text())
+                fe["params"] = frozen
             pj = fdir / "pipeline.json"             # the per-channel normalisation the kernels were trained on
             ps = (_json.loads(pj.read_text()).get("state") or {}) if pj.exists() else {}
             if ps.get("mean") and len(ps["mean"]) == fe["channels"]:
@@ -2226,6 +2314,7 @@ class RunIn(BaseModel):
     job_id: str
     target: str | None = None
     board_id: str | None = None
+    frontend: bool = True          # projects with a C feature front end: run raw windows through front end + model
 
 
 @app.post("/api/boards/runs")
@@ -2241,7 +2330,7 @@ def board_run(body: RunIn, u: dict = Depends(auth.current)):
     plan = commercial.check_board_run(u, bd[body.board_id]["kind"] if body.board_id else "emulated")
     allowed = None if plan["farm"] == "all" else ["emulated", "simulated"]      # enforced again when a board claims it
     try:
-        r = pipeline.start_board_run(body.job_id, body.target, body.board_id, u["org_id"], allowed)
+        r = pipeline.start_board_run(body.job_id, body.target, body.board_id, u["org_id"], allowed, body.frontend)
     except (ValueError, KeyError) as e:
         _bad(e)
     auth.audit(u, "board_run_requested", r["id"], {"job": body.job_id, "target": r["target"]})
@@ -2302,8 +2391,17 @@ def agent_package(rid: str, authorization: str | None = Header(None)):
             for f in sorted(bdir.rglob("*")):
                 if f.is_file():
                     z.write(f, Path("sai_package") / f.relative_to(bdir))
-            z.writestr("sai_package/hil_vectors.json", json.dumps(
-                np.load(config.DATA_DIR / "jobs" / run["job_id"] / "hil_vectors.npz")["x"].tolist()))
+            jd = config.DATA_DIR / "jobs" / run["job_id"]
+            z.writestr("sai_package/hil_vectors.json", json.dumps(np.load(jd / "hil_vectors.npz")["x"].tolist()))
+            if run["request"].get("frontend"):     # front end + model: the example firmware and raw windows
+                for name in ("main_example.c", "sai_app.h"):
+                    z.write(jd / name, f"sai_package/app/{name}")
+                z.write(jd / "sai_frontend_config.h", "sai_package/app/frontend/sai_frontend_config.h")
+                for name in ("sai_features.c", "sai_features.h"):
+                    z.write(features.SRC / name, f"sai_package/app/frontend/{name}")
+                fv = np.load(jd / "hil_fe_vectors.npz")
+                z.writestr("sai_package/hil_fe_vectors.json", json.dumps(
+                    {"raw": fv["raw"].tolist(), "int16": bool(fv["int16"]), "stream": bool(fv["stream"])}))
         return Response(buf.getvalue(), media_type="application/zip")
     return FileResponse(_file(run["job_id"], "package.zip"), media_type="application/zip")
 

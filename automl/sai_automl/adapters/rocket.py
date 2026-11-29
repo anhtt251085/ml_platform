@@ -119,6 +119,30 @@ def minirocket_transform(X: np.ndarray, params: dict) -> np.ndarray:
     return F
 
 
+def n_features(family: str, config: dict) -> int:
+    """Features the head reads for a configuration, after pruning (`keep`: the fraction of features, or of ROCKET
+    kernels, kept by the head's weight magnitude). Deterministic, so a deployment spec can be built from the config."""
+    keep = float(config.get("keep", 1.0))
+    if family == "minirocket":
+        total = 84 * max(1, int(config.get("features", 840)) // 84)
+        return total if keep >= 1 else max(8, int(round(keep * total)))
+    k = int(config.get("kernels", 2000))
+    return 2 * (k if keep >= 1 else max(1, int(round(keep * k))))
+
+
+def prune_minirocket(params: dict, cols) -> dict:
+    """MiniRocket tables restricted to feature columns `cols` (sorted): each unit keeps the biases whose features
+    survive, units with none are dropped. Feature order is preserved, so transform(pruned) == transform(full)[:, cols]."""
+    keep, j, units = set(int(c) for c in cols), 0, []
+    for u in params["units"]:
+        bs = [b for i, b in enumerate(u["biases"]) if j + i in keep]
+        j += len(u["biases"])
+        if bs:
+            units.append({**u, "biases": bs})
+    return {**params, "units": units, "n_features": sum(len(u["biases"]) for u in units),
+            "pruned_from": params.get("pruned_from", params["n_features"])}
+
+
 class RocketAdapter:
     def __init__(self, classification: bool, n_classes: int = 0, family: str = "rocket"):
         self.classification, self.n_classes, self.family = classification, n_classes, family
@@ -144,9 +168,27 @@ class RocketAdapter:
             ks = _kernels(int(config.get("kernels", 2000)), X.shape[1], X.shape[2], int(budget.get("seed", 0)))
             self.state = {"kernels": ks}
             F = _features(X, ks)
-        sc = StandardScaler().fit(F)
         alphas = np.logspace(-3, 3, 10)
-        m = (RidgeClassifierCV(alphas=alphas) if self.classification else RidgeCV(alphas=alphas)).fit(sc.transform(F), y)
+
+        def ridge(F_):
+            sc_ = StandardScaler().fit(F_)
+            m_ = (RidgeClassifierCV(alphas=alphas) if self.classification else RidgeCV(alphas=alphas)).fit(
+                sc_.transform(F_), y)
+            return sc_, m_
+        sc, m = ridge(F)
+        n_keep = n_features(self.family, config)
+        if n_keep < F.shape[1]:                  # prune: keep what the head weighs most, refit on it
+            imp = np.abs(np.atleast_2d(m.coef_)).sum(0)
+            if self.family == "minirocket":
+                cols = np.sort(np.argsort(-imp, kind="stable")[:n_keep])
+                self.state["minirocket"] = prune_minirocket(self.state["minirocket"], cols)
+            else:
+                kimp = imp[0::2] + imp[1::2]
+                kept = np.sort(np.argsort(-kimp, kind="stable")[:n_keep // 2])
+                cols = np.stack([2 * kept, 2 * kept + 1], 1).reshape(-1)
+                self.state.update(kernels=[ks[i] for i in kept], keep=[int(i) for i in kept])
+            F = F[:, cols]
+            sc, m = ridge(F)
         self.state.update(scaler=sc, model=m)
         if callbacks:
             callbacks(step=1, fidelity=1.0)
@@ -171,10 +213,13 @@ class RocketAdapter:
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
         (path / "model.pkl").write_bytes(pickle.dumps(self.state, protocol=5))
-        if self.state.get("minirocket"):           # the C front end's tables, readable without unpickling
-            sc = self.state["scaler"]              # + the per-feature standardisation the head was trained with
-            (path / "frontend.json").write_text(json.dumps({**self.state["minirocket"], "standardize": {
-                "mean": [float(v) for v in sc.mean_], "scale": [float(v) for v in sc.scale_]}}))
+        sc = self.state["scaler"]                  # the C front end's tables + the head's per-feature scaler,
+        std = {"mean": [float(v) for v in sc.mean_], "scale": [float(v) for v in sc.scale_]}   # without unpickling
+        if self.state.get("minirocket"):
+            (path / "frontend.json").write_text(json.dumps({**self.state["minirocket"], "standardize": std}))
+        else:
+            (path / "frontend.json").write_text(json.dumps({"type": "rocket", "keep": self.state.get("keep"),
+                                                            "n_features": int(len(sc.mean_)), "standardize": std}))
         meta = {"adapter": "rocket", "family": self.family, "sha256": file_hash(path / "model.pkl")}
         write_meta(path, meta)
         return meta

@@ -243,6 +243,34 @@ Status (engine 0.4.0): built as follows.
   - The runtime builds for Cortex-M4 and RV32IMFC.
   - Development backtests (MASE), M4 Monthly, 30 series: `ets_online` 1.025, `theta_online` 1.041. Desktop comparisons: statsmodels Theta 1.003, Comb 0.975, AutoETS 0.866 (per-series fits, not deployable as is), seasonal naive 1.319. One parameter set for every series costs accuracy against per-series fitting.
 
+### Round 10 (engine 0.11.0)
+
+- **Front end + model measured on boards:**
+  - A board run of a project with a C feature front end now feeds raw windows (int16 counts, or float) through the package's own example firmware: front end, then the model, timed apart (`CYCFE` / `CYC`).
+  - The outputs are checked bit-exactly against the host front end and SAI's exact evaluation. The same harness runs on the emulated boards and on lab agents.
+  - Emulated counts are not time. Each run reports the front-end / model ratio, an estimate (ratio x SAI's model estimate), and, where the port counts instructions (RV32), a lower bound of instructions / clock. Physical boards report milliseconds.
+  - The example firmware has `sai_frontend` / `sai_frontend_push` and `sai_model_run` entry points.
+  - Live, bearing spectrogram on MD6605: the board run matches on 8 of 8 raw windows; the front end is 9.95 % of the model's instructions, about 1.5 ms.
+- **What the measurements found:**
+  - The spectrogram front end spent most of its time in libm: `cosf` per window sample and per FFT stage, under the RV32 soft-float libm. The window and twiddles are now tables generated with the model, and the log is computed in the front end.
+  - RV32 front end: 9.76 M to 0.29 M instructions (34x), still bit-exact. Host and MCU are now bit-identical on every toolchain for the AutoML front ends (no libm call left except the correctly rounded `sqrtf`).
+  - The MiniRocket / ROCKET convolutions checked bounds and tap indices on every tap. Interior positions are now branch-free, with the same summation order (bit-identical to before).
+  - Cortex-M7: 2.6x faster.
+  - The operation-count estimate under-counts this code by about 4-10x. The measured numbers are reported next to it.
+- **Pruned kernel front ends:**
+  - ROCKET / MiniRocket keep only the features (kernels) the head weighs most (`keep`, searched: 1, 0.5, 0.25, 0.1, 0.05), then refit the head.
+  - On the official UCR test splits, MiniRocket keeps its accuracy at 5 % of 6,720 features (ECGFiveDays 1.0, GunPoint 1.0, TwoLeadECG 0.998), and ROCKET at 10 % of 2,000 kernels.
+  - ROCKET now also ships the head's per-feature standardisation (as MiniRocket in round 9).
+  - Live (bearing, Cortex-M7, `max_flash_bytes` 40,000): the search chose a pruned MiniRocket of 672 features. Exact accuracy 1.0; front end 17.9 KB flash. Round 9's 6,720-feature model needed 111 KB and scored 0.95. Its board runs (M7 and RV32) are bit-exact.
+- **Better on-device forecasts:**
+  - New `ets_bank`: every series runs a bank of 5-7 ETS / Theta forms (with and without season), each with global parameters, and the device keeps an exponentially weighted one-step error per member. It forecasts with the best member: online per-series model choice with constant memory (596 B per series at season 12).
+  - The C runtime and the C export support it; the C matches the engine and picks the same member (tested).
+  - Sealed test, M4 Monthly, 30 series (official horizon), MASE: `ets_bank` **0.734**, `ets_online` 0.801. statsforecast AutoETS on the same series was 0.799 in round 8.
+- **Forecasting in the platform:**
+  - Time-series datasets: upload a long-format CSV (series, time as a number or ISO date, value; columns guessed or named) or generate demo series.
+  - Forecasting AutoML studies take a horizon and a season. "Only forecasters that run on the MCU" restricts the search to the C-runtime families.
+  - The frozen forecaster becomes a C package from the study page (`POST /api/automl/studies/{id}/c-package`, verified on the server, downloadable as a zip). The SAI project hand-off refuses forecasters with that pointer.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

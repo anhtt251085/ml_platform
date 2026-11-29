@@ -14,8 +14,30 @@
 
 static int is_pow2(int n) { return n > 0 && (n & (n - 1)) == 0; }
 
-/* In-place iterative radix-2 complex FFT. Twiddles from sinf/cosf per stage (no tables, no heap). */
-static void fft(float *re, float *im, int n) {
+/* log for x >= FLT_MIN, deterministic on every toolchain (no libm): Cephes' logf polynomial with the same
+   operation order everywhere, so host training and MCU firmware give bit-identical values. */
+static float sai_logf(float x) {
+    union { float f; uint32_t u; } v = { x };
+    int e = (int)((v.u >> 23) & 0xffu) - 126;
+    v.u = (v.u & 0x807fffffu) | 0x3f000000u;          /* mantissa in [0.5, 1) */
+    float m = v.f;
+    if (m < 0.70710678118654752440f) { e -= 1; m = m + m - 1.0f; } else { m = m - 1.0f; }
+    float z = m * m;
+    float y = 7.0376836292e-2f;
+    y = y * m - 1.1514610310e-1f; y = y * m + 1.1676998740e-1f; y = y * m - 1.2420140846e-1f;
+    y = y * m + 1.4249322787e-1f; y = y * m - 1.6668057665e-1f; y = y * m + 2.0000714765e-1f;
+    y = y * m - 2.4999993993e-1f; y = y * m + 3.3333331174e-1f;
+    y = y * m * z;
+    float fe = (float)e;
+    y = y + -2.12194440e-4f * fe;
+    y = y + -0.5f * z;
+    float r = m + y;
+    return r + 0.693359375f * fe;
+}
+
+/* In-place iterative radix-2 complex FFT. Twiddles from the generated tables (cos / sin of -2 pi j / n, j < n/2),
+   or from sinf/cosf per stage when there are none (MFCC, band energies). No heap. */
+static void fft(float *re, float *im, int n, const sai_fft_tables_t *tab) {
     for (int i = 1, j = 0; i < n; i++) {
         int bit = n >> 1;
         for (; j & bit; bit >>= 1) j ^= bit;
@@ -28,7 +50,9 @@ static void fft(float *re, float *im, int n) {
     for (int len = 2; len <= n; len <<= 1) {
         float ang = -2.0f * SAI_PI / (float)len;
         for (int k = 0; k < len / 2; k++) {
-            float wr = cosf(ang * (float)k), wi = sinf(ang * (float)k);
+            float wr, wi;
+            if (tab) { wr = tab->cos_tw[k * (n / len)]; wi = tab->sin_tw[k * (n / len)]; }
+            else { wr = cosf(ang * (float)k); wi = sinf(ang * (float)k); }
             for (int i = 0; i < n; i += len) {
                 int a = i + k, b = i + k + len / 2;
                 float xr = re[b] * wr - im[b] * wi;
@@ -42,13 +66,14 @@ static void fft(float *re, float *im, int n) {
 
 /* Hann-windowed power spectrum of x[0..n) zero padded to n_fft; leaves |X[k]|^2 in re[0..n_fft/2].
    x may be re itself (the frame already in the FFT buffer): each sample is read before it is overwritten. */
-static void power_spectrum(const float *x, int n, int n_fft, float *re, float *im) {
+static void power_spectrum(const float *x, int n, int n_fft, float *re, float *im, const sai_fft_tables_t *tab) {
     for (int i = 0; i < n_fft; i++) {
-        float w = (i < n && n > 1) ? 0.5f - 0.5f * cosf(2.0f * SAI_PI * (float)i / (float)(n - 1)) : 0.0f;
+        float w = i >= n ? 0.0f : tab ? tab->window[i]
+                  : n > 1 ? 0.5f - 0.5f * cosf(2.0f * SAI_PI * (float)i / (float)(n - 1)) : 0.0f;
         re[i] = i < n ? x[i] * w : 0.0f;
         im[i] = 0.0f;
     }
-    fft(re, im, n_fft);
+    fft(re, im, n_fft, tab);
     for (int k = 0; k <= n_fft / 2; k++) re[k] = re[k] * re[k] + im[k] * im[k];
 }
 
@@ -57,7 +82,7 @@ sai_feat_status_t sai_band_energy(const float *x, int n, int n_fft, int bands, f
         bands > n_fft / 2)
         return SAI_FEAT_BAD_ARG;
     float *re = work, *im = work + SAI_FEAT_MAX_FFT;
-    power_spectrum(x, n, n_fft, re, im);
+    power_spectrum(x, n, n_fft, re, im, 0);
     int bins = n_fft / 2;                    /* bins 1..bins (DC dropped) */
     for (int b = 0; b < bands; b++) {
         int lo = 1 + (b * bins) / bands, hi = 1 + ((b + 1) * bins) / bands;
@@ -72,7 +97,7 @@ sai_feat_status_t sai_band_energy(const float *x, int n, int n_fft, int bands, f
 static float band_value(const float *re, const int *edges, int b) {
     float s = 0.0f;
     for (int k = edges[b]; k < edges[b + 1]; k++) s += sqrtf(re[k]);
-    return logf(1.0f + s / (float)(edges[b + 1] - edges[b]));
+    return sai_logf(1.0f + s / (float)(edges[b + 1] - edges[b]));
 }
 
 int sai_logband_frames(int n, int n_fft) {
@@ -80,8 +105,8 @@ int sai_logband_frames(int n, int n_fft) {
     return (n_fft < 2 || n < n_fft) ? 0 : 1 + (n - n_fft) / hop;
 }
 
-sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, const int *edges, float *work,
-                                   float *out) {
+sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, const int *edges,
+                                   const sai_fft_tables_t *tab, float *work, float *out) {
     int nb = n_fft / 2 + 1, frames = sai_logband_frames(n, n_fft), hop = n_fft / 2;
     if (!x || !edges || !work || !out || !is_pow2(n_fft) || n_fft > SAI_FEAT_MAX_FFT || frames < 1 || bands < 1 ||
         bands > nb || edges[0] != 0 || edges[bands] != nb)
@@ -90,7 +115,7 @@ sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, 
         if (edges[b + 1] <= edges[b]) return SAI_FEAT_BAD_ARG;
     float *re = work, *im = work + n_fft;      /* 2 * n_fft floats of work, not the MFCC-sized buffer */
     for (int f = 0; f < frames; f++) {
-        power_spectrum(x + f * hop, n_fft, n_fft, re, im);
+        power_spectrum(x + f * hop, n_fft, n_fft, re, im, tab);
         for (int b = 0; b < bands; b++) out[b * frames + f] = band_value(re, edges, b);
     }
     return SAI_FEAT_OK;
@@ -111,7 +136,8 @@ static int bad_out(const float *out, const int8_t *outq, const sai_feat_q8_t *q)
 }
 
 sai_feat_status_t sai_logband_stream_init(sai_logband_stream_t *s, int channels, int n, int n_fft, int bands,
-                                          const int *edges, const float *a, const float *b, int16_t *ring) {
+                                          const int *edges, const sai_fft_tables_t *tab, const float *a,
+                                          const float *b, int16_t *ring) {
     int nb = n_fft / 2 + 1, frames = sai_logband_frames(n, n_fft);
     if (!s || !edges || !a || !b || !ring || channels < 1 || !is_pow2(n_fft) || n_fft > SAI_FEAT_MAX_FFT ||
         frames < 1 || bands < 1 || bands > nb || edges[0] != 0 || edges[bands] != nb)
@@ -119,7 +145,7 @@ sai_feat_status_t sai_logband_stream_init(sai_logband_stream_t *s, int channels,
     for (int i = 0; i < bands; i++)
         if (edges[i + 1] <= edges[i]) return SAI_FEAT_BAD_ARG;
     s->channels = channels; s->n = n; s->n_fft = n_fft; s->bands = bands; s->frames = frames;
-    s->edges = edges; s->a = a; s->b = b; s->ring = ring;
+    s->edges = edges; s->tab = tab; s->a = a; s->b = b; s->ring = ring;
     s->t = 0; s->fill = 0; s->frame = 0;
     return SAI_FEAT_OK;
 }
@@ -136,7 +162,7 @@ int sai_logband_stream_push(sai_logband_stream_t *s, const int16_t *sample, floa
             for (int c = 0; c < C; c++) {
                 const int16_t *r = s->ring + c * nf;
                 for (int i = 0; i < nf; i++) re[i] = (float)r[i] * s->a[c] + s->b[c];
-                power_spectrum(re, nf, nf, re, im);
+                power_spectrum(re, nf, nf, re, im, s->tab);
                 for (int b = 0; b < B; b++)
                     put(band_value(re, s->edges, b), out, outq, q ? &q[c] : 0, (c * B + b) * F + s->frame);
                 for (int i = 0; i < nf - hop; i++) s->ring[c * nf + i] = s->ring[c * nf + hop + i];
@@ -165,10 +191,10 @@ static void chan_sum(const float *xf, const int16_t *xi, const float *a, const f
 
 static sai_feat_status_t rocket_any(const float *xf, const int16_t *xi, const float *a, const float *b, int channels,
                                     int n, int n_kernels, const sai_rocket_kernel_t *kernels, const float *weights,
-                                    const uint8_t *chans, float *work, float *out, int8_t *outq,
-                                    const sai_feat_q8_t *q) {
+                                    const uint8_t *chans, const float *fa, const float *fb, float *work, float *out,
+                                    int8_t *outq, const sai_feat_q8_t *q) {
     if ((!xf && (!xi || !a || !b)) || !kernels || !weights || !chans || !work || bad_out(out, outq, q) ||
-        channels < 1 || n < 2 || n_kernels < 1)
+        channels < 1 || n < 2 || n_kernels < 1 || (fa == 0) != (fb == 0))
         return SAI_FEAT_BAD_ARG;
     for (int k = 0; k < n_kernels; k++) {
         const sai_rocket_kernel_t *kr = &kernels[k];
@@ -177,28 +203,42 @@ static sai_feat_status_t rocket_any(const float *xf, const int16_t *xi, const fl
             if (chans[kr->ch_off + c] >= channels) return SAI_FEAT_BAD_ARG;
         chan_sum(xf, xi, a, b, n, chans + kr->ch_off, kr->n_ch, work);
         int span = (kr->len - 1) * kr->dilation, outs = n + 2 * kr->pad - span;
-        if (outs < 1) { put(0.0f, out, outq, q, 2 * k); put(0.0f, out, outq, q, 2 * k + 1); continue; }
+        if (outs < 1) {
+            put(fa ? 0.0f * fa[2 * k] + fb[2 * k] : 0.0f, out, outq, q, 2 * k);
+            put(fa ? 0.0f * fa[2 * k + 1] + fb[2 * k + 1] : 0.0f, out, outq, q, 2 * k + 1);
+            continue;
+        }
         int pos = 0;
         float mx = -3.402823466e+38f;
+        int lo = kr->pad < outs ? kr->pad : outs, hi = n - span + kr->pad;   /* branch-free interior, same order */
+        if (hi > outs) hi = outs;
+        if (hi < lo) hi = lo;
         for (int t = 0; t < outs; t++) {
             float s = kr->bias;
-            for (int i = 0; i < kr->len; i++) {
-                int idx = t + i * kr->dilation - kr->pad;
-                if (idx >= 0 && idx < n) s += w[i] * work[idx];
+            if (t >= lo && t < hi) {
+                const float *p = work + t - kr->pad;
+                for (int i = 0; i < kr->len; i++) s += w[i] * p[i * kr->dilation];
+            } else {
+                for (int i = 0; i < kr->len; i++) {
+                    int idx = t + i * kr->dilation - kr->pad;
+                    if (idx >= 0 && idx < n) s += w[i] * work[idx];
+                }
             }
             if (s > 0.0f) pos++;
             if (s > mx) mx = s;
         }
-        put((float)pos / (float)outs, out, outq, q, 2 * k);
-        put(mx, out, outq, q, 2 * k + 1);
+        float ppv = (float)pos / (float)outs;
+        put(fa ? ppv * fa[2 * k] + fb[2 * k] : ppv, out, outq, q, 2 * k);
+        put(fa ? mx * fa[2 * k + 1] + fb[2 * k + 1] : mx, out, outq, q, 2 * k + 1);
     }
     return SAI_FEAT_OK;
 }
 
 sai_feat_status_t sai_rocket_i16(const int16_t *x, const float *a, const float *b, int channels, int n, int n_kernels,
                                  const sai_rocket_kernel_t *kernels, const float *weights, const uint8_t *chans,
-                                 float *work, float *out, int8_t *outq, const sai_feat_q8_t *q) {
-    return rocket_any(0, x, a, b, channels, n, n_kernels, kernels, weights, chans, work, out, outq, q);
+                                 const float *feat_a, const float *feat_b, float *work, float *out, int8_t *outq,
+                                 const sai_feat_q8_t *q) {
+    return rocket_any(0, x, a, b, channels, n, n_kernels, kernels, weights, chans, feat_a, feat_b, work, out, outq, q);
 }
 
 static sai_feat_status_t minirocket_any(const float *xf, const int16_t *xi, const float *a, const float *b,
@@ -226,7 +266,26 @@ static sai_feat_status_t minirocket_any(const float *xf, const int16_t *xi, cons
             continue;
         }
         float *conv = work + n;                 /* outs <= n (pad is 0 or 4 * dilation) */
+        /* interior positions (every tap inside the window) run branch-free; the edges of a padded unit take the
+           checked path. Both add in the same order (taps 0..8, then the three weight-2 taps in order), so the
+           result is the same float as the engine's. */
+        int lo = un->pad < outs ? un->pad : outs, hi = n - 8 * d + un->pad;
+        if (hi > outs) hi = outs;
+        if (hi < lo) hi = lo;
+        int o0 = un->taps[0] * d, o1 = un->taps[1] * d, o2 = un->taps[2] * d;
         for (int t = 0; t < outs; t++) {
+            if (t == lo) {
+                for (; t < hi; t++) {
+                    const float *p = work + t - un->pad;
+                    float all = 0.0f;
+                    all += p[0]; all += p[d]; all += p[2 * d]; all += p[3 * d]; all += p[4 * d];
+                    all += p[5 * d]; all += p[6 * d]; all += p[7 * d]; all += p[8 * d];
+                    float three = 0.0f;
+                    three += p[o0]; three += p[o1]; three += p[o2];
+                    conv[t] = 3.0f * three - all;
+                }
+                if (t >= outs) break;
+            }
             float all = 0.0f, three = 0.0f;
             for (int i = 0; i < 9; i++) {
                 int idx = t + i * d - un->pad;
@@ -262,9 +321,10 @@ sai_feat_status_t sai_minirocket_i16(const int16_t *x, const float *a, const flo
 }
 
 sai_feat_status_t sai_rocket(const float *x, int channels, int n, int n_kernels, const sai_rocket_kernel_t *kernels,
-                             const float *weights, const uint8_t *chans, float *work, float *out) {
+                             const float *weights, const uint8_t *chans, const float *feat_a, const float *feat_b,
+                             float *work, float *out) {
     if (!x) return SAI_FEAT_BAD_ARG;
-    return rocket_any(x, 0, 0, 0, channels, n, n_kernels, kernels, weights, chans, work, out, 0, 0);
+    return rocket_any(x, 0, 0, 0, channels, n, n_kernels, kernels, weights, chans, feat_a, feat_b, work, out, 0, 0);
 }
 
 static float hz_to_mel(float f) { return 2595.0f * log10f(1.0f + f / 700.0f); }
@@ -284,7 +344,7 @@ sai_feat_status_t sai_mfcc(const float *audio, int n, const sai_mfcc_cfg_t *c, f
     int frames = sai_mfcc_frames(c, n), bins = c->n_fft / 2;
     float m_lo = hz_to_mel(c->f_lo), m_hi = hz_to_mel(c->f_hi);
     for (int f = 0; f < frames; f++) {
-        power_spectrum(audio + f * c->stride, c->frame, c->n_fft, re, im);
+        power_spectrum(audio + f * c->stride, c->frame, c->n_fft, re, im, 0);
         for (int m = 0; m < c->n_mels; m++) {
             /* triangle m spans mel points m, m+1, m+2 of n_mels+2 equally spaced points */
             float f0 = mel_to_hz(m_lo + (m_hi - m_lo) * (float)m / (float)(c->n_mels + 1));
