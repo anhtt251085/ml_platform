@@ -120,3 +120,25 @@ def test_sai_profiler_reports_compiled_resources(client, tmp_path):
     assert (r["flash_bytes"] or 0) > 0 or r["evidence"]["flash_bytes"] == "unavailable"
     un = prof.evaluate("random_forest", {}, seq, ["md6605"])
     assert un["md6605"]["status"] == "unsupported"
+
+
+def test_next_options_reach_the_engine_and_portfolios_stay_per_organisation(client):
+    eng = automl_bridge.engine()
+    p = {"dataset_id": "x", "ensemble": True, "distill": True, "warm_start": 3, "scheduler": "freeze_thaw",
+         "_org": "org_a"}
+    cfg = eng.validate(automl_bridge.study_config("job_x", p, "sequence_classification"))
+    assert cfg["selection"]["ensemble"] and cfg["selection"]["distill"] and cfg["search"]["warm_start"] == 3
+    assert cfg["search"]["scheduler"] == "freeze_thaw" and cfg["search"]["portfolio"].endswith("org_a.json")
+    other = automl_bridge.study_config("job_y", {**p, "_org": "org_b"}, "sequence_classification")
+    assert other["search"]["portfolio"] != cfg["search"]["portfolio"]
+    an = eng.validate(automl_bridge.study_config("job_z", p, "anomaly_detection"))     # not offered there
+    assert not an["selection"]["ensemble"] and not an["selection"]["distill"]
+
+
+def test_sai_combine_models_a_shared_workspace():
+    a = {"ram_bytes": 3000, "flash_bytes": 9000, "latency_ms": 2.0, "params": 100, "fits_board": True}
+    b = {"ram_bytes": 5000, "flash_bytes": 4000, "latency_ms": 1.0, "params": 50, "fits_board": True}
+    c = automl_bridge.SaiProfiler(tempfile.mkdtemp()).combine([a, b])
+    assert c["ram_bytes"] == 5000 and c["flash_bytes"] == 13000 and c["latency_ms"] == 3.0 and c["params"] == 150
+    assert "shared workspace" in c["evidence"]["ram_bytes"]
+    assert automl_bridge.SaiProfiler(tempfile.mkdtemp()).combine([a, {**b, "ram_bytes": None}])["ram_bytes"] is None

@@ -92,7 +92,7 @@ class ClassicalAdapter:
 
     def predict(self, X, *, output_kind: str = "auto") -> np.ndarray:
         if self.classification:
-            p = self.model.predict_proba(X)
+            p = np.asarray(self.model.predict_proba(X), np.float64)        # some libraries return float32
             classes = list(getattr(self.model, "classes_", range(p.shape[1])))
             if self.n_classes and len(classes) != self.n_classes:         # a class absent from the fold's training data
                 full = np.zeros((len(X), self.n_classes))

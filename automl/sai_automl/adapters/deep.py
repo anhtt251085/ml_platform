@@ -132,8 +132,34 @@ class DeepAdapter:
         deadline = time.time() + float(budget.get("max_seconds", 1e9))
         best, best_state, patience, bad, best_epoch = math.inf, None, int(budget.get("patience", 6)), 0, 0
         g = torch.Generator().manual_seed(int(budget.get("seed", 0)))
-        hist = []
-        for ep in range(epochs):
+        hist, start = [], 0
+        # knowledge distillation (X1): soft teacher probabilities for the training examples
+        soft = budget.get("soft_targets")
+        kd_a, kd_T = float(budget.get("kd_alpha", 0.5)), float(budget.get("kd_temperature", 2.0))
+        st = None
+        if soft is not None and self.classification:
+            st = torch.tensor(np.clip(np.asarray(soft, np.float64), 1e-8, 1.0), dtype=torch.float32)
+            st = st ** (1.0 / kd_T)
+            st = st / st.sum(1, keepdim=True)          # teacher distribution at temperature T
+
+        def batch_loss(out, b):
+            if self.classification:
+                hard = lossf(out, yt[b].to(dev))
+                if st is None:
+                    return hard
+                logp = torch.log_softmax(out / kd_T, 1)
+                kd = torch.nn.functional.kl_div(logp, st[b].to(dev), reduction="batchmean") * kd_T * kd_T
+                return (1 - kd_a) * hard + kd_a * kd
+            return lossf(out[:, 0], yt[b].to(dev))
+        # freeze-thaw (X3): continue a paused run from its saved state
+        if budget.get("resume") and Path(budget["resume"]).exists():
+            r = torch.load(budget["resume"], weights_only=False)
+            self.net.load_state_dict(r["net"])
+            opt.load_state_dict(r["opt"])
+            g.set_state(r["rng"])
+            hist, start, best, bad, best_epoch = r["hist"], r["epoch"], r["best"], r["bad"], r["best_epoch"]
+            best_state = r["best_state"]
+        for ep in range(start, epochs):
             self.net.train()
             perm = torch.randperm(N, generator=g)
             for i in range(0, N, bs):
@@ -142,7 +168,7 @@ class DeepAdapter:
                     continue
                 opt.zero_grad()
                 out = self.net(xt[b].to(dev))
-                loss = lossf(out, yt[b].to(dev)) if self.classification else lossf(out[:, 0], yt[b].to(dev))
+                loss = batch_loss(out, b)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.net.parameters(), 5.0)
                 opt.step()
@@ -165,6 +191,11 @@ class DeepAdapter:
                 callbacks(step=ep + 1, fidelity=(ep + 1) / epochs, value=vl)
             if bad >= patience or time.time() > deadline:
                 break
+        if budget.get("save_resume"):                 # the paused state (before restoring the best epoch)
+            Path(budget["save_resume"]).parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"net": self.net.state_dict(), "opt": opt.state_dict(), "rng": g.get_state(), "hist": hist,
+                        "epoch": len(hist), "best": best, "bad": bad, "best_epoch": best_epoch,
+                        "best_state": best_state}, budget["save_resume"])
         if best_state is not None:
             self.net.load_state_dict(best_state)
         qat = int(budget.get("qat_epochs", 0))
@@ -193,7 +224,7 @@ class DeepAdapter:
                         parametrize.remove_parametrizations(mod, name, leave_parametrized=False)
         self.net.to("cpu").eval()
         return {"params": int(sum(p.numel() for p in self.net.parameters())), "epochs_run": len(hist),
-                "best_epoch": best_epoch or len(hist), "best_valid_loss": best}
+                "best_epoch": best_epoch or len(hist), "best_valid_loss": best, "curve": [float(v) for v in hist]}
 
     def predict(self, X, *, output_kind: str = "auto") -> np.ndarray:
         torch = _torch()

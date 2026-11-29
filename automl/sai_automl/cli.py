@@ -1,5 +1,5 @@
 # Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
-"""automl validate | run | status | resume | leaderboard | freeze | evaluate | export | replay | capabilities"""
+"""automl validate | run | status | resume | leaderboard | freeze | evaluate | export | replay | capabilities | bench"""
 
 from __future__ import annotations
 
@@ -33,6 +33,10 @@ def main(argv=None):
     sp.add_argument("study")
     sp.add_argument("trial", type=int)
     sub.add_parser("capabilities")
+    sp = sub.add_parser("bench", help="run a benchmark suite (suite.yaml or 'builtin')")
+    sp.add_argument("suite")
+    sp.add_argument("--out", default="bench_out")
+    sp.add_argument("--budget", type=int, help="override budget_seconds")
     a = ap.parse_args(argv)
     from . import config as C
     from .study import Study, StudyError, open_study
@@ -43,6 +47,14 @@ def main(argv=None):
         elif a.cmd == "run":
             st = Study.create(C.load(a.config), a.root)
             _print(st.run())
+        elif a.cmd == "bench":
+            from . import bench
+            suite = bench.load_suite(a.suite)
+            if a.budget:
+                suite["budget_seconds"] = a.budget
+            res = bench.run(suite, a.out)
+            print((Path(a.out) / "results.md").read_text())
+            _print(res["summary"])
         elif a.cmd == "capabilities":
             from .registry import capabilities
             _print(capabilities())

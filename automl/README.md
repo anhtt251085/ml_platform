@@ -1,7 +1,8 @@
 # sai-automl — AutoML research engine
 
-Proprietary — TLA Lab. Implements the P0 core of `docs/AUTOML_SPEC_v1.0.md` as a library + CLI that the
-SAI Platform (SaaS) calls; it also runs standalone, local-first, with no cloud service.
+Proprietary — TLA Lab. Implements `docs/AUTOML_SPEC_v1.0.md` as a library + CLI. It is target-agnostic: the
+SAI Platform (SaaS) is one host that plugs in an MCU profiler; the engine also runs standalone, local-first,
+for servers, gateways or any Python application.
 
 ```bash
 pip install -e "automl[all]"          # numpy + PyYAML core; scikit-learn, torch, optuna optional
@@ -13,7 +14,27 @@ automl freeze STUDY                    # selection manifest; the test set is sti
 automl evaluate STUDY --sealed-test    # opens the test set once
 automl export STUDY --format onnx      # verified against the native model on development inputs
 automl replay STUDY TRIAL
+automl bench builtin --out bench_out  # or a suite.yaml; same split and budget for every system
 ```
+
+Python:
+
+```python
+from sai_automl import AutoML
+aml = AutoML("tabular_classification", study="churn", preset="standard",
+             selection={"ensemble": True}, deployment={"profiler": "host"})
+aml.fit(data=df, target="churned", entity="customer_id")   # or aml.fit(X, y, groups=...)
+aml.freeze(); aml.evaluate(); aml.predict(new_df)
+```
+
+Tasks: tabular / sequence classification and regression, anomaly detection, forecasting. After the search:
+resource-aware ensembles (`selection.ensemble`), teacher → student distillation (`selection.distill`),
+freeze-thaw for deep models (`search.scheduler: freeze_thaw`), warm start from past studies
+(`search.warm_start`, portfolio per tenant via `search.portfolio`).
+
+Extending: register a model or a deployment profiler from Python (`sai_automl.plugins`), from an installed
+package (entry point group `sai_automl.plugins`), or name a custom adapter class in the study file:
+`models: [{id: my_net, adapter: "my_pkg.models:MyAdapter", tasks: [tabular_regression]}]`.
 
 Design rules taken from the spec: generalize the experiment machinery, not the predictor; workers never see
 test rows; preprocessing is fitted per fold; unsafe split plans are refused; a candidate that cannot run is

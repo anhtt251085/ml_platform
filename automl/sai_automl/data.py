@@ -136,6 +136,12 @@ def load(cfg: dict, handle: dict | None = None) -> Dataset:
     """Build the Dataset a study config describes. `handle` (host application) is a dict with arrays:
     {"X": [N, C, T] or [N, F], "y": [N], "groups": [N] optional, "classes": [...], "feature_names": [...]}."""
     task, d = cfg["task"], cfg["data"]
+    if handle is not None and "columns" in handle:          # a data frame / column dict from the Python API
+        cols = {str(k): _as_column(v) for k, v in handle["columns"].items()}
+        ds = _from_columns(task, cols, d)
+        source = {"handle": handle.get("name", "columns"), "sha256": _hash_arrays(cols)}
+        ds.manifest = manifest(ds, source)
+        return ds
     if handle is not None:
         ds = _from_handle(task, handle)
         source = {"handle": handle.get("name", "in-memory"), "sha256": _hash_arrays(handle)}
@@ -156,6 +162,21 @@ def load(cfg: dict, handle: dict | None = None) -> Dataset:
         source = {"path": str(path), "sha256": sha256_file(path), "bytes": path.stat().st_size}
     ds.manifest = manifest(ds, source)
     return ds
+
+
+def _as_column(v) -> np.ndarray:
+    a = np.asarray(v)
+    if a.dtype.kind in "biuf":
+        return a.astype(np.float64)
+    vals = [str(x) for x in a.tolist()]
+    return _typed(vals)
+
+
+def frame_to_columns(df) -> dict:
+    """pandas DataFrame (or anything with .columns and [] access) -> {name: numpy array}."""
+    if isinstance(df, dict):
+        return {str(k): np.asarray(v) for k, v in df.items()}
+    return {str(c): np.asarray(df[c]) for c in df.columns}
 
 
 def _hash_arrays(h: dict) -> str:
@@ -237,6 +258,16 @@ def _from_columns(task: str, cols: dict[str, np.ndarray], d: dict) -> Dataset:
         raise DataError(f"sequence channels must be numeric; categorical columns {cat} belong in static covariates "
                         "(an ongoing feature)")
     y, classes = _encode_target(task, cols[tgt], None, d.get("normal_label", "normal"))
+    if task == "forecasting":
+        feats = list(d.get("past_covariates") or []) + list(d.get("future_covariates") or [])
+        bad = [f for f in feats if f not in cols or cols[f].dtype == object]
+        if bad:
+            raise DataError(f"covariates must be numeric columns: {bad}")
+        ent = cols[d["entity"]].astype(str).astype(object) if d.get("entity") else None
+        tm = cols[d["time"]]
+        if tm.dtype == object:
+            raise DataError("the time column must be numeric (seconds, steps, epoch time)")
+        return Dataset("series", task, feats, y, {f: cols[f] for f in feats}, [], ent, None, tm, None)
     ent = cols[d["entity"]].astype(str).astype(object) if d.get("entity") else None
     run = cols[d["run"]].astype(str).astype(object) if d.get("run") else None
     tm = cols[d["time"]] if d.get("time") else None
@@ -254,6 +285,18 @@ def quality(ds: Dataset) -> list[dict]:
     def add(check, severity, detail):
         out.append({"check": check, "severity": severity, "detail": detail})
 
+    if ds.kind == "series":
+        ent = ds.entity if ds.entity is not None else np.array(["s0"] * ds.n, dtype=object)
+        for e in set(ent.tolist()):
+            t = ds.time[ent == e]
+            if len(np.unique(t)) != len(t):
+                add("duplicate_timestamps", "error", f"series {e} has duplicate timestamps")
+                break
+            dt = np.diff(np.sort(t))
+            if len(dt) and np.ptp(dt) > 1e-9 * max(1.0, float(np.abs(dt).max())):
+                add("irregular_spacing", "warning", f"series {e} is not evenly spaced (models assume a fixed step)")
+                break
+        return out
     if ds.kind == "sequence_windows":
         X = ds.windows
         if not np.isfinite(X).all():

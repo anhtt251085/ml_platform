@@ -92,6 +92,8 @@ adaptive (ACI) intervals, conformal anomaly thresholds with an honest false-alar
 
 ### Next (quarter)
 
+Status (engine 0.3.0): X1-X7 are built, and the engine is target-agnostic: plugins (entry points or `adapter: "pkg.mod:Class"` in a study file), a host profiler for non-MCU targets, a Python estimator API, and per-tenant warm-start portfolios. Limits kept honest: distillation uses the best single model as teacher (not foundation models or ensembles yet), TabPFN needs its licence accepted, ensembles hand off to SAI one member per project (the multi-model page packages them), and the benchmark runner ships with synthetic suites only; public suite manifests are still to add. First run of the builtin suite (15 s budget, smoke preset): FLAML beat the engine on both synthetic tabular sets, so tabular presets are the next thing to tune.
+
 | # | Feature | Why | Fit | Effort |
 |---|---|---|---|---|
 | X1 | **Teacher -> student distillation**: train a large teacher (TabPFN-2.5 / TabICLv2 for tabular, Chronos-2 / TiRex for series, or the best ensemble) and distil into SAI-deployable students (CNN / TCN / GRU) inside the search | foundation models beat tuned ensembles but cannot run on an MCU [12-18] | the student is the deployable; teacher licence and weight hashes recorded (spec section 2) | M-L |

@@ -1410,6 +1410,9 @@ class AutoMLIn(BaseModel):
     quantization: str = "ptq"                 # none | ptq | qat (N3)
     front_end: dict = {}                      # {"window": [...], "decimate": [...]} (N5)
     anomaly_far: float = 0.01                 # target false-alarm rate per window (N6 / N7)
+    ensemble: bool = False                    # resource-aware post-hoc ensemble (X2)
+    distill: bool = False                     # teacher -> deployable student distillation (X1)
+    warm_start: int = 0                       # configurations from this organisation's past studies (X6)
 
 
 @app.post("/api/automl/studies")
@@ -1426,7 +1429,7 @@ def automl_start(body: AutoMLIn, u: dict = Depends(auth.require("research"))):
     p = body.model_dump()
     p["targets"] = targets
     try:
-        automl_bridge.engine().validate(automl_bridge.study_config("job_validation", {**p, "_template": store.template(d.get("template") or "") or {}}, task))
+        automl_bridge.engine().validate(automl_bridge.study_config("job_validation", {**p, "_org": u["org_id"], "_template": store.template(d.get("template") or "") or {}}, task))
     except Exception as e:                    # noqa: BLE001 - ConfigError lists every problem
         _bad(e)
     _busy(pipeline.active_jobs("automl", lambda q: q.get("dataset_id") == body.dataset_id, u["org_id"]),
@@ -1520,6 +1523,13 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
         raise HTTPException(409, "freeze the selection first")
     import json as _json
     man = _json.loads((st.dir / "selection_manifest.json").read_text())
+    if man.get("ensemble"):                    # one member becomes a project; the platform's multi-model flow
+        mem = man["ensemble"]["members"]       # packages several projects on one board
+        i = (body or {}).get("member")
+        if not isinstance(i, int) or not 0 <= i < len(mem):
+            raise HTTPException(400, f"the selection is an ensemble of {len(mem)} models: choose one with "
+                                     "{\"member\": index} (build one project per member, then a multi-model package)")
+        man = {**man, "candidate": mem[i]["candidate"], "config": mem[i]["config"], "calibration": None}
     ispec = st.input_spec(man["config"])
     try:
         spec = automl_bridge.to_spec(man["candidate"], man["config"], ispec)

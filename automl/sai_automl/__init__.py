@@ -8,7 +8,7 @@ Python API (mirrors the CLI):
 
 Heavy libraries (scikit-learn, PyTorch, Optuna, boosting) are imported only inside adapters and trials."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def validate(cfg: dict) -> dict:
@@ -24,6 +24,13 @@ def create(cfg: dict, root="runs", handle: dict | None = None):
 def open_study(root, study_id: str):
     from .study import open_study as o
     return o(root, study_id)
+
+
+def __getattr__(name):
+    if name == "AutoML":
+        from .api import AutoML
+        return AutoML
+    raise AttributeError(name)
 
 
 def capabilities() -> dict:

@@ -43,6 +43,8 @@ from .trial import asha_rungs, load_subset, make_adapter, quantizable, run_trial
 
 STATES = ("CREATED", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED")
 TRIAL_STATES = ("QUEUED", "RUNNING", "PRUNED", "COMPLETED", "FAILED", "SKIPPED", "CANCELLED")
+SEARCH_STAGES = ("defaults", "warmstart", "random", "tpe", "thaw")
+LEADER_STAGES = ("shortlist", "distill", "ensemble")
 EPOCHS = {"smoke": 12, "standard": 40, "thorough": 80, "research": 60}
 
 
@@ -206,7 +208,11 @@ class Study:
         if ds.manifest["blocked"]:
             raise StudyError("data checks failed: " + "; ".join(f"{b['check']}: {b['detail']}" for b in ds.manifest["blocked"]))
         man = protocol.load_manifest_file(cfg["protocol"]["split_manifest"]) if cfg["protocol"]["test"] == "manifest" else None
-        sp = protocol.plan(ds, cfg["protocol"], man)
+        if cfg["task"] == "forecasting":
+            from . import forecasting
+            sp = forecasting.plan(ds, cfg)
+        else:
+            sp = protocol.plan(ds, cfg["protocol"], man)
         sdir.mkdir(parents=True, exist_ok=True)
         tmp = sdir / ".creating"
         tmp.write_text("1")
@@ -244,8 +250,13 @@ class Study:
 
     def _candidates(self) -> tuple[list, list]:
         meta = json.loads((self.dir / "data" / "dev.npz.json").read_text())
-        kind = "tabular" if meta["kind"] == "tabular" else "sequence"
-        ids = [c.id for c in registry.CANDIDATES] if self.cfg["models"] == "auto" else self.cfg["models"]
+        kind = meta["kind"] if meta["kind"] in ("tabular", "series") else "sequence"
+        from . import plugins
+        plugins.register_config_models(self.cfg)
+        ids = [c.id for c in registry.CANDIDATES if not c.foundation] if self.cfg["models"] == "auto" else \
+            [m["id"] if isinstance(m, dict) else m for m in self.cfg["models"]]
+        prof_name = self.cfg["deployment"].get("profiler")
+        prof = profiler.get(prof_name) if prof_name else None
         run, skip = [], []
         for cid in ids:
             try:
@@ -253,7 +264,8 @@ class Study:
             except KeyError as e:
                 skip.append((cid, str(e).strip("'\"")))
                 continue
-            why = registry.compatible(c, self.cfg["task"], kind, self.cfg["deployment"].get("deployable_only"))
+            why = registry.compatible(c, self.cfg["task"], kind, self.cfg["deployment"].get("deployable_only"),
+                                      prof, self.input_spec())
             (skip.append((c.id, why)) if why else run.append(c))
         return run, skip
 
@@ -317,7 +329,7 @@ class Study:
             vals.append(float(v))
         return vals
 
-    def _spec(self, tid, cand, cfg, seeds, fidelity, stage, prune=None) -> dict:
+    def _spec(self, tid, cand, cfg, seeds, fidelity, stage, prune=None, extra=None) -> dict:
         e = self.cfg["execution"]
         dev = e["device"]
         if dev == "auto":
@@ -328,7 +340,7 @@ class Study:
                 "budget": {"threads": e["cpu_threads_per_trial"], "device": dev,
                            "max_epochs": EPOCHS.get(self.cfg["search"]["preset"], 30),
                            "trial_seconds": self.cfg["search"]["trial_timeout_seconds"]},
-                "prune": prune}
+                "prune": prune, **(extra or {})}
 
     def _executor(self):
         e = self.cfg["execution"]
@@ -349,11 +361,11 @@ class Study:
         lk.write_text(str(os.getpid()))
         return lk
 
-    def _execute(self, ex, tid, cand, cfg, seeds, fidelity, stage, prune=None) -> dict:
+    def _execute(self, ex, tid, cand, cfg, seeds, fidelity, stage, prune=None, extra=None) -> dict:
         self.store.update(tid, status="RUNNING", started=time.time())
         if self._prescreen_on():
             self.store.update(tid, resources=self.resources(cand, cfg))
-        res = ex.run(self._spec(tid, cand, cfg, seeds, fidelity, stage, prune))
+        res = ex.run(self._spec(tid, cand, cfg, seeds, fidelity, stage, prune, extra))
         st = res.get("status", "FAILED")
         self.store.update(tid, status=st if st in TRIAL_STATES else "FAILED", reason=res.get("reason"), result=res,
                           finished=time.time())
@@ -395,16 +407,16 @@ class Study:
         # resume: unfinished trials re-run under the same id (idempotent: same spec, same seeds)
         for t in self.store.trials():
             if t["status"] in ("QUEUED", "RUNNING"):
-                self._execute(ex, t["id"], t["candidate"], t["config"], t["seeds"], t["fidelity"], t["stage"])
+                self._execute(ex, t["id"], t["candidate"], t["config"], t["seeds"], t["fidelity"], t["stage"],
+                              None, self._extra_of(t))
         rng = np.random.default_rng(int(s["seed"]))
 
         def n_search():
-            return sum(1 for t in self.store.trials() if t["stage"] in ("defaults", "random", "tpe")
-                       and t["status"] != "SKIPPED")
+            return sum(1 for t in self.store.trials() if t["stage"] in SEARCH_STAGES and t["status"] != "SKIPPED")
 
         def first_folds():
             return [t["result"]["first_fold"] for t in self.store.trials()
-                    if t["status"] == "COMPLETED" and t["stage"] in ("defaults", "random", "tpe")
+                    if t["status"] == "COMPLETED" and t["stage"] in SEARCH_STAGES
                     and t["result"].get("first_fold") is not None]
 
         def prune_info():
@@ -456,6 +468,21 @@ class Study:
                 continue
             tid = self.store.add("defaults", c.id, d, seed0, 1.0)
             self._execute(ex, tid, c.id, d, seed0, 1.0, "defaults", prune_info() if s["scheduler"] == "asha" else None)
+        # stage 1b: warm start from the portfolio of past studies (X6)
+        if s.get("warm_start") and not any(t["stage"] == "warmstart" for t in self.store.trials()):
+            from . import portfolio
+            run_ids = {c.id for c in run_c}
+            for sug in portfolio.suggest(self.portfolio_path(), self.meta_features(), int(s["warm_start"]),
+                                         exclude_study=self.cfg["study"]):
+                if sug["candidate"] not in run_ids or not budget_left():
+                    continue
+                c = registry.get(sug["candidate"])
+                names = {p_.name for p_ in self.space(c).params}
+                cfg_ = {**self.space(c).defaults(ctx), **{k: v for k, v in sug["config"].items() if k in names}}
+                if self.space(c).valid(cfg_) or not screen("warmstart", c, cfg_)[0]:
+                    continue
+                tid = self.store.add("warmstart", c.id, cfg_, seed0, 1.0)
+                self._execute(ex, tid, c.id, cfg_, seed0, 1.0, "warmstart")
         # stage 2: seeded random exploration (mandatory comparator); stage 3: TPE
         tpe = None
         if s["sampler"] == "tpe":
@@ -485,9 +512,17 @@ class Study:
                 if s["sampler"] == "defaults":
                     break
                 if tpe is None or n_random < s["startup_random_trials"]:
-                    c = run_c[int(rng.integers(len(run_c)))]
-                    sp_ = self.space(c)
-                    cfg = sp_.sample(rng, ctx=ctx) if sp_.params else {}
+                    tried = {(t["candidate"], json.dumps(t["config"], sort_keys=True)) for t in self.store.trials()}
+                    for _attempt in range(20):            # never re-run an identical configuration
+                        c = run_c[int(rng.integers(len(run_c)))]
+                        sp_ = self.space(c)
+                        cfg = sp_.sample(rng, ctx=ctx) if sp_.params else {}
+                        if (c.id, json.dumps(cfg, sort_keys=True)) not in tried:
+                            break
+                    else:
+                        n_screened[0] += 1
+                        n_random += 1
+                        continue
                     stage, ot = "random", None
                     n_random += 1
                     if not screen(stage, c, cfg)[0]:
@@ -514,17 +549,21 @@ class Study:
                         self.store.update(last["id"], optuna={**ot, "values": worst, "constraint": [viol], "state": "COMPLETE"})
                         continue
                     tr.set_user_attr("constraint", [0.0])
-                tid = self.store.add(stage, c.id, cfg, seed0, 1.0, optuna=ot)
-                batch.append((tid, c.id, cfg, stage, ot, batch_trial if stage == "tpe" else None))
+                fid, ext = 1.0, None
+                if s["scheduler"] == "freeze_thaw" and c.adapter == "deep":
+                    fid = min(1.0, s["freeze_thaw"]["probe_epochs"] / EPOCHS.get(s["preset"], 30))
+                    ext = {"probe": True} if fid < 1.0 else None
+                tid = self.store.add(stage, c.id, cfg, seed0, fid, optuna=ot)
+                batch.append((tid, c.id, cfg, stage, ot, batch_trial if stage == "tpe" else None, fid, ext))
             if not batch:
                 if n_screened[0] > screened_before:   # every sample this round was screened out: sample again
                     continue
                 break
             with ThreadPoolExecutor(max_workers=par) as pool:
-                futs = [pool.submit(self._execute, ex, tid, cid, cfg, seed0, 1.0, stage, prune_info())
-                        for tid, cid, cfg, stage, _, _ in batch]
+                futs = [pool.submit(self._execute, ex, tid, cid, cfg, seed0, fid, stage, prune_info(), ext)
+                        for tid, cid, cfg, stage, _, _, fid, ext in batch]
                 results = [f.result() for f in futs]
-            for (tid, cid, cfg, stage, ot, tr), res in zip(batch, results):
+            for (tid, cid, cfg, stage, ot, tr, _f, _e), res in zip(batch, results):
                 if tr is not None:
                     import optuna
                     vals = None
@@ -539,14 +578,189 @@ class Study:
                             else optuna.trial.TrialState.FAIL
                         tpe.tell(tr, state=st_)
                         self.store.update(tid, optuna={**ot, "state": st_.name})
-        # stage 4: shortlist re-evaluation across seeds (full budget)
+            if s["scheduler"] == "freeze_thaw":
+                self._thaw(ex, seed0, budget_left)
+        if s["scheduler"] == "freeze_thaw" and not (stop and stop.is_set()):
+            self._thaw(ex, seed0, lambda: not (stop and stop.is_set()), force_min=1)
+        # stage 4: shortlist re-evaluation across seeds (full budget); 5: distillation (X1); 6: ensembles (X2)
         if not (stop and stop.is_set()):
             self._shortlist(ex, stop)
+            if not (stop and stop.is_set()) and self.cfg["selection"].get("distill"):
+                self._distill(ex, stop)
             if not (stop and stop.is_set()):
                 self._profile()
+            if not (stop and stop.is_set()) and self.cfg["selection"].get("ensemble"):
+                self._ensemble()
         self._write_leaderboard()
+        if not (stop and stop.is_set()) and self.cfg["search"].get("warm_start") is not None:
+            self._record_portfolio()
         self.store.set("state", "COMPLETED" if not (stop and stop.is_set()) else "PAUSED")
         return self.status()
+
+    def _extra_of(self, t) -> dict | None:
+        """The role of a stored trial (probe, thaw, distilled student), so a resumed study re-runs it identically."""
+        if t["stage"] in ("random", "tpe") and (t["fidelity"] or 1.0) < 1.0:
+            return {"probe": True}
+        if t["stage"] == "thaw":
+            src = self.store.get("thaw_src", {}).get(str(t["id"]))
+            return {"resume_from": str(self.dir / "trials" / str(src))} if src else None
+        if t["stage"] == "distill":
+            te = self.store.get("teacher_of", {}).get(str(t["id"]))
+            return {"teacher": te} if te else None
+        return None
+
+    # -- freeze-thaw (X3) ------------------------------------------------------------------------------------------
+    def _thaw(self, ex, seed0, ok_fn, force_min: int = 0):
+        from . import freeze_thaw
+        s = self.cfg["search"]
+        trials = {t["id"]: t for t in self.store.trials()}
+        probes = [(tid, (t["result"] or {}).get("curve")) for tid, t in trials.items()
+                  if t["status"] == "COMPLETED" and (t["result"] or {}).get("probe")]
+        src = self.store.get("thaw_src", {})
+        for pid in freeze_thaw.promote(probes, set(src.values()), int(s["freeze_thaw"]["eta"]),
+                                       EPOCHS.get(s["preset"], 30), force_min):
+            if not ok_fn():
+                return
+            pt = trials[pid]
+            tid = self.store.add("thaw", pt["candidate"], pt["config"], seed0, 1.0)
+            src[str(tid)] = pid
+            self.store.set("thaw_src", src)
+            self._execute(ex, tid, pt["candidate"], pt["config"], seed0, 1.0, "thaw", None,
+                          {"resume_from": str(self.dir / "trials" / str(pid))})
+
+    # -- distillation (X1) -----------------------------------------------------------------------------------------
+    def _distill(self, ex, stop=None):
+        """Teacher = the best shortlisted model (by the primary metric, whatever its resources); students = the best
+        other shortlisted configuration of up to three candidates (deployable ones by default). Each fold refits
+        the teacher on that fold's training part, so no validation label reaches the student."""
+        d = self.cfg["selection"]["distill"]
+        rows = [r for r in self.leaderboard() if r["stage"] == "shortlist"]
+        if len(rows) < 2:
+            return
+        sign = 1 if self.lower_better else -1
+        teacher = min(rows, key=lambda r: sign * r["primary"])
+        tdone = {(t["candidate"], json.dumps(t["config"], sort_keys=True)) for t in self.store.trials()
+                 if t["stage"] == "distill"}
+        prof = self.cfg["deployment"].get("profiler")
+        cls = C.task_family(self.cfg["task"]) == "classification"
+        seen, students = set(), []                 # a smaller configuration of the teacher's family may be a student
+        for r in rows:
+            c = registry.get(r["candidate"])
+            if r["trial"] == teacher["trial"] or r["candidate"] in seen or c.adapter == "foundation" \
+                    or (cls and c.adapter != "deep"):
+                continue
+            if d["students"] == "deployable":
+                if not r["feasible"] or (prof == "sai" and not self._deploy(c.id).get("sai")):
+                    continue
+            elif isinstance(d["students"], list) and r["candidate"] not in d["students"]:
+                continue
+            seen.add(r["candidate"])
+            students.append(r)
+        te = {"candidate": teacher["candidate"], "config": teacher["config"], "trial": teacher["trial"],
+              "alpha": d["alpha"], "temperature": d["temperature"]}
+        tof = self.store.get("teacher_of", {})
+        for r in students[:3]:
+            if stop and stop.is_set():
+                return
+            if (r["candidate"], json.dumps(r["config"], sort_keys=True)) in tdone:
+                continue
+            tid = self.store.add("distill", r["candidate"], r["config"], r["seeds"], 1.0)
+            tof[str(tid)] = te
+            self.store.set("teacher_of", tof)
+            self._execute(ex, tid, r["candidate"], r["config"], r["seeds"], 1.0, "distill", None, {"teacher": te})
+
+    # -- ensembles (X2) --------------------------------------------------------------------------------------------
+    def _ensemble(self):
+        from . import ensemble as E
+        from . import profiler as PR
+        if any(t["stage"] == "ensemble" for t in self.store.trials()):
+            return
+        notes = self.store.get("notes", [])
+
+        def note(msg):
+            self.store.set("notes", notes + [msg])
+        rows = [r for r in self.leaderboard() if r["stage"] in ("shortlist", "distill")]
+        if len(rows) < 2:
+            return note("ensemble: fewer than two leaderboard models")
+        fe_key = lambda r: (lambda f: (f["window"], f["decimate"]))(preprocess.front_end(self.cfg, r["config"]))  # noqa: E731
+        k0 = fe_key(rows[0])
+        rows = [r for r in rows if fe_key(r) == k0]
+        oofs = {}
+        for r in rows:
+            f = self.dir / "trials" / str(r["trial"]) / "predictions_dev.json"
+            if f.exists():
+                oofs[r["trial"]] = E.load_oof(f, "pred_int8" if str(r.get("metric_basis", "")).startswith("int8") else "pred")
+        if len(oofs) < 2:
+            return note("ensemble: fewer than two models share the front end and have out-of-fold predictions")
+        ids = sorted(set.intersection(*[set(o) for o in oofs.values()]))
+        if not ids:
+            return note("ensemble: the models' out-of-fold predictions share no example")
+        first = next(iter(oofs.values()))
+        meta = json.loads((self.dir / "data" / "dev.npz.json").read_text())
+        n_cls = len(meta["classes"])
+        y = np.asarray([first[i][1] for i in ids])
+        if n_cls:
+            y = y.astype(np.int64)
+        rul = self.primary == "rul_score" or "rul" in str(self.cfg["data"].get("target", "")).lower()
+        task = self.cfg["task"]
+        preds = {tid: np.asarray([o[i][0] for i in ids], np.float64) for tid, o in oofs.items()}
+        score = lambda p, yy=y: M.value(M.compute(task, yy, p, n_cls, rul), self.primary)  # noqa: E731
+        res_by = {r["trial"]: r["resources"] for r in rows}
+        prof = PR.get(self.cfg["deployment"].get("profiler")) if self.cfg["deployment"].get("profiler") else None
+        cons = self.cfg.get("constraints") or {}
+        feasible = (lambda ms: self.feasibility(E.combine([res_by[m] for m in ms], prof))[0]) if cons else None
+        en = self.cfg["selection"]["ensemble"]
+        out = E.caruana(preds, y, score, self._better, en["size"], en["max_members"], feasible)
+        if len(out["weights"]) < 2:
+            return note("ensemble: greedy selection kept a single model (no blend improved the primary metric "
+                        "within the constraints)")
+        w = out["weights"]
+        blend = sum(preds[m] * c for m, c in w.items()) / sum(w.values())
+        folds = np.asarray([first[i][3] for i in ids])
+        per_fold = [score(blend[folds == f], y[folds == f]) for f in sorted(set(folds.tolist()))]
+        per_fold = [v for v in per_fold if v is not None]
+        groups = [first[i][2] for i in ids]
+        g = groups if groups and groups[0] is not None else None
+        pg = M.per_group(task, y.tolist(), blend, g, self.primary, n_cls, rul)
+        lb = {r["trial"]: r for r in rows}
+        members = [{"trial": m, "candidate": lb[m]["candidate"], "config": lb[m]["config"], "weight": c}
+                   for m, c in sorted(w.items(), key=lambda kv: -kv[1])]
+        tid = self.store.add("ensemble", "ensemble", {"members": members}, [0], 1.0, "COMPLETED")
+        tdir = self.dir / "trials" / str(tid)
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "predictions_dev.json").write_text(json.dumps(
+            {"id": ids, "y": y.tolist(), "pred": blend.tolist(), "group": groups, "fold": folds.tolist(),
+             "seed": [0] * len(ids), "time": [first[i][4] for i in ids]}, default=float))
+        basis = {str(lb[m].get("metric_basis", "float")) for m in w}
+        res = {"status": "COMPLETED", "primary": out["primary"], "primary_std": float(np.std(per_fold)) if per_fold else 0.0,
+               "metric_basis": "blend of out-of-fold predictions (" + ", ".join(sorted(basis)) + ")",
+               "seeds": [0], "folds": len(per_fold), "per_group": pg,
+               "worst_group": M.worst_group(pg, self.primary, self.lower_better) if pg else None,
+               "history": out["history"], "n_examples": len(ids),
+               "cost": {"wall_s": sum(((lb[m].get("cost") or {}).get("wall_s") or 0) for m in w)}}
+        self.store.update(tid, result=res, resources=E.combine([res_by[m] for m in w], prof), finished=time.time())
+
+    # -- portfolio (X6) --------------------------------------------------------------------------------------------
+    def portfolio_path(self) -> Path:
+        return Path(self.cfg["search"].get("portfolio") or (self.dir.parent / "portfolio.json"))
+
+    def meta_features(self) -> dict:
+        from . import portfolio
+        return portfolio.meta_features(json.loads((self.dir / "dataset_manifest.json").read_text()), self.input_spec(),
+                                       self.cfg)
+
+    def _record_portfolio(self):
+        from . import portfolio
+        best: dict = {}
+        for r in self.leaderboard():
+            if r.get("candidate") == "ensemble" or not r.get("feasible", True):
+                continue
+            if r["candidate"] not in best:
+                best[r["candidate"]] = {"candidate": r["candidate"], "config": r["config"], "primary": r["primary"]}
+        top = list(best.values())[:5]
+        if top:
+            portfolio.record(self.portfolio_path(), self.cfg["study"], self.meta_features(), top, self.primary,
+                             self.lower_better)
 
     def _violation(self, rep) -> float:
         """Relative amount by which a profile exceeds the constraints (unknown = 1.0): the sampler's constraint."""
@@ -586,7 +800,8 @@ class Study:
                                                         state=optuna.trial.TrialState.FAIL))
 
     def _ranked_search(self) -> list[dict]:
-        rows = [t for t in self.store.trials() if t["status"] == "COMPLETED" and t["stage"] in ("defaults", "random", "tpe")]
+        rows = [t for t in self.store.trials() if t["status"] == "COMPLETED" and t["stage"] in SEARCH_STAGES
+                and not (t["result"] or {}).get("probe")]
         best: dict = {}
         for t in rows:
             k = (t["candidate"], json.dumps(t["config"], sort_keys=True))
@@ -644,6 +859,11 @@ class Study:
         if meta["task"] == "anomaly_detection":
             out["n_out"] = (out.get("channels") or len(meta["features"])) * (out.get("window") or 1)
             out["autoencoder"] = True
+        if meta["kind"] == "series":
+            from .forecasting import settings
+            fs = settings(self.cfg)
+            out.update(channels=1 + len(self.cfg["data"].get("past_covariates") or []),
+                       window=int(cfg.get("window") or fs["context"]), horizon=fs["horizon"], n_out=fs["horizon"])
         return out
 
     def _profile(self):
@@ -651,7 +871,7 @@ class Study:
         if not name:
             return
         for t in self.store.trials():
-            if t["stage"] != "shortlist" or t["status"] != "COMPLETED" or t["resources"]:
+            if t["stage"] not in ("shortlist", "distill") or t["status"] != "COMPLETED" or t["resources"]:
                 continue
             self.store.update(t["id"], resources=self.resources(t["candidate"], t["config"]))
 
@@ -678,26 +898,36 @@ class Study:
             return False, ["resources unknown (no deployment profile)"], {}
         return not best_viol, best_viol, {"target": best_target}
 
-    def _deploy(self, cid: str) -> dict:
+    def _deploy(self, cid: str, config: dict | None = None) -> dict:
+        if cid == "ensemble":                      # deployable when every member is: several models, one input
+            ds_ = [self._deploy(m["candidate"]) for m in (config or {}).get("members", [])]
+            return {"sai": "multimodel" if ds_ and all(d.get("sai") for d in ds_) else None,
+                    "members": [d.get("sai") for d in ds_]}
         meta = json.loads((self.dir / "data" / "dev.npz.json").read_text())
         c = registry.get(cid)
-        kind = "tabular" if meta["kind"] == "tabular" else "sequence"
+        kind = meta["kind"] if meta["kind"] in ("tabular", "series") else "sequence"
         return dict(c.deploy) if registry.deployable(c, kind) else {**c.deploy, "sai": None}
 
     def leaderboard(self) -> list[dict]:
         rows = []
         for t in self.store.trials():
-            if t["status"] != "COMPLETED" or t["stage"] != "shortlist":
+            if t["status"] != "COMPLETED" or t["stage"] not in LEADER_STAGES:
                 continue
             r = t["result"]
             ok, viol, info = self.feasibility(t["resources"])
+            extra_ = {}
+            if t["stage"] == "distill":
+                extra_["teacher"] = {"candidate": r["teacher"]["candidate"], "trial": r["teacher"].get("trial")}
+            if t["stage"] == "ensemble":
+                extra_["members"] = t["config"]["members"]
             rows.append({"trial": t["id"], "candidate": t["candidate"], "config": t["config"], "stage": t["stage"],
                          "primary": r["primary"], "primary_std": r["primary_std"], "worst_group": r.get("worst_group"),
                          "primary_float": r.get("primary_float"), "primary_int8": r.get("primary_int8"),
                          "metric_basis": r.get("metric_basis", "float"),
                          "seeds": r["seeds"], "folds": r["folds"], "cost": r.get("cost"), "feasible": ok,
-                         "violations": viol, "resources": t["resources"], "deploy": self._deploy(t["candidate"]),
-                         "objectives": self.objective_values(r["primary"], t["resources"]), **info})
+                         "violations": viol, "resources": t["resources"],
+                         "deploy": self._deploy(t["candidate"], t["config"]),
+                         "objectives": self.objective_values(r["primary"], t["resources"]), **info, **extra_})
         if not rows:                              # no shortlist yet (interrupted early): search trials, marked as such
             for t in self._ranked_search():
                 r = t["result"]
@@ -778,8 +1008,12 @@ class Study:
             raise StudyError(f"trial {pick['trial']} violates constraints ({'; '.join(pick['violations'])}); "
                              "no feasible model to freeze")
         t = next(x for x in self.store.trials() if x["id"] == pick["trial"])
-        cand = registry.get(pick["candidate"])
         ds = load_subset(self.dir / "data" / "dev.npz")
+        if pick["candidate"] == "ensemble":
+            return self._freeze_ensemble(pick, t, ds)
+        cand = registry.get(pick["candidate"])
+        if self.cfg["task"] == "forecasting":
+            return self._freeze_forecast(pick, t, cand, ds)
         ex = preprocess.build(ds, np.arange(ds.n), self.cfg, pick["config"])
         fe = preprocess.front_end(self.cfg, pick["config"])
         anom = self.cfg["task"] == "anomaly_detection"
@@ -789,29 +1023,18 @@ class Study:
             fit_idx, cal_idx = _split_normals(ex, float(self.cfg["anomaly"].get("calibration_fraction", 0.25)),
                                               int(self.cfg["protocol"]["seeds"][0]))
             cal_part, ex = _subset(ex, cal_idx), _subset(ex, fit_idx)
-        pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex)
-        ad = make_adapter(cand, ds, self.cfg)
-        seed = int(self.cfg["protocol"]["seeds"][0])
-        epochs = t["result"].get("best_epoch") or EPOCHS.get(self.cfg["search"]["preset"], 30)
-        q = self.cfg.get("quantization") or {}
-        recipe = {"fit_on": "all development rows" + (" (normal only; held-out normals set the threshold)" if anom else ""),
-                  "seed": seed, "epochs": epochs, "early_stopping": False, "front_end": fe,
-                  "quantization": q.get("mode") if quantizable(cand) else "none (classical model, float)",
-                  "pipeline": "fold-local pipeline refitted on all development rows"}
-        info = {}
+        teacher = t["result"].get("teacher")
+        info, meta = {}, {}
         if self.cfg["selection"]["refit"]:
-            Xf = pipe.transform(ex)
-            info = ad.fit((Xf, ex.y), None, pick["config"],
-                          {"seed": seed, "epochs": epochs, "patience": 10 ** 6, "threads": self.cfg["execution"]["cpu_threads_per_trial"],
-                           "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" and quantizable(cand) else 0},
-                          None)
             fdir = self.dir / "final"
             if fdir.exists():
                 shutil.rmtree(fdir)
-            meta = ad.save(fdir / "model")
-            (fdir / "pipeline.json").write_text(json.dumps({"view": pipe.view, "bands": pipe.bands, "state": pipe.state,
-                                                            "front_end": fe}))
-            np.save(fdir / "int8_calibration_inputs.npy", Xf[:int(q.get("calibration_examples", 256))])
+            ad, pipe, info, meta, recipe = self._refit(cand, pick["config"], t, ds, ex, fe, fdir, teacher)
+        else:
+            pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex)
+            ad, recipe = make_adapter(cand, ds, self.cfg), {}
+        if anom:
+            recipe["fit_on"] = "all development rows (normal only; held-out normals set the threshold)"
         calib = self._calibration(t, ds, ad, pipe, cal_part, cand)
         man = {"frozen_at": time.time(), "trial": pick["trial"], "candidate": pick["candidate"],
                "config": pick["config"], "config_hash": C.digest(pick["config"]), "seeds": pick["seeds"],
@@ -824,7 +1047,115 @@ class Study:
                "metric_basis": pick.get("metric_basis"), "dev_primary_float": pick.get("primary_float"),
                "dev_primary_int8": pick.get("primary_int8"), "pick_rule": self.cfg["selection"].get("pick"),
                "objectives": self.objectives, "pareto": pick.get("pareto"),
-               "calibration": calib, "ensemble": None, "deploy": self._deploy(cand.id),
+               "calibration": calib, "ensemble": None, "deploy": self._deploy(cand.id), "distilled_from": teacher,
+               "dataset_sha256": json.loads((self.dir / "dataset_manifest.json").read_text())["source"]["sha256"],
+               "split_hash": json.loads((self.dir / "splits.json").read_text())["hash"],
+               "config_digest": self.store.get("config_digest"), "resources": pick.get("resources")}
+        (self.dir / "selection_manifest.json").write_text(json.dumps(man, indent=1, default=float))
+        return man
+
+    def _refit(self, cand, config, t, ds, ex, fe, fdir: Path, teacher=None):
+        """Fit one configuration on all development examples (fixed epochs: the trial's median best epoch) and save
+        it with its pipeline under fdir. A distilled student first refits its teacher on the same examples."""
+        pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"]).fit(ex)
+        ad = make_adapter(cand, ds, self.cfg)
+        seed = int(self.cfg["protocol"]["seeds"][0])
+        epochs = t["result"].get("best_epoch") or EPOCHS.get(self.cfg["search"]["preset"], 30)
+        q = self.cfg.get("quantization") or {}
+        threads = self.cfg["execution"]["cpu_threads_per_trial"]
+        recipe = {"fit_on": "all development rows", "seed": seed, "epochs": epochs, "early_stopping": False,
+                  "front_end": fe, "quantization": q.get("mode") if quantizable(cand) else "none (classical model, float)",
+                  "pipeline": "fold-local pipeline refitted on all development rows"}
+        Xf = pipe.transform(ex)
+        budget = {"seed": seed, "epochs": epochs, "patience": 10 ** 6, "threads": threads,
+                  "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" and quantizable(cand) else 0}
+        y = ex.y
+        if teacher:
+            tc = registry.get(teacher["candidate"])
+            tt = next((x for x in self.store.trials() if x["id"] == teacher.get("trial")), None)
+            tcfg = {**teacher["config"], **{k: config[k] for k in ("window", "decimate", "bands") if k in config}}
+            tpipe = preprocess.Pipeline(view_of(tc, ds.kind), fe["bands"]).fit(ex)
+            tad = make_adapter(tc, ds, self.cfg)
+            tep = ((tt or {}).get("result") or {}).get("best_epoch") or epochs
+            tad.fit((tpipe.transform(ex), ex.y), None, tcfg, {"seed": seed, "epochs": tep, "patience": 10 ** 6,
+                                                              "threads": threads}, None)
+            tp = tad.predict(tpipe.transform(ex), output_kind="auto")
+            if ds.classification:
+                budget.update(soft_targets=tp, kd_alpha=teacher["alpha"], kd_temperature=teacher["temperature"])
+            else:
+                y = (1 - teacher["alpha"]) * np.asarray(ex.y, np.float64) + teacher["alpha"] * tp
+            recipe["distillation"] = {"teacher": teacher["candidate"], "alpha": teacher["alpha"],
+                                      "temperature": teacher["temperature"] if ds.classification else None,
+                                      "teacher_epochs": tep}
+        info = ad.fit((Xf, y), None, config, budget, None)
+        meta = ad.save(fdir / "model")
+        (fdir / "pipeline.json").write_text(json.dumps({"view": pipe.view, "bands": pipe.bands, "state": pipe.state,
+                                                        "front_end": fe}))
+        np.save(fdir / "int8_calibration_inputs.npy", Xf[:int(q.get("calibration_examples", 256))])
+        return ad, pipe, info, meta, recipe
+
+    def _freeze_ensemble(self, pick, t, ds) -> dict:
+        from .adapters.base import file_hash
+        if not self.cfg["selection"]["refit"]:
+            raise StudyError("an ensemble needs selection.refit: true")
+        members = t["config"]["members"]
+        fdir = self.dir / "final"
+        if fdir.exists():
+            shutil.rmtree(fdir)
+        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, members[0]["config"])
+        trials = {x["id"]: x for x in self.store.trials()}
+        out = []
+        for i, m in enumerate(members):
+            mt = trials[m["trial"]]
+            cand = registry.get(m["candidate"])
+            _, _, info, meta, recipe = self._refit(cand, m["config"], mt, ds, ex, preprocess.front_end(self.cfg, m["config"]),
+                                                   fdir / "members" / str(i), mt["result"].get("teacher"))
+            out.append({**m, "dir": f"members/{i}", "sha256": meta["sha256"], "refit": recipe})
+        (fdir / "pipeline.json").write_text(json.dumps({"view": "ensemble", "state": {}}))
+        (fdir / "ensemble.json").write_text(json.dumps({"members": out}, indent=1, default=float))
+        calib = self._calibration(t, ds, None, None, None, None)
+        man = {"frozen_at": time.time(), "trial": pick["trial"], "candidate": "ensemble", "config": members[0]["config"],
+               "config_hash": C.digest(t["config"]), "seeds": pick["seeds"], "primary_metric": self.primary,
+               "dev_primary": pick["primary"], "dev_primary_std": pick["primary_std"],
+               "refit": {"fit_on": "all development rows, every member"}, "fit": {},
+               "model_sha256": file_hash(fdir / "ensemble.json"), "metric_basis": pick.get("metric_basis"),
+               "threshold_policy": "argmax of the weighted mean of member probabilities" if ds.classification else None,
+               "pick_rule": self.cfg["selection"].get("pick"), "objectives": self.objectives, "pareto": pick.get("pareto"),
+               "calibration": calib, "deploy": self._deploy("ensemble", t["config"]),
+               "ensemble": {"rule": "greedy forward selection with replacement on out-of-fold predictions (Caruana 2004)",
+                            "members": out, "history": t["result"].get("history")},
+               "dataset_sha256": json.loads((self.dir / "dataset_manifest.json").read_text())["source"]["sha256"],
+               "split_hash": json.loads((self.dir / "splits.json").read_text())["hash"],
+               "config_digest": self.store.get("config_digest"), "resources": pick.get("resources")}
+        (self.dir / "selection_manifest.json").write_text(json.dumps(man, indent=1, default=float))
+        return man
+
+    def _freeze_forecast(self, pick, t, cand, ds) -> dict:
+        from . import forecasting
+        seed = int(self.cfg["protocol"]["seeds"][0])
+        ad = forecasting.make(cand, self.cfg)
+        b = forecasting.examples(ds, self.cfg, np.arange(ds.n), None, pick["config"], train=True)
+        info = ad.fit(b, None, pick["config"], {"seed": seed, "epochs": t["result"].get("best_epoch")
+                                                or EPOCHS.get(self.cfg["search"]["preset"], 30),
+                                                "threads": self.cfg["execution"]["cpu_threads_per_trial"]}) or {}
+        fdir = self.dir / "final"
+        if fdir.exists():
+            shutil.rmtree(fdir)
+        meta = ad.save(fdir / "model")
+        (fdir / "pipeline.json").write_text(json.dumps({"view": "series", "state": {}}))
+        f = self.dir / "trials" / str(t["id"]) / "predictions_dev.json"
+        cal = None
+        if f.exists():
+            R = np.asarray(json.loads(f.read_text())["abs_residuals"], np.float64)
+            if len(R):
+                cal = forecasting.conformal(R, float(self.cfg["calibration"]["alpha"]))
+        man = {"frozen_at": time.time(), "trial": pick["trial"], "candidate": pick["candidate"], "config": pick["config"],
+               "config_hash": C.digest(pick["config"]), "seeds": pick["seeds"], "primary_metric": self.primary,
+               "dev_primary": pick["primary"], "dev_primary_std": pick["primary_std"], "metric_basis": "float",
+               "refit": {"fit_on": "all development history (sliding windows)", "seed": seed}, "fit": info,
+               "model_sha256": meta.get("sha256"), "calibration": cal, "threshold_policy": None, "ensemble": None,
+               "deploy": self._deploy(cand.id), "pick_rule": self.cfg["selection"].get("pick"),
+               "objectives": self.objectives, "forecast": forecasting.settings(self.cfg),
                "dataset_sha256": json.loads((self.dir / "dataset_manifest.json").read_text())["source"]["sha256"],
                "split_hash": json.loads((self.dir / "splits.json").read_text())["hash"],
                "config_digest": self.store.get("config_digest"), "resources": pick.get("resources")}
@@ -869,16 +1200,51 @@ class Study:
 
     def _final(self):
         man = json.loads((self.dir / "selection_manifest.json").read_text())
-        cand = registry.get(man["candidate"])
         meta_ds = json.loads((self.dir / "data" / "dev.npz.json").read_text())
-        from .adapters.base import read_meta
+        from .adapters.base import file_hash, read_meta
+        if man.get("ensemble"):
+            from .ensemble import EnsembleModel, Passthrough
+            if file_hash(self.dir / "final" / "ensemble.json") != man["model_sha256"]:
+                raise StudyError("the final ensemble does not match the frozen selection manifest")
+            mem = []
+            for m_ in man["ensemble"]["members"]:
+                mdir = self.dir / "final" / m_["dir"]
+                if read_meta(mdir / "model")["sha256"] != m_["sha256"]:
+                    raise StudyError(f"ensemble member {m_['dir']} does not match the frozen selection manifest")
+                ad = self._adapter_for(registry.get(m_["candidate"]), meta_ds)
+                ad.load(mdir / "model")
+                p = json.loads((mdir / "pipeline.json").read_text())
+                pipe = preprocess.Pipeline(p["view"], p.get("bands", 4))
+                pipe.state = p["state"]
+                mem.append((ad, pipe, float(m_["weight"])))
+            return man, None, EnsembleModel(mem), Passthrough()
+        cand = registry.get(man["candidate"])
         mdir = self.dir / "final" / "model"
         m = read_meta(mdir)
         if m["sha256"] != man["model_sha256"]:
             raise StudyError("the final model does not match the frozen selection manifest")
-        if cand.adapter == "classical":
+        ad = self._adapter_for(cand, meta_ds)
+        ad.load(mdir)
+        p = json.loads((self.dir / "final" / "pipeline.json").read_text())
+        pipe = preprocess.Pipeline(p["view"], p.get("bands", 4))
+        pipe.state = p["state"]
+        return man, cand, ad, pipe
+
+    def _adapter_for(self, cand, meta_ds):
+        if meta_ds["task"] == "forecasting":
+            from . import forecasting
+            ad = forecasting.make(cand, self.cfg)
+        elif cand.adapter == "classical":
             from .adapters.classical import ClassicalAdapter
             ad = ClassicalAdapter(cand.family, meta_ds["task"].endswith("classification"), len(meta_ds["classes"]))
+        elif cand.adapter == "custom":
+            from .plugins import make_custom
+            ad = make_custom(cand, task=meta_ds["task"], n_classes=len(meta_ds["classes"]),
+                             classification=meta_ds["task"].endswith("classification"),
+                             causal=bool(self.cfg["protocol"].get("causal", True)))
+        elif cand.adapter == "foundation":
+            from .adapters.foundation import FoundationAdapter
+            ad = FoundationAdapter(cand.family, meta_ds["task"].endswith("classification"), len(meta_ds["classes"]))
         elif cand.adapter == "anomaly":
             from .adapters.anomaly import ClassicalAnomaly
             ad = ClassicalAnomaly(cand.family)
@@ -888,11 +1254,7 @@ class Study:
         else:
             from .adapters.deep import DeepAdapter
             ad = DeepAdapter(cand.family, meta_ds["task"].endswith("classification"), len(meta_ds["classes"]))
-        ad.load(mdir)
-        p = json.loads((self.dir / "final" / "pipeline.json").read_text())
-        pipe = preprocess.Pipeline(p["view"], p.get("bands", 4))
-        pipe.state = p["state"]
-        return man, cand, ad, pipe
+        return ad
 
     # -- sealed test ----------------------------------------------------------------------------------------------
     def evaluate_sealed(self) -> dict:
@@ -907,6 +1269,19 @@ class Study:
         man, cand, ad, pipe = self._final()
         from . import calibration as CAL
         ds = load_subset(self.dir / "sealed" / "test.npz")
+        if self.cfg["task"] == "forecasting":
+            from . import forecasting
+            ev = forecasting.evaluate(load_subset(self.dir / "data" / "dev.npz"), ds, self.cfg, ad, man["config"],
+                                      man.get("calibration"))
+            prim = M.value(ev["metrics"], self.primary)
+            res = {"opened_at": time.time(), "selection": man["trial"], "candidate": man["candidate"], "n": ev["n"],
+                   "metrics": ev["metrics"], "primary": prim, "metric_basis": "float", "dev_primary": man["dev_primary"],
+                   "generalization_gap": (prim - man["dev_primary"]) if prim is not None else None,
+                   "per_group": ev["per_group"], "worst_group": None, "bootstrap_by_group": None}
+            out.write_text(json.dumps(res, indent=1, default=float))
+            (self.dir / "predictions_test.json").write_text(json.dumps({"id": ev["ids"], "pred": ev["pred"]}, default=float))
+            self.write_report(res)
+            return res
         ex = preprocess.build(ds, np.arange(ds.n), self.cfg, man["config"])
         if not len(ex):
             raise StudyError("the test partition produced no examples")
@@ -960,6 +1335,63 @@ class Study:
         self.write_report(res)
         return res
 
+    # -- inference -------------------------------------------------------------------------------------------------
+    def predict(self, X=None, columns: dict | None = None, proba: bool = False) -> dict:
+        """Predictions of the frozen, refitted model on new data (no labels needed). Classification: labels (and
+        temperature-calibrated probabilities with proba=True); regression: values (and conformal intervals);
+        anomaly: scores and alarms at the frozen threshold."""
+        man, cand, ad, pipe = self._final()
+        meta = json.loads((self.dir / "data" / "dev.npz.json").read_text())
+        task = self.cfg["task"]
+        if task == "forecasting":                  # columns hold recent history; forecast the next horizon per series
+            from . import forecasting
+            cols = {k: D._as_column(v) for k, v in (columns or {}).items()}
+            if not cols:
+                raise StudyError("forecasting predict() takes columns (recent history of each series)")
+            ds = D._from_columns(task, cols, self.cfg["data"])
+            b = forecasting.Batch(*(_last_context(ds, self.cfg, man["config"])))
+            point, quant = ad.predict(b)
+            res = {"series": b.series, "point": point.tolist()}
+            if quant is not None:
+                res["quantiles"] = quant.tolist()
+            elif (man.get("calibration") or {}).get("q_by_horizon"):
+                qh = np.asarray(man["calibration"]["q_by_horizon"])
+                res["interval"] = np.stack([point - qh, point + qh], -1).tolist()
+            return res
+        if columns is not None:
+            cols = {k: D._as_column(v) for k, v in columns.items()}
+            tgt = self.cfg["data"].get("target")
+            n = len(next(iter(cols.values())))
+            if tgt and tgt not in cols:                # labels are not needed to predict
+                cols[tgt] = np.array([meta["classes"][0] if meta["classes"] else 0] * n, dtype=object)
+            ds = D._from_columns(task, cols, self.cfg["data"])
+        else:
+            X = np.asarray(X)
+            y = np.zeros(len(X), np.int64) if meta["classes"] else np.zeros(len(X))
+            h = {"X": X, "y": y}
+            if meta["classes"]:
+                h["classes"] = meta["classes"]
+            ds = D._from_handle(task, h)
+        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, man["config"])
+        out = ad.predict(pipe.transform(ex), output_kind="auto")
+        cal = man.get("calibration") or {}
+        res = {"ids": ex.ids.tolist(), "groups": ex.groups.tolist() if ex.groups is not None else None}
+        if task == "anomaly_detection":
+            thr = cal.get("threshold", float("inf"))
+            res.update(score=out.tolist(), alarm=(out > thr).tolist(), threshold=thr)
+        elif meta["classes"]:
+            from . import calibration as CAL
+            p = CAL.apply_temperature(out, cal["temperature"]) if cal.get("temperature") else out
+            res["label"] = [meta["classes"][int(i)] for i in p.argmax(1)]
+            if proba:
+                res["proba"] = p.tolist()
+                res["classes"] = meta["classes"]
+        else:
+            res["value"] = out.tolist()
+            if cal.get("q") is not None:
+                res["interval"] = [[float(v - cal["q"]), float(v + cal["q"])] for v in out]
+        return res
+
     # -- reports --------------------------------------------------------------------------------------------------
     def write_report(self, test: dict | None = None):
         from . import report
@@ -967,7 +1399,7 @@ class Study:
 
     # -- export -----------------------------------------------------------------------------------------------------
     def export(self, fmt: str = "onnx", tolerance: float = 1e-4) -> dict:
-        if not (self.dir / "final" / "model").exists():
+        if not ((self.dir / "final" / "model").exists() or (self.dir / "final" / "ensemble.json").exists()):
             raise StudyError("freeze (with refit) before exporting")
         man, cand, ad, pipe = self._final()
         out = self.dir / "export"
@@ -980,6 +1412,10 @@ class Study:
             return {"format": "native", "path": str(out / "native")}
         if fmt != "onnx":
             raise StudyError("export formats: onnx, native")
+        if cand is None:
+            raise StudyError("an ensemble exports natively (use --format native): one model file per member")
+        if cand.adapter in ("anomaly", "forecast", "foundation", "custom"):
+            raise StudyError(f"{cand.id} exports natively only (use --format native); ONNX for it is ongoing")
         ds = load_subset(self.dir / "data" / "dev.npz")
         ex = preprocess.build(ds, np.arange(min(ds.n, 4000)), self.cfg, man["config"])
         X = pipe.transform(ex)[:64]
@@ -989,7 +1425,7 @@ class Study:
             sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
             ref = ad.net(__import__("torch").tensor(X)).detach().numpy()
             got = sess.run(None, {"x": X.astype(np.float32)})[0]
-        elif cand.adapter == "anomaly":
+        elif cand.adapter in ("anomaly", "forecast", "foundation", "custom"):
             raise StudyError(f"{cand.id} exports natively only (use --format native); ONNX for it is ongoing")
         else:
             try:
@@ -1027,6 +1463,28 @@ class Study:
         ok = b is not None and abs(a - b) <= tolerance * max(1.0, abs(a))
         shutil.rmtree(self.dir / "trials" / f"replay-{trial_id}", ignore_errors=True)
         return {"trial": trial_id, "recorded": a, "replayed": b, "tolerance": tolerance, "reproduced": ok}
+
+
+def _last_context(ds, cfg, trial_cfg):
+    """Forecast inputs from the end of each series' history (future covariates must extend H steps past it)."""
+    from . import forecasting
+    fs = forecasting.settings(cfg)
+    L = int((trial_cfg or {}).get("window") or fs["context"])
+    H = fs["horizon"]
+    pc = list(cfg["data"].get("past_covariates") or [])
+    fc = list(cfg["data"].get("future_covariates") or [])
+    Y, P, Fu, O, S, ids, ser = [], [], [], [], [], [], []
+    for e, r in forecasting.series_index(ds).items():
+        y = ds.target[r].astype(np.float32)
+        hist = r[:len(r) - (H if fc else 0)]           # with future covariates, the last H rows carry only them
+        yh = ds.target[hist].astype(np.float32)
+        if len(hist) < L:
+            raise StudyError(f"series {e}: {len(hist)} steps of history, the model needs {L}")
+        Y.append(yh[-L:]); O.append(np.zeros(H, np.float32)); S.append(yh)
+        P.append(forecasting._cov(ds, pc, hist[-L:])); Fu.append(forecasting._cov(ds, fc, r[len(hist):len(hist) + H]))
+        ids.append(f"{e}|{ds.time[hist[-1]]:g}"); ser.append(e)
+        del y
+    return np.stack(Y), np.stack(P), np.stack(Fu), np.stack(O), S, ids, ser
 
 
 def open_study(root: str | Path, study_id: str) -> Study:

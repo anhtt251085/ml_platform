@@ -16,7 +16,7 @@ SCHEMA_VERSION = 1
 TASKS = ("tabular_classification", "tabular_regression", "sequence_classification", "sequence_regression",
          "forecasting", "anomaly_detection", "image_classification")
 P0_TASKS = ("tabular_classification", "tabular_regression", "sequence_classification", "sequence_regression",
-            "anomaly_detection")
+            "anomaly_detection", "forecasting")
 SPLITS = ("auto", "kfold", "stratified_kfold", "group_kfold", "leave_group_out", "rolling_origin")
 TESTS = ("holdout", "group_holdout", "later_interval", "manifest")
 SAMPLERS = ("random", "tpe", "defaults")
@@ -29,9 +29,10 @@ METRICS = {
     "classification": ("macro_f1", "accuracy", "balanced_accuracy", "log_loss", "auroc", "brier"),
     "regression": ("rmse", "mae", "r2", "median_ae", "rul_score"),
     "anomaly": ("event_f1", "auprc", "auroc", "point_f1", "event_recall"),
+    "forecast": ("mase", "mae", "rmse", "smape", "pinball"),
 }
 OBJECTIVES = ("primary", "ram_bytes", "flash_bytes", "latency_ms", "params")      # multi-objective search (N2)
-LOWER_IS_BETTER = {"rmse", "mae", "median_ae", "log_loss", "brier", "rul_score"}
+LOWER_IS_BETTER = {"rmse", "mae", "median_ae", "log_loss", "brier", "rul_score", "mase", "smape", "pinball"}
 
 
 class ConfigError(ValueError):
@@ -43,6 +44,8 @@ class ConfigError(ValueError):
 def task_family(task: str) -> str:
     if task == "anomaly_detection":
         return "anomaly"
+    if task == "forecasting":
+        return "forecast"
     return "classification" if task.endswith("classification") else "regression"
 
 
@@ -129,15 +132,27 @@ def validate(raw: dict) -> dict:
     pr.setdefault("embargo", 0)
     fam = task_family(task) if task in TASKS else "classification"
     pr.setdefault("primary_metric", {"classification": "macro_f1", "regression": "rmse",
-                                     "anomaly": "event_f1"}[fam])
+                                     "anomaly": "event_f1", "forecast": "mase"}[fam])
+    if task == "forecasting":
+        from .forecasting import validate as fv
+        fv(c, p)
     if pr["primary_metric"] not in METRICS[fam]:
         p.append(f"protocol.primary_metric for {fam} must be one of {', '.join(METRICS[fam])}")
     pr.setdefault("group_weighting", "sample")
     if pr["group_weighting"] not in ("sample", "macro"):
         p.append("protocol.group_weighting must be sample or macro")
     models = c.setdefault("models", "auto")
-    if models != "auto" and (not isinstance(models, list) or not models or not all(isinstance(m, str) for m in models)):
-        p.append("models must be 'auto' or a list of candidate ids")
+    if models != "auto" and (not isinstance(models, list) or not models
+                             or not all(isinstance(m, str) or isinstance(m, dict) for m in models)):
+        p.append("models must be 'auto' or a list of candidate ids / custom model definitions")
+    elif isinstance(models, list):
+        from .plugins import candidate_from_config
+        for m in models:
+            if isinstance(m, dict):
+                try:
+                    candidate_from_config(m)
+                except (ValueError, KeyError) as e:
+                    p.append(f"models: {e}")
     s = c.setdefault("search", {})
     preset = s.get("preset", c.get("preset", "smoke"))
     if preset not in PRESETS and preset != "research":
@@ -150,8 +165,13 @@ def validate(raw: dict) -> dict:
         p.append(f"search.sampler must be one of {', '.join(SAMPLERS)}")
     s.setdefault("startup_random_trials", min(10, max(1, s.get("max_trials", 10) // 3)))
     s.setdefault("scheduler", None)
-    if s["scheduler"] not in (None, "none", "median", "asha"):
-        p.append("search.scheduler: none, median or asha (BOHB / PBT / freeze-thaw are ongoing features)")
+    if s["scheduler"] not in (None, "none", "median", "asha", "freeze_thaw"):
+        p.append("search.scheduler: none, median, asha or freeze_thaw (BOHB / PBT are ongoing features)")
+    ft = s.setdefault("freeze_thaw", {})
+    ft.setdefault("probe_epochs", 4)
+    ft.setdefault("eta", 3)
+    if not (isinstance(ft["probe_epochs"], int) and ft["probe_epochs"] >= 2 and isinstance(ft["eta"], int) and ft["eta"] >= 2):
+        p.append("search.freeze_thaw: probe_epochs >= 2 and eta >= 2 (integers)")
     a = s.setdefault("asha", {})
     a.setdefault("eta", 3)
     a.setdefault("min_epochs", 2)
@@ -161,6 +181,10 @@ def validate(raw: dict) -> dict:
     if not isinstance(obj, list) or not obj or obj[0] != "primary" or any(o not in OBJECTIVES for o in obj) \
             or len(set(obj)) != len(obj):
         p.append(f"search.objectives: a list starting with primary, from {', '.join(OBJECTIVES)}")
+    s.setdefault("warm_start", 0)
+    s.setdefault("portfolio", None)
+    if not isinstance(s["warm_start"], int) or s["warm_start"] < 0:
+        p.append("search.warm_start: number of portfolio configurations to try first (0 = off)")
     s.setdefault("mo_sampler", "tpe")
     if s["mo_sampler"] not in ("tpe", "nsga2"):
         p.append("search.mo_sampler: tpe or nsga2")
@@ -187,8 +211,24 @@ def validate(raw: dict) -> dict:
     sel.setdefault("shortlist", 3)
     sel.setdefault("refit", True)
     sel.setdefault("ensemble", False)
+    if not isinstance(sel["ensemble"], (bool, dict)):
+        p.append("selection.ensemble: false, true or {size, max_members}")
     if sel["ensemble"]:
-        p.append("selection.ensemble is an ongoing feature (OOF stacking); set false")
+        en = sel["ensemble"] if isinstance(sel["ensemble"], dict) else {}
+        sel["ensemble"] = {"size": int(en.get("size", 20)), "max_members": int(en.get("max_members", 4))}
+        if c.get("task") in ("anomaly_detection", "forecasting"):
+            p.append("selection.ensemble: classification and regression tasks only")
+    sel.setdefault("distill", False)
+    if not isinstance(sel["distill"], (bool, dict)):
+        p.append("selection.distill: false, true or {alpha, temperature, students}")
+    if sel["distill"]:
+        dd = sel["distill"] if isinstance(sel["distill"], dict) else {}
+        sel["distill"] = {"alpha": float(dd.get("alpha", 0.5)), "temperature": float(dd.get("temperature", 2.0)),
+                          "students": dd.get("students", "deployable")}
+        if not 0 < sel["distill"]["alpha"] <= 1 or sel["distill"]["temperature"] <= 0:
+            p.append("selection.distill: alpha in (0, 1], temperature > 0")
+        if c.get("task") in ("anomaly_detection", "forecasting"):
+            p.append("selection.distill: classification and regression tasks only")
     sel.setdefault("final_test", "sealed")
     if sel["final_test"] != "sealed":
         p.append("selection.final_test must be sealed (the test set is opened once, by the evaluator)")
