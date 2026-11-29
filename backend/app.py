@@ -1729,6 +1729,10 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
                                      "{\"member\": index} (build one project per member, then a multi-model package)")
         man = {**man, "candidate": mem[i]["candidate"], "config": mem[i]["config"], "calibration": None}
     ispec = st.input_spec(man["config"])
+    if man["config"].get("stft_nfft"):
+        raise HTTPException(400, "this selection reads a spectrogram of the signal; the package has no on-device STFT "
+                                 "front end yet (ongoing), so it cannot become a SAI project. Use the native export, "
+                                 "or a dataset stored as spectrogram frames")
     try:
         spec = automl_bridge.to_spec(man["candidate"], man["config"], ispec)
     except (ValueError, archspec.SpecError) as e:

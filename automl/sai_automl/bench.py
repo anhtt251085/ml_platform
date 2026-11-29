@@ -117,6 +117,18 @@ def resolve(d: dict, seed: int, out: Path) -> dict:
         return {"handle": {"columns": p_["columns"], "name": p_["source"]["name"]},
                 "data": {"handle": True, "target": p_["target"]}, "task": d.get("task") or p_["task"],
                 "protocol": {}, "source": p_["source"]}
+    if d.get("cmapss") or d.get("nab") or d.get("m4"):
+        p_ = public.cmapss(d["cmapss"]) if d.get("cmapss") else public.nab(d["nab"]) if d.get("nab") else \
+            public.m4(d["m4"], int(d.get("series", 50)))
+        prot = dict(p_.get("protocol") or {})
+        if p_.get("manifest"):
+            man = out / "manifests" / f"{d['name'].replace(' ', '_')}.csv"
+            man.parent.mkdir(parents=True, exist_ok=True)
+            man.write_text("unit,partition\n" + "\n".join(f"{u},{v}" for u, v in p_["manifest"].items()) + "\n")
+            prot.update(test="manifest", split_manifest=str(man.resolve()))
+        return {"handle": {"columns": p_["columns"], "name": d["name"]}, "data": {"handle": True, **p_["data"]},
+                "task": d.get("task") or p_["task"], "protocol": prot, "source": p_["source"],
+                "forecast": p_.get("forecast")}
     return {"handle": None, "protocol": {}, "task": d.get("task"), "source": {"path": d.get("path")},
             "data": {k: d[k] for k in ("path", "target", "entity", "time", "features", "window", "hop") if k in d}}
 
@@ -125,6 +137,7 @@ def _study_cfg(d: dict, suite: dict, seed: int, study: str, src: dict) -> dict:
     task, data = src["task"], src["data"]
     return C.validate({"schema_version": 1, "study": study, "task": task, "data": data,
                        "protocol": {"seeds": [seed], **src["protocol"]},   # the split follows the first seed
+                       **({"forecast": src["forecast"]} if src.get("forecast") else {}),
                        "models": d.get("models", "auto"),
                        "search": {"preset": suite["preset"],    # search gets 60%: shortlist + refit use the rest
                                   "max_wall_seconds": max(5, int(0.6 * suite["budget_seconds"])),
@@ -180,7 +193,7 @@ def run(suite: dict, out: str | Path) -> dict:
     rows = []
     for d in suite["datasets"]:
         for seed in suite["repeats"]:
-            sid = f"{d['name']}_r{seed}"
+            sid = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in d["name"])[:56] + f"_r{seed}"
             try:
                 src = resolve(d, seed, out)
                 st = Study.create(_study_cfg(d, suite, seed, sid, src), out / "studies", handle=src["handle"])
@@ -202,6 +215,8 @@ def run(suite: dict, out: str | Path) -> dict:
                         r = st.evaluate_sealed()
                         row.update(status="ok", primary=r["primary"], wall_s=time.time() - t0, n_test=r["n"],
                                    selected=r["candidate"])
+                        if d.get("cmapss"):         # official C-MAPSS scoring: each test engine's last cycle
+                            row["official"] = last_cycle_rul(st)
                     elif not task.startswith("tabular"):
                         row.update(status="not applicable: tabular systems only")
                     elif _installed(system):
@@ -216,6 +231,21 @@ def run(suite: dict, out: str | Path) -> dict:
     (out / "results.json").write_text(json.dumps(res, indent=1, default=float))
     (out / "results.md").write_text(markdown(res))
     return res
+
+
+def last_cycle_rul(st) -> dict:
+    """RMSE and the PHM08 score on the last window of each test engine (the C-MAPSS convention)."""
+    pr = json.loads((st.dir / "predictions_test.json").read_text())
+    last: dict = {}
+    for i, y, p in zip(pr["id"], pr["y"], pr["pred"]):
+        e, _, t = str(i).split("|")
+        if e not in last or float(t) > last[e][0]:
+            last[e] = (float(t), float(y), float(p))
+    y = np.array([v[1] for v in last.values()])
+    p = np.array([v[2] for v in last.values()])
+    d = p - y
+    score = float(np.sum(np.where(d < 0, np.exp(-d / 13) - 1, np.exp(d / 10) - 1)))
+    return {"engines": len(last), "last_cycle_rmse": float(np.sqrt(np.mean(d ** 2))), "phm08_score": score}
 
 
 def summarize(rows: list) -> dict:

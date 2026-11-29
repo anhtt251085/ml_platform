@@ -81,6 +81,13 @@ def to_spec(candidate: str, cfg: dict, input_spec: dict) -> dict:
                                                                 {"op": "fc", "out": z, "relu": True},
                                                                 {"op": "fc", "out": w, "relu": True}], "outputs": F})
         raise ValueError(f"unsupported: {candidate} has no SAI lowering yet (ongoing)")
+    if kind == "image" and candidate == "reconstruction_ae":   # 2-D autoencoder: conv stride 2, dense, C*H*W
+        k, z = int(cfg.get("kernel", 3)) | 1, int(cfg.get("bottleneck", 8))
+        inp = {"channels": int(input_spec["channels"]), "height": int(input_spec["height"]),
+               "width": int(input_spec["width"])}
+        layers = [{"op": "conv", "out": w, "k": k, "stride": 2, "relu": True} for _ in range(L)]
+        return archspec.normalize({"input": inp, "layers": layers + [{"op": "fc", "out": z, "relu": True}],
+                                   "outputs": inp["channels"] * inp["height"] * inp["width"]})
     if kind == "image":                            # 2-D frames: SAI Core 2-D convolutions (SAME padding)
         if candidate != "cnn2d":
             raise ValueError(f"unsupported: {candidate} on 2-D frames has no SAI lowering yet (ongoing)")
@@ -226,9 +233,10 @@ def handle_for(dataset_id: str, meta: dict) -> tuple[dict, str]:
     if names:
         h["feature_names"] = names
     if image:
-        if task not in ("classification", "anomaly"):
-            raise ValueError("2-D regression is an ongoing AutoML feature; classification and anomaly detection work")
-        return h, {"classification": "image_classification", "anomaly": "anomaly_detection"}[task]
+        if task not in ("classification", "anomaly", "regression"):
+            raise ValueError(f"2-D {task} is not an AutoML task")
+        return h, {"classification": "image_classification", "anomaly": "anomaly_detection",
+                   "regression": "image_regression"}[task]
     return h, {"classification": "sequence_classification", "anomaly": "anomaly_detection"}.get(task, "sequence_regression")
 
 

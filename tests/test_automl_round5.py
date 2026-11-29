@@ -160,7 +160,7 @@ def test_frames_route_to_compatible_candidates_only():
     from sai_automl import registry
     assert registry.compatible(registry.get("cnn1d"), "image_classification", "image") is not None
     assert registry.compatible(registry.get("cnn2d"), "sequence_classification", "sequence_windows") is not None
-    assert "1-D" in registry.compatible(registry.get("reconstruction_ae"), "anomaly_detection", "image")
+    assert registry.compatible(registry.get("reconstruction_ae"), "anomaly_detection", "image") is None   # 2-D AE
     assert registry.compatible(registry.get("cnn2d"), "image_classification", "image") is None
     assert registry.deployable(registry.get("cnn2d"), "image") and not registry.deployable(registry.get("cnn1d"), "image")
 

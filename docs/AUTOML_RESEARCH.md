@@ -161,6 +161,27 @@ Status (engine 0.4.0): built as follows.
   - A profile that says the plan does not fit the board (SAI: AI arena / AI ROM) makes the configuration infeasible, and the pre-screen skips it before training.
   - Before this, a study without explicit limits could select a model no board could run. The first live image study picked a 297 KB-flash network, and its project failed.
 
+### Round 6 (engine 0.7.0)
+
+- **Benchmark suites for every task:**
+
+  | Suite | Data and split | Result (60 s budget) |
+  |---|---|---|
+  | `rul-lite` | NASA C-MAPSS FD001, official 100 train / 100 test engines, RUL capped at 125 | last-cycle RMSE 11.96, PHM08 score 222 (window-feature gradient boosting) |
+  | `anomaly-lite` | Numenta Anomaly Benchmark, labelled windows; later 40% of each series | event-F1 0.557 (not the NAB score) |
+  | `forecast-lite` | M4 Monthly; official 18-month test horizon appended as the sealed test | MASE 0.940 on 30 series |
+
+  The last-cycle RMSE and PHM08 score are the official C-MAPSS figures, also reported by the bench. Studies on these sizes overran the bench budget (166 s and 213 s for 60 s): the budget caps the search, while refit and scoring of large test sets come on top.
+- **Image anomaly detection:**
+  - The reconstruction autoencoder now runs on frames: 2-D stride-2 convolutions, a dense bottleneck and a dense decoder. SAI compiled one for 24x32 frames at 768 B RAM and 21.5 KB flash on the MD6605.
+  - `patch_gaussian` is a PaDiM-style baseline: a Gaussian per frame patch on raw patch statistics, not pretrained CNN features.
+  - On synthetic local defects at default settings, PCA on frame features led; the autoencoder reached 0.80 event-F1 in search.
+- **Image regression** (`image_regression`).
+- **Spectrogram front end** (`search.front_end.stft_nfft` / `stft_bands`):
+  - 2-D models now run on 1-D signals through a log-band STFT computed in the pipeline. Raw-signal 1-D models and spectrogram 2-D models compete in the same study.
+  - Resources are profiled on the spectrogram shape; the STFT itself is not profiled.
+  - Such a selection cannot become a SAI project yet, because the package has no on-device STFT front end. The hand-off says so.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

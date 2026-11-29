@@ -28,7 +28,7 @@ from .space import C, F, I, Space
 
 TAB = ("tabular_classification", "tabular_regression")
 SEQ = ("sequence_classification", "sequence_regression")
-IMG = ("image_classification",)
+IMG = ("image_classification", "image_regression")
 ANO = ("anomaly_detection",)
 
 
@@ -169,13 +169,14 @@ CANDIDATES: list[Candidate] = [
     Candidate("cnn1d", "cnn1d", SEQ, "sequence_raw", "deep", Space(DEEP_COMMON + [C("kernel", [3, 5, 7], default=5)]),
               ("torch",), supports_missing=False, fit_mode="iterative", resources=("cpu", "gpu"),
               license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE),
-    Candidate("cnn2d", "cnn2d", IMG, "image_raw", "deep",
+    Candidate("cnn2d", "cnn2d", IMG + SEQ, "image_raw", "deep",
               Space([I("width", 8, 64, log=True, default=16), I("layers", 1, 4, default=2), C("kernel", [3, 5], default=3),
                      F("dropout", 0.0, 0.5, default=0.1), F("lr", 1e-4, 3e-3, log=True, default=1e-3),
                      F("weight_decay", 1e-7, 1e-2, log=True, default=1e-4), C("batch", [16, 32, 64], default=32)]),
               ("torch",), supports_missing=False, fit_mode="iterative", resources=("cpu", "gpu"),
               license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
-              notes="small 2-D CNN for frames / spectrograms (conv k x k SAME, max-pool 2, GAP, dense): SAI Core"),
+              notes="small 2-D CNN for frames / spectrograms (conv k x k SAME, max-pool 2, GAP, dense): SAI Core; "
+                    "on 1-D signals when search.front_end.stft_nfft is set (spectrogram front end)"),
     Candidate("nas1d", "nas1d", SEQ, "sequence_raw", "deep", Space(NAS_SPACE), ("torch",), supports_missing=False,
               fit_mode="iterative", resources=("cpu", "gpu"), license_status="BSD-3-Clause (PyTorch)", deploy=SAI_CORE,
               opt_in=True, notes="architecture search (L1): 1-5 conv blocks, per-block width / kernel / dilation / "
@@ -200,6 +201,10 @@ CANDIDATES += [
     Candidate("pca", "pca", ANO, "tabular", "anomaly", Space([F("components", 0.1, 0.9, default=0.5)]), ("sklearn",)),
     Candidate("isolation_forest", "isolation_forest", ANO, "tabular", "anomaly",
               Space([I("n_estimators", 50, 400, log=True, default=200)]), ("sklearn",)),
+    Candidate("patch_gaussian", "patch_gaussian", ANO, "image_raw", "anomaly",
+              Space([C("grid", [2, 3, 4, 6], default=4), F("shrinkage", 0.01, 0.5, log=True, default=0.1)]), ("numpy",),
+              license_status="engine (NumPy)", notes="PaDiM-style: a Gaussian per frame patch on raw patch statistics "
+                                                      "(not pretrained CNN features); score = worst patch Mahalanobis"),
     Candidate("one_class_svm", "one_class_svm", ANO, "tabular", "anomaly",
               Space([F("nu", 0.01, 0.3, log=True, default=0.05), C("gamma", ["scale", "auto"], default="scale")]),
               ("sklearn",)),
@@ -310,8 +315,6 @@ def compatible(c: Candidate, task: str, kind: str, deployable_only: bool = False
         return "needs sequence windows" if kind == "tabular" else "needs 1-D sequence windows, not frames"
     if c.input_kind == "image_raw" and kind != "image":
         return "needs 2-D frames [N, C, H, W]"
-    if kind == "image" and c.adapter == "anomaly_ae":
-        return "the reconstruction autoencoder reads 1-D windows (2-D autoencoder: ongoing)"
     if kind == "tabular" and c.adapter == "deep":
         return "needs sequence windows"
     if (kind == "series") != (c.input_kind == "series" or (c.foundation and "forecasting" in c.tasks)):
@@ -332,7 +335,7 @@ def deployable(c: Candidate, kind: str, path: str = "sai") -> bool:
     if not c.deploy.get(path):
         return False
     if kind == "image":
-        return c.input_kind == "image_raw"
+        return c.input_kind == "image_raw" or (c.input_kind == "auto" and c.adapter == "anomaly_ae")
     return c.input_kind in ("sequence_raw", "auto") or kind == "tabular"
 
 
