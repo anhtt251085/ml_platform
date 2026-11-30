@@ -271,6 +271,29 @@ Status (engine 0.4.0): built as follows.
   - Forecasting AutoML studies take a horizon and a season. "Only forecasters that run on the MCU" restricts the search to the C-runtime families.
   - The frozen forecaster becomes a C package from the study page (`POST /api/automl/studies/{id}/c-package`, verified on the server, downloadable as a zip). The SAI project hand-off refuses forecasters with that pointer.
 
+### Round 11 (engine 0.12.0)
+
+- **Integer MiniRocket (`arith: int`):**
+  - On int16 input, each sample is normalised per channel with a Q15 multiply. Channel sums and the -1/2-weight kernels run in int32, and features count positions above integer thresholds that the engine fits on the same integers. The only float operation left is the head's per-feature scaling.
+  - The C is exact against an integer NumPy reference (tested). Accuracy equals the float version on UCR at 672 features: ECGFiveDays 1.0 / 1.0, GunPoint 1.0 / 1.0, TwoLeadECG 0.998 / 0.998, MoteStrain 0.929 / 0.930, SonyAIBO 0.907 / 0.905.
+  - Measured on emulated cores, bit-exact against SAI's exact evaluation:
+    - RV32 without FPU (new `qemu-virt-rv32-nofpu` port, RV32IMAC application code): float 94.0 M instructions, integer **7.17 M (13x faster)**.
+    - With an FPU (RV32IMAFC, Cortex-M7) the two are equal: the gain is for FPU-less MCUs.
+- **Unit-level pruning (`prune: unit`):**
+  - The time is per (kernel, dilation) unit, and feature-level pruning kept features spread over most units. Unit pruning keeps the units the head weighs most, with all their features: 2-4x fewer units at the same feature count (RV32 9.7 M to 6.7 M instructions).
+  - Accuracy: unchanged on 4 of 6 UCR sets, -0.02 on SonyAIBO and MoteStrain at 10 %. Searched together with feature pruning.
+- **Calibrated front-end time:**
+  - Board runs of a front end record cycles per counted operation per target and front-end kind (`frontend_calibration`): measured cycles on physical boards, emulated instruction counts (a lower bound) on instruction-counting ports.
+  - The search's profile (`add_frontend`) uses them instead of the cycles/MAC heuristic and says which evidence it used.
+- **Anomaly alarms from forecasts (`ets_bank`):**
+  - score = |y - one-step forecast of the best member| / that member's running mean absolute error. The threshold is a conformal quantile of development scores at the target false-alarm rate, frozen with the model.
+  - The C runtime has `sai_fc_bank_anomaly`, and the C package ships the threshold; the C score matches the engine (tested).
+  - Synthetic check, one spike in each series' test horizon: every spike alarms, 1 false alarm in 88 normal samples (target 1 %).
+  - Platform demo with labelled spikes: precision 1.0, recall 1.0 (6 caught, 0 missed, 0 false). Labels (an optional `anomaly` CSV column) only score the alarms, never train or calibrate.
+- **Forecast views:**
+  - The study page draws, per series, the history, the forecast from the end of the development data with its conformal band, and the bank member in use.
+  - Once the sealed test is open, it adds the test values, alarms, MAE by horizon and the worst series. Before that, the endpoint never reads the sealed data.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

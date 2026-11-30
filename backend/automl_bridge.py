@@ -354,6 +354,89 @@ def run_job(ctx, p: dict):
                 "engine_version": eng.__version__})
 
 
+def forecast_view(st, dataset_id: str | None, series: str | None = None, n_hist: int | None = None) -> dict:
+    """What the study page draws for a frozen forecaster: per series the recent history, the forecast from the end of
+    the development data with its conformal interval, the bank member in use, and, once the sealed test is open, the
+    test values, per-series error and alarms (with precision / recall when the dataset has anomaly labels)."""
+    import json
+    engine()
+    from sai_automl import forecasting, online
+    from sai_automl.trial import load_subset
+    man = json.loads((st.dir / "selection_manifest.json").read_text())
+    man_, cand, ad, _ = st._final()
+    ds = load_subset(st.dir / "data" / "dev.npz")
+    idx = forecasting.series_index(ds)
+    ids = [str(k) for k in idx]
+    if not ids:
+        return {"series": [], "selected": None}
+    sel = series if series in ids else ids[0]
+    key = next(k for k in idx if str(k) == sel)
+    r = idx[key]
+    hist = ds.target[r].astype(np.float64)
+    tm = ds.time[r].astype(np.float64)
+    H = int(ad.H)
+    n_hist = n_hist or max(48, 4 * H)              # enough history to read the forecast against
+    fs = forecasting.settings(st.cfg)
+    L = min(int(man["config"].get("window") or fs["context"]), len(hist))
+    b = forecasting.Batch(hist[-L:][None].astype(np.float32), np.zeros((1, 0, L), np.float32),
+                          np.zeros((1, 0, H), np.float32), np.zeros((1, H)), [hist], [f"{sel}|origin"], [key])
+    point, _ = ad.predict(b)
+    member = None
+    if getattr(ad, "family", "") == "ets_bank":
+        _, ch = online.run_bank([hist], ad.model, H)
+        p = ad.model["bank"][int(ch[0])]
+        member = f"{p['kind']} trend={p['trend']} season={p['season']}"
+    q = (man.get("calibration") or {}).get("q_by_horizon")
+    step = float(np.median(np.diff(tm))) if len(tm) > 1 else 1.0
+    out = {"series": ids[:500], "selected": sel, "candidate": man["candidate"], "member": member,
+           "history": {"t": tm[-n_hist:].tolist(), "y": hist[-n_hist:].tolist()},
+           "forecast": {"t": (tm[-1] + step * np.arange(1, H + 1)).tolist(), "y": point[0].tolist(),
+                        "half_width": list(q) if q else None, "coverage": (1 - man["calibration"]["alpha"]) if q else None},
+           "test": None}
+    fin = st.dir / "final_test_metrics.json"
+    if fin.exists():                              # the sealed test is open: its values may be shown now
+        ft = json.loads(fin.read_text())
+        dt = load_subset(st.dir / "sealed" / "test.npz")
+        ti = forecasting.series_index(dt)
+        tk = next((k for k in ti if str(k) == sel), None)
+        test = {"per_series_mae": {k: v["mae"] for k, v in (ft.get("per_group") or {}).items()},
+                "mae_by_horizon": (ft.get("metrics") or {}).get("mae_by_horizon"), "metrics": ft.get("metrics")}
+        if tk is not None:
+            rr = ti[tk][:H]
+            test.update(t=dt.time[rr].astype(float).tolist(), y=dt.target[rr].astype(float).tolist())
+        an = ft.get("anomaly")
+        if an:
+            test["alarms"] = an["alarm_index_by_series"].get(sel, [])
+            test["anomaly"] = {k: an[k] for k in ("threshold", "target_far", "test_points", "alarms", "alarm_rate")}
+            if dataset_id:
+                test["anomaly"].update(_alarm_scores(dataset_id, an, H))
+        out["test"] = test
+    return out
+
+
+def _alarm_scores(dataset_id: str, an: dict, H: int) -> dict:
+    """Precision / recall of the alarms on the sealed test samples (the last H of every series) against the
+    dataset's anomaly labels, when it has them."""
+    cols, meta = data.load_series(dataset_id)
+    lab = meta.get("_label")
+    if lab is None:
+        return {}
+    s = cols["series"].astype(str)
+    tp = fp = fn = 0
+    for sid in sorted(set(s.tolist())):
+        lt = lab[s == sid][-H:]
+        flagged = set(an["alarm_index_by_series"].get(sid, []))
+        for i, v in enumerate(lt.tolist()):
+            if i in flagged:
+                tp += int(v == 1)
+                fp += int(v == 0)
+            else:
+                fn += int(v == 1)
+    prec = tp / (tp + fp) if tp + fp else None
+    rec = tp / (tp + fn) if tp + fn else None
+    return {"labelled": True, "true_alarms": tp, "false_alarms": fp, "missed": fn, "precision": prec, "recall": rec}
+
+
 def open_study(job_id: str):
     engine()
     from sai_automl.study import Study
@@ -450,10 +533,19 @@ def add_frontend(rep: dict, fe: dict, target: str) -> dict:
     """Add a C feature front end (STFT, ROCKET, ...) to a SAI report: its RAM and flash, its time (operation count x
     the target's cycles/MAC heuristic), and whether model + front end fit the board's application memory: the AI
     arena, AI ROM and stack are reserved, the front end lives in the rest."""
-    from . import features
+    from . import boards, features
     b = sai_engine.TARGETS[target]
     fr = features.resources(fe, int(fe.get("channels") or 1))
-    cyc = sai_engine.CYCLES_PER_MAC.get((target, "fast"), 3.0)
+    cal = boards.frontend_calibration().get(f"{target}:{fr['kind']}")
+    if cal:              # cycles per operation learnt from board runs of this kind of front end on this target
+        cyc = cal["cycles_per_op"]
+        fr["evidence"]["latency_ms"] = (f"calibrated: {cal['runs']} board run(s), "
+                                        + ("measured cycles" if cal["evidence"] == "measured"
+                                           else "emulated instruction counts (lower bound)"))
+    else:
+        cyc = sai_engine.CYCLES_PER_MAC.get((target, "fast"), 3.0)
+        fr["evidence"]["latency_ms"] = "operation count x cycles/MAC heuristic (no board run of this front end yet)"
+    fr["cycles_per_op"] = cyc
     fr["latency_ms"] = fr["ops"] * cyc / b["clock_hz"] * 1000 if b.get("clock_hz") else None
     app_ram = b["ram_total"] - b["budget"]["workspace"] - b["budget"].get("stack", 0)
     app_flash = b["flash_total"] - b["budget"]["flash"]

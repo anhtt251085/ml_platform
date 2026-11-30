@@ -187,7 +187,9 @@ CANDIDATES: list[Candidate] = [
                     "the C front end (sai_rocket) and SAI Core compiles the dense head"),
     Candidate("minirocket", "minirocket", SEQ, "sequence_raw", "rocket",
               Space([C("features", [168, 420, 840, 1680, 3360, 6720], default=840),
-                     C("keep", [1.0, 0.5, 0.25, 0.1, 0.05], default=1.0)]),
+                     C("keep", [1.0, 0.5, 0.25, 0.1, 0.05], default=1.0),
+                     C("arith", ["float", "int"], default="float"),
+                     C("prune", ["unit", "feature"], default="unit", when={"keep": [0.5, 0.25, 0.1, 0.05]})]),
               ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
               notes="MiniRocket: 84 fixed kernels, fitted biases, PPV features + ridge (Dempster et al., 2021); "
                     "on the MCU the kernels run in the C front end (sai_minirocket), SAI Core compiles the dense head"),

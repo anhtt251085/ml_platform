@@ -452,7 +452,8 @@ async def dataset_series_upload(file: UploadFile = File(...), series_col: str | 
 def dataset_series_demo(body: dict | None = None, u: dict = Depends(auth.current)):
     b = body or {}
     try:
-        meta = data.series_demo(int(b.get("series", 12)), int(b.get("length", 144)), int(b.get("season", 12)))
+        meta = data.series_demo(int(b.get("series", 12)), int(b.get("length", 144)), int(b.get("season", 12)),
+                                anomalies=bool(b.get("anomalies", True)))
     except (data.DataError, ValueError) as e:
         _bad(e)
     store.add_dataset(meta, u["org_id"])
@@ -1711,6 +1712,19 @@ def automl_c_package(jid: str, u: dict = Depends(auth.require("research"))):
         "download": f"/api/automl/studies/{jid}/c-package.zip"}
 
 
+@app.get("/api/automl/studies/{jid}/forecasts")
+def automl_forecasts(jid: str, series: str | None = None, u: dict = Depends(auth.require("research"))):
+    """Forecast view of a frozen forecasting study: history, forecast + interval, bank member, test after opening."""
+    from . import automl_bridge
+    j = _automl_job(jid, u)
+    st = automl_bridge.open_study(jid)
+    if st.cfg["task"] != "forecasting":
+        raise HTTPException(400, "not a forecasting study")
+    if not (st.dir / "selection_manifest.json").exists():
+        raise HTTPException(409, "freeze the selection first")
+    return automl_bridge.forecast_view(st, (j["params"] or {}).get("dataset_id"), series)
+
+
 @app.get("/api/automl/studies/{jid}/c-package.zip")
 def automl_c_package_zip(jid: str, u: dict = Depends(auth.require("research"))):
     from . import automl_bridge
@@ -1843,6 +1857,8 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
             fe = {"type": "logband_stft", "raw_length": int(X.shape[3]), "n_fft": fe_cfg["n_fft"],
                   "bands": fe_cfg["bands"], "channels": int(X.shape[1])}
         inp = (body or {}).get("input") or "int16"     # MCUs read int16 samples: half the input RAM, no float features
+        if (fe.get("params") or {}).get("arith") == "int":
+            inp = "int16"                              # integer MiniRocket starts from int16 counts
         if inp not in ("int16", "float32"):
             raise HTTPException(400, "input: int16 or float32")
         if inp == "int16":

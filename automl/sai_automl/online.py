@@ -201,3 +201,42 @@ def run_bank(series: list, model: dict, H: int) -> tuple[np.ndarray, np.ndarray]
 
 def bank_state_bytes(model: dict) -> int:
     return sum(state_bytes(p) + 8 for p in model["bank"])
+
+
+# ---- anomaly alarms from the bank's one-step error ----------------------------------------------------------------
+# At every new sample the device knows the one-step forecast of its currently best member (lowest running error)
+# and that member's running mean absolute error. score = |y - forecast| / running error is scale-free; an alarm is
+# score > threshold, the threshold a conformal quantile of development scores at the target false-alarm rate.
+
+def bank_anomaly_scores(series: list, model: dict) -> list:
+    """Per series, the anomaly score of every sample (nan before any member has a running error). Same recursion
+    as the C runtime (sai_fc_bank_anomaly)."""
+    out = []
+    lam = model["lam"]
+    for y in series:
+        y = np.asarray(y, np.float64)
+        E = np.stack([run([y], p, 1)[1][0] for p in model["bank"]])      # one-step errors [K, T] (nan in init)
+        K, T = E.shape
+        sc, seen = np.zeros(K), np.zeros(K, bool)
+        s = np.full(T, np.nan)
+        for t in range(T):
+            if seen.any():
+                best = int(np.argmin(np.where(seen, sc, np.inf)))
+                e = E[best, t]
+                if np.isfinite(e):
+                    s[t] = abs(e) / max(sc[best], 1e-9)
+            e_all = np.abs(E[:, t])
+            ok = np.isfinite(e_all)
+            sc = np.where(ok, np.where(seen, lam * sc + (1 - lam) * np.nan_to_num(e_all), np.nan_to_num(e_all)), sc)
+            seen |= ok
+        out.append(s)
+    return out
+
+
+def alarm_threshold(scores: list, far: float) -> dict:
+    """Conformal threshold: the (1 - far) quantile of development scores (finite-sample corrected)."""
+    from .calibration import conformal_quantile
+    v = np.concatenate([np.asarray(s)[np.isfinite(s)] for s in scores]) if scores else np.zeros(0)
+    if not len(v):
+        return {"threshold": None, "far": far, "n": 0}
+    return {"threshold": float(conformal_quantile(v, 1 - far)), "far": float(far), "n": int(len(v))}

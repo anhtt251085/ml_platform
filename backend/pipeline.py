@@ -1293,7 +1293,17 @@ int sai_frontend_push(const int16_t *sample) {
         fn = "sai_rocket_i16" if fe["type"] == "rocket" else "sai_minirocket_i16"
         tabs = ("SAI_FRONTEND_KERNELS, sai_frontend_kernels, sai_frontend_weights" if fe["type"] == "rocket" else
                 "SAI_FRONTEND_UNITS, sai_frontend_units, sai_frontend_biases")
-        body = f"""/* raw: SAI_FRONTEND_RAW_LENGTH int16 samples per channel, channel-major. Fills the model input; 0 or -1. */
+        if features.is_int_minirocket(fe):    # integer kernels: Q15 inputs, int32 thresholds
+            body = """/* raw: SAI_FRONTEND_RAW_LENGTH int16 samples per channel, channel-major. Fills the model input; 0 or -1.
+   Integer MiniRocket: no floating point until the per-feature scaling of the output. */
+int sai_frontend(const int16_t *raw) {
+    return sai_minirocket_q15(raw, sai_frontend_qa, sai_frontend_qb, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH,
+                              SAI_FRONTEND_UNITS, sai_frontend_units, sai_frontend_thresholds, sai_frontend_channels,
+                              SAI_FRONTEND_FEAT_A, SAI_FRONTEND_FEAT_B, work, 0, input, &q8[0]) == SAI_FEAT_OK ? 0 : -1;
+}
+"""
+        else:
+            body = f"""/* raw: SAI_FRONTEND_RAW_LENGTH int16 samples per channel, channel-major. Fills the model input; 0 or -1. */
 int sai_frontend(const int16_t *raw) {{
     return {fn}(raw, sai_frontend_in_a, sai_frontend_in_b, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, {tabs},
                 sai_frontend_channels, SAI_FRONTEND_FEAT_A, SAI_FRONTEND_FEAT_B, work, 0, input, &q8[0]) == SAI_FEAT_OK

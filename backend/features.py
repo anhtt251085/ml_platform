@@ -122,6 +122,32 @@ def minirocket_tables(fe: dict) -> tuple[list, list, list]:
     return rows, bs, ch
 
 
+def frontend_kind(fe: dict) -> str:
+    """What a front end's time per counted operation depends on: its code path (type, integer or float kernels,
+    streaming or batch spectrogram)."""
+    if fe["type"] == "minirocket" and is_int_minirocket(fe):
+        return "minirocket_int"
+    if fe["type"] == "logband_stft" and int16_input(fe):
+        return "logband_stft_stream"
+    return fe["type"]
+
+
+def is_int_minirocket(fe: dict) -> bool:
+    return fe.get("type") == "minirocket" and (fe.get("params") or {}).get("arith") == "int"
+
+
+def q15_affine(fe: dict, channels: int) -> tuple[np.ndarray, np.ndarray]:
+    """Integer MiniRocket's per-channel normalisation of int16 counts in Q15: v = (x * qa + qb) >> 15, i.e.
+    round(normalised value * q) with the training normalisation and the int16 input scale folded in."""
+    a, b = input_affine(fe, channels)
+    q = float(fe["params"]["q"])
+    qa = np.round(a.astype(np.float64) * q * 32768).astype(np.int64)
+    qb = np.round(b.astype(np.float64) * q * 32768 + 16384).astype(np.int64)
+    if np.abs(qa).max() >= 2 ** 31 or np.abs(qb).max() >= 2 ** 31:
+        raise ValueError("integer MiniRocket: the input scale does not fit Q15 multipliers")
+    return qa.astype(np.int32), qb.astype(np.int32)
+
+
 def int16_input(fe: dict) -> bool:
     return fe.get("input") == "int16"
 
@@ -206,6 +232,10 @@ def lib():
                                          u8, fp, fp, fp, fp]
             L.sai_minirocket_i16.argtypes = [i16, fp, fp, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                              ctypes.POINTER(_MiniUnit), fp, u8, fp, fp, fp, fp, i8, q8]
+            i32 = ctypes.POINTER(ctypes.c_int32)
+            L.sai_minirocket_q15.argtypes = [i16, i32, i32, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                             ctypes.POINTER(_MiniUnit), i32, u8, fp, fp, ctypes.c_void_p, fp, i8,
+                                             q8]
             L.sai_logband_stream_init.argtypes = [ctypes.POINTER(_Stream), ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                                   ctypes.c_int, ctypes.POINTER(ctypes.c_int),
                                                   ctypes.POINTER(_FFTTab), fp, fp, i16]
@@ -243,6 +273,9 @@ def work_floats(fe: dict) -> int:
     if fe["type"] == "rocket":
         return int(fe["raw_length"])
     if fe["type"] == "minirocket":
+        if is_int_minirocket(fe):     # int32 sums + kernel outputs, int16 normalised channels (in float slots)
+            T, C = int(fe["raw_length"]), int(fe.get("channels") or 1)
+            return (8 * T + 2 * C * T + 3) // 4
         return 2 * int(fe["raw_length"])
     return WORK
 
@@ -323,7 +356,8 @@ def resources(fe: dict, channels: int) -> dict:
         nf, fr = int(fe["n_fft"]), shape[1]
         ops = fr * (5 * nf * int(math.log2(nf)) + int(fe["n_mels"]) * nf // 2 + int(fe["n_mels"]) * int(fe["n_coef"]))
     code, how = code_bytes()
-    return {"type": fe["type"], "input": "int16" if i16 else "float32", "raw_bytes": raw, "work_bytes": work,
+    return {"type": fe["type"], "kind": frontend_kind(fe), "input": "int16" if i16 else "float32", "raw_bytes": raw,
+            "work_bytes": work,
             "feature_bytes": feat, "input_bytes": n_feat, "ram_bytes": raw + work + feat + n_feat,
             "table_bytes": table, "code_bytes": code, "flash_bytes": table + (code or 0), "ops": int(ops),
             "streaming": bool(i16 and fe["type"] == "logband_stft"),
@@ -427,6 +461,30 @@ def _apply_kernels(L, fe: dict, raw: np.ndarray, a: np.ndarray, b: np.ndarray, q
         xs = np.asarray(raw, np.float32)
         if fe.get("norm"):
             xs = xs * a[None, :, None] + b[None, :, None]
+    if is_int_minirocket(fe):
+        if not i16:
+            raise ValueError("integer MiniRocket reads int16 samples (input: int16)")
+        qa, qb = q15_affine(fe, ch)
+        th = np.asarray(tw, np.int64)
+        if np.abs(th).max(initial=0) >= 2 ** 31:
+            raise ValueError("integer MiniRocket thresholds out of int32 range")
+        th = th.astype(np.int32)
+        wk = np.zeros(work_floats({**fe, "channels": ch}), np.float32)
+        q_ = _Q8(*q8) if q8 else None
+        fa = feature_affine(fe)
+        i32p = lambda v: v.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))  # noqa: E731
+        for i in range(n):
+            x = np.ascontiguousarray(xs[i])
+            buf = np.zeros(nf, np.int8 if q8 else np.float32)
+            st = L.sai_minirocket_q15(x.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), i32p(qa), i32p(qb), ch, t,
+                                      len(rows), units, i32p(th), ct, *((_p(fa[0]), _p(fa[1])) if fa else (None, None)),
+                                      wk.ctypes.data_as(ctypes.c_void_p), None if q8 else _p(buf),
+                                      buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)) if q8 else None,
+                                      ctypes.byref(q_) if q8 else None)
+            if st:
+                raise ValueError("minirocket (integer): bad arguments")
+            out[i, 0, 0] = buf
+        return out
     fn = {("rocket", True): L.sai_rocket_i16, ("rocket", False): L.sai_rocket,
           ("minirocket", True): L.sai_minirocket_i16, ("minirocket", False): L.sai_minirocket}[(fe["type"], i16)]
     q = _Q8(*q8) if q8 else None
@@ -500,13 +558,20 @@ def config_header(fe: dict) -> str:
                   "static const float sai_frontend_in_b[] = {" + ", ".join(f"{float(v)!r}f" for v in b) + "};"]
     if fe["type"] == "minirocket":
         rows, bs, ch = minirocket_tables(fe)
-        lines += [f"#define SAI_FRONTEND_WORK_FLOATS {2 * int(fe['raw_length'])}",
+        if is_int_minirocket(fe):
+            qa, qb = q15_affine(fe, C)
+            lines += ["#define SAI_FRONTEND_MINIROCKET_INT 1 /* integer kernels: int32 thresholds, Q15 inputs */",
+                      "static const int32_t sai_frontend_qa[] = {" + ", ".join(map(str, qa.tolist())) + "};",
+                      "static const int32_t sai_frontend_qb[] = {" + ", ".join(map(str, qb.tolist())) + "};",
+                      "static const int32_t sai_frontend_thresholds[] = {" + ", ".join(str(int(v)) for v in bs) + "};"]
+        lines += [f"#define SAI_FRONTEND_WORK_FLOATS {work_floats({**fe, 'channels': C})}",
                   f"#define SAI_FRONTEND_CHANNELS {C}", f"#define SAI_FRONTEND_UNITS {len(rows)}",
                   f"#define SAI_FRONTEND_FEATURES {len(bs)}",
                   "static const sai_minirocket_unit_t sai_frontend_units[] = {",
                   *[f"    {{{r[0]}, {r[1]}, {{{r[2][0]}, {r[2][1]}, {r[2][2]}}}, {r[3]}, {r[4]}, {r[5]}, {r[6]}}},"
                     for r in rows], "};",
-                  "static const float sai_frontend_biases[] = {" + ", ".join(f"{v!r}f" for v in bs) + "};",
+                  *([] if is_int_minirocket(fe) else
+                    ["static const float sai_frontend_biases[] = {" + ", ".join(f"{v!r}f" for v in bs) + "};"]),
                   "static const uint8_t sai_frontend_channels[] = {" + ", ".join(map(str, ch)) + "};"]
         fa = feature_affine(fe)
         lines += (["/* per-feature standardisation the head was trained with: value * a + b */",

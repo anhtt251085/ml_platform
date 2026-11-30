@@ -539,7 +539,8 @@ def conformal(abs_resid: np.ndarray, alpha: float) -> dict:
     return {"method": "split_conformal_per_horizon", "alpha": alpha, "q_by_horizon": q, "n": int(len(abs_resid))}
 
 
-def evaluate(ds_dev: Dataset, ds_test: Dataset, cfg: dict, ad, trial_cfg: dict, cal: dict | None) -> dict:
+def evaluate(ds_dev: Dataset, ds_test: Dataset, cfg: dict, ad, trial_cfg: dict, cal: dict | None,
+             anomaly: dict | None = None) -> dict:
     """Sealed test: context from the end of the development data (and earlier test windows, already observed by
     then), targets from the test windows."""
     fs = settings(cfg)
@@ -571,7 +572,22 @@ def evaluate(ds_dev: Dataset, ds_test: Dataset, cfg: dict, ad, trial_cfg: dict, 
     for s in sorted(set(b.series), key=str):
         k = np.array([x == s for x in b.series])
         per[str(s)] = {"n": int(k.sum()), "mae": float(np.mean(np.abs(P[k] - b.y_out[k])))}
-    return {"metrics": m, "per_group": per, "n": int(len(b)), "ids": b.ids, "pred": P.tolist()}
+    out = {"metrics": m, "per_group": per, "n": int(len(b)), "ids": b.ids, "pred": P.tolist()}
+    if anomaly and anomaly.get("threshold") is not None and getattr(ad, "family", "") == "ets_bank":
+        # alarms over the test samples (the device sees dev history then the test samples one by one)
+        from . import online
+        alarms = n_test = 0
+        flags = {}
+        for e, r in series_index(full).items():
+            s = online.bank_anomaly_scores([full.target[r].astype(np.float64)], ad.model)[0]
+            st = s[r >= nd]
+            a = np.isfinite(st) & (st > anomaly["threshold"])
+            alarms += int(a.sum())
+            n_test += int(len(st))
+            flags[str(e)] = np.flatnonzero(a).tolist()
+        out["anomaly"] = {"threshold": anomaly["threshold"], "target_far": anomaly["far"], "test_points": n_test,
+                          "alarms": alarms, "alarm_rate": alarms / max(n_test, 1), "alarm_index_by_series": flags}
+    return out
 
 
 def _concat(a: Dataset, b: Dataset) -> Dataset:

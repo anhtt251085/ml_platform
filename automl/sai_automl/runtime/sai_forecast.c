@@ -139,3 +139,20 @@ int sai_fc_bank_forecast(const sai_fc_bank_t *bk, int H, float *out, float *tmp)
     sai_fc_forecast(&bk->st[best], H, out);
     return best;
 }
+
+float sai_fc_bank_anomaly(sai_fc_bank_t *bk, float y) {
+    int best = -1;
+    for (int i = 0; i < bk->n; i++)
+        if (bk->seen[i] && (best < 0 || bk->score[i] < bk->score[best])) best = i;
+    float score = -1.0f;
+    if (best >= 0 && fc_ready(&bk->st[best])) {
+        float f;
+        sai_fc_forecast(&bk->st[best], 1, &f);
+        float e = y - f;
+        e = e < 0.0f ? -e : e;
+        float s = bk->score[best] > 1e-9f ? bk->score[best] : 1e-9f;
+        score = e / s;
+    }
+    sai_fc_bank_update(bk, y);
+    return score;
+}

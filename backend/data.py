@@ -495,6 +495,7 @@ def ingest_url(url: str, template: dict, **kw) -> dict:
 # rolling-origin backtests from it, and the sealed test is the last horizon of every series).
 SERIES_COLS = ("series", "id", "entity", "unique_id", "item", "sensor", "machine")
 VALUE_COLS = ("value", "y", "target", "reading", "load", "demand")
+LABEL_COLS = ("anomaly", "is_anomaly", "label", "fault", "alarm")
 MAX_SERIES_POINTS = 5_000_000
 
 
@@ -513,7 +514,9 @@ def _parse_time(vals: list[str]) -> np.ndarray:
     return np.array(out)
 
 
-def save_series(series: np.ndarray, t: np.ndarray, y: np.ndarray, meta: dict) -> dict:
+def save_series(series: np.ndarray, t: np.ndarray, y: np.ndarray, meta: dict, label: np.ndarray | None = None) -> dict:
+    """label (optional): 1 where a sample is a known anomaly, 0 elsewhere; used only to score alarms on the sealed
+    test, never to train or calibrate."""
     series = np.asarray([str(s) for s in series])
     t, y = np.asarray(t, np.float64), np.asarray(y, np.float64)
     if not (len(series) == len(t) == len(y)) or len(y) == 0:
@@ -524,6 +527,8 @@ def save_series(series: np.ndarray, t: np.ndarray, y: np.ndarray, meta: dict) ->
         raise DataError("some values or times are missing / not finite: fill or drop those rows")
     order = np.lexsort((t, series))
     series, t, y = series[order], t[order], y[order]
+    if label is not None:
+        label = (np.asarray(label, np.float64) > 0).astype(np.int8)[order]
     ids, counts = np.unique(series, return_counts=True)
     dup = sum(int((np.diff(t[series == s]) == 0).any()) for s in ids)
     if dup:
@@ -536,12 +541,14 @@ def save_series(series: np.ndarray, t: np.ndarray, y: np.ndarray, meta: dict) ->
     did = "ds_" + uuid.uuid4().hex[:10]
     d = config.DATA_DIR / "datasets" / did
     d.mkdir(parents=True)
-    np.savez_compressed(d / "series.npz", series=series, t=t, y=y)
+    np.savez_compressed(d / "series.npz", series=series, t=t, y=y,
+                        **({"label": label} if label is not None else {}))
     steps = [float(np.median(np.diff(t[series == s]))) for s in ids[:50]]
     meta = {**meta, "id": did, "kind": "series", "task": "forecasting", "licence": lic,
             "commercial_use": LICENCES[lic]["commercial"], "n": int(len(y)), "n_series": int(len(ids)),
             "min_length": int(counts.min()), "max_length": int(counts.max()), "median_step": float(np.median(steps)),
-            "shape": None, "labels": [], "warnings": meta.get("warnings", [])}
+            "shape": None, "labels": [], "warnings": meta.get("warnings", []),
+            "anomaly_labels": int(label.sum()) if label is not None else None}
     (d / "meta.json").write_text(json.dumps(meta, indent=1))
     return meta
 
@@ -552,7 +559,11 @@ def load_series(did: str) -> tuple[dict, dict]:
         raise DataError(f"dataset {did} is not a time-series dataset")
     with np.load(d / "series.npz", allow_pickle=False) as z:
         cols = {"series": z["series"].astype(object), "t": z["t"], "y": z["y"]}
-    return cols, json.loads((d / "meta.json").read_text())
+        lab = z["label"] if "label" in z else None
+    meta = json.loads((d / "meta.json").read_text())
+    if lab is not None:
+        meta["_label"] = lab                      # known anomalies: alarm scoring only (never in the handle)
+    return cols, meta
 
 
 def from_series_csv(raw: bytes, name: str, licence: str = "unknown", series_col: str | None = None,
@@ -587,23 +598,39 @@ def from_series_csv(raw: bytes, name: str, licence: str = "unknown", series_col:
         raise DataError(f"column {head[vi]!r} must be numeric on every row") from None
     t = _parse_time([r[ti] for r in body])
     s = np.array([r[si].strip() for r in body] if si is not None else ["s0"] * len(body))
+    li = pick(None, LABEL_COLS, "anomaly label", required=False)
+    lab = None
+    if li is not None and li not in (si, ti, vi):
+        try:
+            lab = np.array([float(r[li] or 0) for r in body])
+        except (ValueError, IndexError):
+            raise DataError(f"column {head[li]!r} (anomaly labels) must be 0 / 1") from None
     return save_series(s, t, y, {"name": name, "source": "upload (time series)", "licence": licence,
                                   "columns": {"series": head[si] if si is not None else None, "time": head[ti],
-                                              "value": head[vi]}})
+                                              "value": head[vi], "anomaly": head[li] if lab is not None else None}},
+                       lab)
 
 
-def series_demo(n_series: int = 12, length: int = 144, season: int = 12, seed: int = 7) -> dict:
-    """Synthetic monthly-like series: level, trend, season and noise differing per series (some with no season)."""
+def series_demo(n_series: int = 12, length: int = 144, season: int = 12, seed: int = 7,
+                anomalies: bool = True) -> dict:
+    """Synthetic monthly-like series: level, trend, season and noise differing per series (some with no season).
+    anomalies: one labelled spike in the last 12 samples of every other series (to try the alarms)."""
     rng = np.random.default_rng(seed)
-    s, t, y = [], [], []
+    s, t, y, lab = [], [], [], []
     for k in range(n_series):
         lvl, tr = rng.uniform(50, 500), rng.uniform(-0.3, 1.0)
         amp = rng.uniform(0, 0.25) * lvl if k % 3 else 0.0
         e = rng.normal(0, 0.03 * lvl, length)
         v = lvl + tr * np.arange(length) + amp * np.sin(2 * np.pi * (np.arange(length) + k) / season) + e
+        lb = np.zeros(length)
+        if anomalies and k % 2 == 0:
+            i = length - 1 - int(rng.integers(2, 10))
+            v[i] += 0.4 * lvl
+            lb[i] = 1
         s += [f"s{k:02d}"] * length
         t += list(range(length))
         y += v.tolist()
+        lab += lb.tolist()
     return save_series(np.array(s), np.array(t, float), np.array(y), {
         "name": f"Synthetic demo - {n_series} seasonal series", "source": "synthetic", "synthetic": True,
-        "season_hint": season})
+        "season_hint": season}, np.array(lab) if anomalies else None)
