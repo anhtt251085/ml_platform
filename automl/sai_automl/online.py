@@ -268,3 +268,66 @@ def alarm_threshold(scores: list, far: float) -> dict:
     if not len(v):
         return {"threshold": None, "far": far, "n": 0}
     return {"threshold": float(conformal_quantile(v, 1 - far)), "far": float(far), "n": int(len(v))}
+
+
+# ---- change detection: two-sided CUSUM on the bank's signed residual ---------------------------------------------
+# r = (y - one-step forecast of the best member) / that member's running mean absolute error. A level shift or a
+# drift makes r persistently one-signed: g+ = max(0, g+ + r - k), g- = max(0, g- - r - k); a change alarm when
+# either exceeds h, then both restart. k is the allowance (half the shift to detect, in running-error units); h
+# is set on development data for a target number of false change alarms per 1,000 samples.
+
+def bank_residuals(series: list, model: dict) -> list:
+    """Per series, the signed scale-free one-step residual of every sample (nan before any member is ready); the
+    anomaly score is its absolute value."""
+    out = []
+    lam = model["lam"]
+    for y in series:
+        y = np.asarray(y, np.float64)
+        E = np.stack([run([y], p, 1)[1][0] for p in model["bank"]])
+        K, T = E.shape
+        sc, seen = np.zeros(K), np.zeros(K, bool)
+        r = np.full(T, np.nan)
+        for t in range(T):
+            if seen.any():
+                best = int(np.argmin(np.where(seen, sc, np.inf)))
+                e = E[best, t]
+                if np.isfinite(e):
+                    r[t] = e / max(sc[best], 1e-9)
+            e_all = np.abs(E[:, t])
+            ok = np.isfinite(e_all)
+            sc = np.where(ok, np.where(seen, lam * sc + (1 - lam) * np.nan_to_num(e_all), np.nan_to_num(e_all)), sc)
+            seen |= ok
+        out.append(r)
+    return out
+
+
+def cusum(r: np.ndarray, k: float, h: float) -> list:
+    """Indices where the two-sided CUSUM alarms (state restarts after each alarm); nan residuals are skipped."""
+    gp = gn = 0.0
+    alarms = []
+    for t, v in enumerate(np.asarray(r, np.float64)):
+        if not np.isfinite(v):
+            continue
+        gp = max(0.0, gp + v - k)
+        gn = max(0.0, gn - v - k)
+        if gp > h or gn > h:
+            alarms.append(t)
+            gp = gn = 0.0
+    return alarms
+
+
+def change_threshold(residuals: list, per_1000: float = 1.0, k: float = 1.0) -> dict:
+    """The smallest h whose false change alarms on development residuals stay at or under per_1000 per 1,000
+    samples (development data is taken as change-free)."""
+    rs = [np.asarray(r) for r in residuals]
+    n = sum(int(np.isfinite(r).sum()) for r in rs)
+    if not n:
+        return {"k": k, "h": None, "per_1000": per_1000, "n": 0}
+    hs = np.concatenate([np.linspace(0.5, 10, 39), np.linspace(10.5, 60, 100)])
+    for h in hs:
+        a = sum(len(cusum(r, k, float(h))) for r in rs)
+        if 1000.0 * a / n <= per_1000:
+            return {"k": float(k), "h": float(h), "per_1000": float(per_1000), "n": n,
+                    "dev_rate_per_1000": 1000.0 * a / n}
+    return {"k": float(k), "h": float(hs[-1]), "per_1000": float(per_1000), "n": n,
+            "note": "the development data keeps alarming at every threshold tried"}

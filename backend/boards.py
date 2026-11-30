@@ -378,6 +378,23 @@ class EmulatedAgent(threading.Thread):
         port = next(b["port"] for b in self.BOARDS if b["id"] == run["board_id"])
         jobdir = config.DATA_DIR / "jobs" / run["job_id"]
         fwdir = jobdir / "hil" / run["id"]
+        if req.get("forecaster"):                # an exported on-device forecaster (no SAI model)
+            try:
+                fw = hil.build_forecaster(Path(req["forecaster_dir"]), port, fwdir)
+                res = hil.run_emulated(fw["elf"], port)
+            finally:
+                import shutil
+                shutil.rmtree(fwdir, ignore_errors=True)
+            complete(run["id"], {
+                "ok": True, "emulated": True, "outputs": res["outputs"], "cycles": res["cycles"],
+                "cycles_min": res.get("cycles_min"), "cycles_max": res.get("cycles_max"), "latency_ms": None,
+                "stack_painted": res["stack_painted"], "board": run["board_id"], "n_vectors": len(res["outputs"]),
+                "config": {**(res.get("config") or {}),
+                           **({"counts": hil.PORTS[port]["counts"]} if hil.PORTS[port].get("counts") else {})},
+                "firmware": f"sai-fc-hil-harness 1 ({port}, text {fw['text']} B, bss {fw['bss']} B)",
+                "log": [f"built {Path(fw['elf']).name}", f"qemu {port}: DONE {res['status']}",
+                        "forecaster: the development series sample by sample; CYC = cycles per sample (mean min max)"]})
+            return
         try:
             if req.get("frontend"):              # raw windows -> the package's front end -> model, timed apart
                 fv = np.load(jobdir / "hil_fe_vectors.npz")

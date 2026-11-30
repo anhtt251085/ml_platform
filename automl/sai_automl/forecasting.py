@@ -578,17 +578,27 @@ def evaluate(ds_dev: Dataset, ds_test: Dataset, cfg: dict, ad, trial_cfg: dict, 
     if anomaly and anomaly.get("threshold") is not None and getattr(ad, "family", "") == "ets_bank":
         # alarms over the test samples (the device sees dev history then the test samples one by one)
         from . import online
-        alarms = n_test = 0
-        flags = {}
+        alarms = n_test = changes = 0
+        flags, cflags = {}, {}
+        cu = anomaly.get("cusum") or {}
         for e, r in series_index(full).items():
-            s = online.bank_anomaly_scores([full.target[r].astype(np.float64)], ad.model)[0]
-            st = s[r >= nd]
+            res = online.bank_residuals([full.target[r].astype(np.float64)], ad.model)[0]
+            s = np.abs(res)
+            test = r >= nd
+            st = s[test]
             a = np.isfinite(st) & (st > anomaly["threshold"])
             alarms += int(a.sum())
             n_test += int(len(st))
             flags[str(e)] = np.flatnonzero(a).tolist()
+            if cu.get("h") is not None:          # the CUSUM runs over the whole history, alarms counted on test
+                first = int(np.flatnonzero(test)[0]) if test.any() else len(res)
+                ch = [i - first for i in online.cusum(res, cu["k"], cu["h"]) if i >= first]
+                cflags[str(e)] = ch
+                changes += len(ch)
         out["anomaly"] = {"threshold": anomaly["threshold"], "target_far": anomaly["far"], "test_points": n_test,
                           "alarms": alarms, "alarm_rate": alarms / max(n_test, 1), "alarm_index_by_series": flags}
+        if cu.get("h") is not None:
+            out["anomaly"].update(change_alarms=changes, change_index_by_series=cflags, cusum=cu)
     return out
 
 

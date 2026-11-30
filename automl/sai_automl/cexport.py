@@ -53,6 +53,11 @@ def model_header(p: dict, H: int, cal: dict | None, family: str, anomaly: dict |
             lines += [f"/* anomaly alarm: sai_fc_bank_anomaly() score above this, {100 * anomaly['far']:g} % false "
                       f"alarms on {anomaly['n']} development samples (conformal) */",
                       f"#define SAI_FORECAST_ALARM_THRESHOLD {_f(anomaly['threshold'])}"]
+            cu = anomaly.get("cusum") or {}
+            if cu.get("h") is not None:
+                lines += [f"/* change detection: two-sided CUSUM on the residual, {cu['per_1000']:g} false change "
+                          f"alarms per 1,000 development samples */",
+                          f"#define SAI_FORECAST_CUSUM_K {_f(cu['k'])}", f"#define SAI_FORECAST_CUSUM_H {_f(cu['h'])}"]
     else:
         lines += [f"#define SAI_FORECAST_SEASON {int(p['season'])}",
                   f"static const sai_fc_params_t sai_forecast_params = {_params_c(p)};"]
@@ -90,22 +95,33 @@ static float seasons[SAI_FORECAST_SEASON_FLOATS], scores[SAI_FORECAST_MEMBERS], 
 static uint8_t seen[SAI_FORECAST_MEMBERS];
 static sai_fc_bank_t bank;
 static float forecast[SAI_FORECAST_HORIZON];
+#ifdef SAI_FORECAST_CUSUM_H
+static sai_fc_cusum_t change;
+#endif
 
 int sai_forecast_setup(void) {
+#ifdef SAI_FORECAST_CUSUM_H
+    sai_fc_cusum_init(&change, SAI_FORECAST_CUSUM_K, SAI_FORECAST_CUSUM_H);
+#endif
     return sai_fc_bank_init(&bank, SAI_FORECAST_MEMBERS, sai_forecast_bank, states, seasons, scores, seen,
                             SAI_FORECAST_LAM, SAI_FORECAST_COMBINE);
 }
 
 /* Call with every new sample; returns the next SAI_FORECAST_HORIZON values (forecast[0] is the next sample).
-   *alarm (may be 0): 1 when the sample is anomalous for this series (score above the calibrated threshold). */
+   *alarm (may be 0): bit 0 = the sample is anomalous (score above the calibrated threshold), bit 1 = a level
+   shift or drift was detected (CUSUM). */
 const float *sai_forecast_step(float sample, int *alarm) {
-    float score = sai_fc_bank_anomaly(&bank, sample);
+    float r;
+    int a = 0;
+    if (sai_fc_bank_residual(&bank, sample, &r)) {
 #ifdef SAI_FORECAST_ALARM_THRESHOLD
-    if (alarm) *alarm = score > SAI_FORECAST_ALARM_THRESHOLD;
-#else
-    (void)score;
-    if (alarm) *alarm = 0;
+        a |= (r < 0.0f ? -r : r) > SAI_FORECAST_ALARM_THRESHOLD;
 #endif
+#ifdef SAI_FORECAST_CUSUM_H
+        a |= (sai_fc_cusum_update(&change, r) != 0) << 1;
+#endif
+    }
+    if (alarm) *alarm = a;
     sai_fc_bank_forecast(&bank, SAI_FORECAST_HORIZON, forecast, tmp);
     return forecast;
 }
@@ -125,8 +141,26 @@ int main(void) {
     sai_fc_bank_t bk;
     if (sai_fc_bank_init(&bk, SAI_FORECAST_MEMBERS, sai_forecast_bank, st, seasons, scores, seen, SAI_FORECAST_LAM,
                          SAI_FORECAST_COMBINE)) return 2;
-    float last = -1.0f;
-    for (int i = 0; i < SAI_TV_N; i++) last = sai_fc_bank_anomaly(&bk, sai_tv_series[i]);
+    float last = -1.0f, r;
+    int changes = 0;
+#ifdef SAI_FORECAST_CUSUM_H
+    sai_fc_cusum_t cu;
+    sai_fc_cusum_init(&cu, SAI_FORECAST_CUSUM_K, SAI_FORECAST_CUSUM_H);
+#endif
+    for (int i = 0; i < SAI_TV_N; i++) {
+        if (sai_fc_bank_residual(&bk, sai_tv_series[i], &r)) {
+            last = r < 0.0f ? -r : r;
+#ifdef SAI_FORECAST_CUSUM_H
+            changes += sai_fc_cusum_update(&cu, r) != 0;
+#endif
+        } else {
+            last = -1.0f;
+        }
+    }
+    if (SAI_TV_CHANGES >= 0 && changes != SAI_TV_CHANGES) {
+        printf("max_abs_diff 1 tolerance 0 change alarms %d expected %d\\n", changes, SAI_TV_CHANGES);
+        return 1;
+    }
     int chosen = sai_fc_bank_forecast(&bk, SAI_FORECAST_HORIZON, out, tmp);
     double ds = fabs((double)last - (double)SAI_TV_LAST_SCORE);
     if (SAI_TV_LAST_SCORE >= 0 && ds > 1e-3 * (1.0 + fabs((double)SAI_TV_LAST_SCORE))) {
@@ -168,11 +202,12 @@ int main(void) {
 """
 
 
-def _vectors(series: np.ndarray, expected: np.ndarray, tol: float, chosen: int = -1, last_score: float = -1.0) -> str:
+def _vectors(series: np.ndarray, expected: np.ndarray, tol: float, chosen: int = -1, last_score: float = -1.0,
+             changes: int = -1) -> str:
     return "\n".join([
         "/* A development series and the engine's (float64) forecast after it. */",
         f"#define SAI_TV_N {len(series)}", f"#define SAI_TV_TOLERANCE {tol!r}", f"#define SAI_TV_CHOSEN {int(chosen)}",
-        f"#define SAI_TV_LAST_SCORE {float(last_score)!r}",
+        f"#define SAI_TV_LAST_SCORE {float(last_score)!r}", f"#define SAI_TV_CHANGES {int(changes)}",
         "static const float sai_tv_series[SAI_TV_N] = {" + ", ".join(_f(v) for v in series) + "};",
         "static const float sai_tv_expected[SAI_FORECAST_HORIZON] = {" + ", ".join(_f(v) for v in expected) + "};", ""])
 
@@ -220,17 +255,19 @@ def forecast(study, man: dict, cand, ad, out: Path) -> dict:
     idx = forecasting.series_index(ds)
     r = max(idx.values(), key=len)                 # the longest development series
     y = ds.target[r].astype(np.float32).astype(np.float64)
-    chosen, last = -1, -1.0
+    chosen, last, changes = -1, -1.0, -1
     if bank:
         exp, ch = online.run_bank([y], p, H)
         exp, chosen = exp[0], int(ch[0])
-        s = online.bank_anomaly_scores([y], p)[0]
-        last = float(s[-1]) if np.isfinite(s[-1]) else -1.0
+        res = online.bank_residuals([y], p)[0]
+        last = float(abs(res[-1])) if np.isfinite(res[-1]) else -1.0
+        cu = (man.get("anomaly") or {}).get("cusum") or {}
+        changes = len(online.cusum(res, cu["k"], cu["h"])) if cu.get("h") is not None else -1
     else:
         exp = online.run([y], p, H)[0][0]
     scale = float(np.mean(np.abs(y))) or 1.0
     tol = 1e-4 * scale * max(1.0, len(y) / 1000)   # float32 recursion vs the engine's float64
-    (d / "test_vectors.h").write_text(_vectors(y, exp, tol, chosen, last))
+    (d / "test_vectors.h").write_text(_vectors(y, exp, tol, chosen, last, changes if bank else -1))
     ver = verify(d)
     keys = ("kind", "trend", "season", "alpha", "beta", "gamma", "phi")
     man_c = {"format": "c", "family": cand.id,

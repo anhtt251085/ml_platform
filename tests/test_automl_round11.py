@@ -47,7 +47,7 @@ def test_integer_minirocket_c_is_exact_against_an_integer_reference():
     ref = [(_conv9(nrm[:, u["channels"]].sum(1), u["dilation"], u["pad"], u["taps"]) > int(b)).mean(1)
            for u in p["units"] for b in u["biases"]]
     assert np.array_equal(c, np.stack(ref, 1).astype(np.float32))
-    assert features.frontend_kind(fe) == "minirocket_int"
+    assert features.frontend_kind(fe) == "minirocket_stream"        # on int16 input the MCU streams it (round 13)
     h = features.config_header(fe)
     assert "sai_frontend_thresholds[]" in h and "sai_frontend_biases[]" not in h
     with pytest.raises(ValueError, match="int16"):
@@ -116,7 +116,7 @@ def test_integer_minirocket_is_bit_exact_and_much_cheaper_without_an_fpu(tmp_pat
         sai_engine.compile_build(d / "model.onnx", "md6605", "fast", d / "build")
         app = boards.frontend_app_dir(jd, d / "app")
         fw = hil.build_frontend(d / "build", app, "qemu-virt-rv32-nofpu", features.quantize_input(fe, X[:3]), True,
-                                False, d / "fw")
+                                features.is_stream_minirocket(fe), d / "fw")   # integer: streams (round 13)
         r = hil.run_emulated(fw["elf"], "qemu-virt-rv32-nofpu", timeout=600)
         assert np.array_equal(np.array(r["outputs"]), expected.astype(int))
         counts[arith] = r["frontend_cycles"]

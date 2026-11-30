@@ -41,11 +41,13 @@ def get(job_id: str) -> dict:
 
 
 def _package_exists(job_id: str) -> bool:
+    """A compiled package (SAI project, multi-model) or an exported on-device forecaster (AutoML study)."""
     return (config.DATA_DIR / "jobs" / job_id / "package.zip").exists()
 
 
 def request(u: dict, job: dict, note: str = "") -> dict:
-    if job["kind"] not in ("train", "multimodel") or job["status"] != "succeeded" or not _package_exists(job["id"]):
+    if job["kind"] not in ("train", "multimodel", "automl") or job["status"] != "succeeded" \
+            or not _package_exists(job["id"]):
         raise ApprovalError(400, "only a finished project with a compiled package can be requested")
     cur = get(job["id"])
     if cur["status"] in ("pending", "approved"):
@@ -107,6 +109,14 @@ def count_download(job_id: str):
 
 
 def _summary(job_dir: Path, result: dict) -> dict:
+    fj = job_dir / "forecaster.json"
+    if fj.exists():                                  # an exported on-device forecaster (C runtime, any MCU)
+        m = json.loads(fj.read_text())
+        pz = job_dir / "package.zip"
+        return {"target": "any MCU (C)", "plan": m.get("family"), "size": "forecaster",
+                "ram": m.get("ram_bytes_per_series"), "flash": None, "latency_ms": None, "accuracy": None,
+                "metric": None, "sai": None, "signed_key": None, "deployable": bool(m.get("deployable", True)),
+                "package_bytes": pz.stat().st_size if pz.exists() else None, "kind": "forecaster"}
     if result.get("kind") == "multimodel":
         pz = job_dir / "package.zip"
         return {"target": result.get("target"), "plan": f"{len(result.get('models') or [])} models, one shared workspace",
@@ -127,7 +137,7 @@ def _summary(job_dir: Path, result: dict) -> dict:
 
 def packages(org_id: str | None, status: str | None = None, limit: int = 500) -> list[dict]:
     """Every compiled package (succeeded project) visible to the caller, with its approval state."""
-    where, args = ["j.kind IN ('train', 'multimodel')", "j.status='succeeded'"], []
+    where, args = ["j.kind IN ('train', 'multimodel', 'automl')", "j.status='succeeded'"], []
     if org_id:
         where.append("j.org_id=?"); args.append(org_id)
     q = ("SELECT j.id, j.org_id, j.params, j.result, j.created, j.updated, o.name AS org_name, a.status AS a_status"

@@ -139,6 +139,30 @@ sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const 
                                      const uint8_t *chans, const float *feat_a, const float *feat_b, void *work,
                                      float *out, int8_t *outq, const sai_feat_q8_t *q);
 
+/* Streaming integer MiniRocket: push one int16 sample per channel as it arrives. Only the last
+   ring_len >= 8 * (largest dilation) + 1 normalised samples per channel are kept (ring: channels * ring_len int16)
+   and one uint16 count per feature (counts); each unit evaluates its kernel at the position whose last tap just
+   arrived. The features of a window are identical to sai_minirocket_q15's (integer sums: exact). push returns 1
+   when the window is complete (features in out / outq), 0 while it fills, -1 on bad arguments. */
+typedef struct {
+    int channels, n, n_units, ring_len, max_reach;
+    const sai_minirocket_unit_t *units;
+    const int32_t *thresholds, *qa, *qb;
+    const uint8_t *chans;
+    const float *feat_a, *feat_b;
+    int16_t *ring;
+    uint16_t *counts;
+    int k;
+} sai_minirocket_stream_t;
+
+sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int n_units,
+                                             const sai_minirocket_unit_t *units, const int32_t *thresholds,
+                                             const uint8_t *chans, const int32_t *qa, const int32_t *qb,
+                                             const float *feat_a, const float *feat_b, int16_t *ring, int ring_len,
+                                             uint16_t *counts);
+int sai_minirocket_stream_push(sai_minirocket_stream_t *s, const int16_t *sample, float *out, int8_t *outq,
+                               const sai_feat_q8_t *q);
+
 typedef struct {
     int sample_rate;   /* Hz */
     int frame;         /* samples per frame (<= n_fft) */

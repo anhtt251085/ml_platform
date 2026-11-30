@@ -153,19 +153,34 @@ int sai_fc_bank_forecast(const sai_fc_bank_t *bk, int H, float *out, float *tmp)
     return best;
 }
 
-float sai_fc_bank_anomaly(sai_fc_bank_t *bk, float y) {
-    int best = -1;
+int sai_fc_bank_residual(sai_fc_bank_t *bk, float y, float *r) {
+    int best = -1, ok = 0;
     for (int i = 0; i < bk->n; i++)
         if (bk->seen[i] && (best < 0 || bk->score[i] < bk->score[best])) best = i;
-    float score = -1.0f;
     if (best >= 0 && fc_ready(&bk->st[best])) {
         float f;
         sai_fc_forecast(&bk->st[best], 1, &f);
-        float e = y - f;
-        e = e < 0.0f ? -e : e;
         float s = bk->score[best] > 1e-9f ? bk->score[best] : 1e-9f;
-        score = e / s;
+        *r = (y - f) / s;
+        ok = 1;
     }
     sai_fc_bank_update(bk, y);
-    return score;
+    return ok;
+}
+
+float sai_fc_bank_anomaly(sai_fc_bank_t *bk, float y) {
+    float r;
+    if (!sai_fc_bank_residual(bk, y, &r)) return -1.0f;
+    return r < 0.0f ? -r : r;
+}
+
+void sai_fc_cusum_init(sai_fc_cusum_t *c, float k, float h) { c->k = k; c->h = h; c->gp = 0.0f; c->gn = 0.0f; }
+
+int sai_fc_cusum_update(sai_fc_cusum_t *c, float r) {
+    float gp = c->gp + r - c->k, gn = c->gn - r - c->k;
+    c->gp = gp > 0.0f ? gp : 0.0f;
+    c->gn = gn > 0.0f ? gn : 0.0f;
+    int a = c->gp > c->h ? 1 : c->gn > c->h ? -1 : 0;
+    if (a) { c->gp = 0.0f; c->gn = 0.0f; }
+    return a;
 }

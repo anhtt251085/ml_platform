@@ -55,6 +55,13 @@ SCENARIOS = {
                               "study": {"models": ["minirocket"], "quantization": "none",
                                         "pin": {"minirocket": {"features": 6720, "keep": 0.1, "prune": "unit",
                                                                "arith": "int", "mix": "dilation"}}}},
+    # round 13: streaming integer MiniRocket on the MD6605 (2 KB of application RAM): receptive field capped
+    "minirocket_md6605": {"title": "MiniRocket 336, integer, streaming, max dilation 8 (round 13)", "target": "md6605",
+                          "input": "int16",
+                          "study": {"models": ["minirocket"], "quantization": "none",
+                                    "front_end": {"input_format": ["int16"]},
+                                    "pin": {"minirocket": {"features": 6720, "keep": 0.05, "prune": "unit",
+                                                           "arith": "int", "mix": "unit", "max_dilation": 8}}}},
 }
 
 
