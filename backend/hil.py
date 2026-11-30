@@ -82,7 +82,7 @@ def write_vectors(path: Path, x: np.ndarray):
                     f"static const int8_t sai_hil_inputs[{len(x)}][{x.shape[1]}] = {{\n{rows}\n}};\n")
 
 
-def build(sai_build: Path, port: str, vectors: np.ndarray, out: Path) -> dict:
+def build(sai_build: Path, port: str, vectors: np.ndarray, out: Path, timing: bool = True) -> dict:
     """Compile the harness + port + startup and link the build's lib/libsai_model.a. Returns elf path and sizes."""
     p = PORTS[port]
     out.mkdir(parents=True, exist_ok=True)
@@ -90,7 +90,8 @@ def build(sai_build: Path, port: str, vectors: np.ndarray, out: Path) -> dict:
     elf = out / f"sai_hil_{port}.elf"
     cc = cc_for(port)
     srcs = [H / "sai_hil.c", H / "ports" / f"{port.replace('-', '_')}.c", H / p["startup"]]
-    cmd = [cc, *p["flags"], "-I", str(out), "-I", str(sai_build / "model"), "-I", str(H), *map(str, srcs),
+    cmd = [cc, *p["flags"], *([] if timing else ["-DSAI_HIL_NO_TIMING"]), "-I", str(out), "-I",
+           str(sai_build / "model"), "-I", str(H), *map(str, srcs),
            str(sai_build / "lib" / "libsai_model.a"), "-nostartfiles", "--specs=nano.specs", "--specs=nosys.specs",
            "-Wl,--gc-sections", "-T", str(H / "ld" / f"{port.replace('-', '_')}.ld"), "-lm", "-lgcc", "-o", str(elf)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -121,7 +122,7 @@ def write_fe_vectors(path: Path, raw: np.ndarray, int16: bool, stream: bool):
 
 
 def build_frontend(sai_build: Path, app_dir: Path, port: str, raw: np.ndarray, int16: bool, stream: bool,
-                   out: Path) -> dict:
+                   out: Path, timing: bool = True) -> dict:
     """The front-end harness: harness/sai_fe_hil.c + the package's own example firmware (app_dir: main_example.c,
     sai_app.h, frontend/ with sai_frontend_config.h and the sai_features sources) + the build's libsai_model.a."""
     p = PORTS[port]
@@ -146,7 +147,8 @@ def build_frontend(sai_build: Path, app_dir: Path, port: str, raw: np.ndarray, i
             objs.append(str(o))
         app_srcs = []
     srcs = [H / "sai_fe_hil.c", *app_srcs, H / "ports" / f"{pf}.c", H / p["startup"]]
-    cmd = [cc, *p["flags"], "-ffp-contract=off", *inc, *map(str, srcs), *objs,
+    cmd = [cc, *p["flags"], "-ffp-contract=off", *([] if timing else ["-DSAI_HIL_NO_TIMING"]), *inc,
+           *map(str, srcs), *objs,
            str(sai_build / "lib" / "libsai_model.a"), "-nostartfiles", "--specs=nano.specs", "--specs=nosys.specs",
            "-Wl,--gc-sections", "-T", str(H / "ld" / f"{pf}.ld"), "-lm", "-lgcc", "-o", str(elf)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)

@@ -253,7 +253,9 @@ class ForecastAdapter:
             hist = _longest_histories(b)
             if f == "ets_bank":
                 self.model = online.fit_bank(hist, self.m, float(config.get("lam", 0.9)),
-                                             config.get("combine", "select"))
+                                             config.get("combine", "select"),
+                                             variants=bool(int(config.get("variants", 1))),
+                                             mul=bool(int(config.get("mul", 0))))
                 if callbacks:
                     callbacks(step=1, fidelity=1.0)
                 return {"params": 4 * len(self.model["bank"]),

@@ -26,7 +26,8 @@ from . import boards as boards_mod
 STAGES = {
     "train": [("data", "Validate data"), ("preprocess", "Preprocess & normalize"), ("train", "Train model sizes"), ("quantize", "INT8 quantization"),
               ("plan", "SAI plan search"), ("select", "Select model + plan"), ("compile", "Compile + verify"),
-              ("exact", "Bit-exact accuracy"), ("package", "Package")],
+              ("exact", "Bit-exact accuracy"), ("package", "Package"),
+              ("device", "Firmware on the emulated MCU (test split)")],
     "fitcheck": [("build", "Build graph"), ("quantize", "INT8 export"), ("plan", "SAI plan search")],
     "analyze": [("inspect", "Inspect model"), ("plan", "SAI plan search")],
     "rebuild": [("compile", "Recompile"), ("compare", "Compare with the original build")],
@@ -717,6 +718,20 @@ def run_train(ctx: Ctx, p: dict):
     ctx.log(f"package signed (Ed25519, key {sig['key_id']})")
     ctx.log("package.zip ready")
     ctx.stage("package", "done")
+    ctx.stage("device")
+    try:
+        report["device"] = _device_eval(ctx, meta, pre, idx, xq, oq, chosen, task, y, labels, y_stats, v, xt, exact)
+    except Exception as e:                    # noqa: BLE001 - the package is done; the check reports, never fails it
+        report["device"] = {"status": "error", "reason": str(e)[-500:]}
+    dv = report["device"]
+    if dv.get("status") == "ok":
+        ctx.log(f"firmware on {dv['port']} ({dv['mode']}): {dv['n']} test windows, {dv['agreement'] * 100:.1f} % "
+                f"outputs identical to the bit-exact SAI program; {dv['metric']['headline']} = "
+                f"{dv['metric']['value']} (host bit-exact {exact['value']})")
+    else:
+        ctx.log(f"firmware check {dv.get('status')}: {dv.get('reason')}")
+    ctx.stage("device", "done")
+    (ctx.dir / "report.json").write_text(json.dumps(report, indent=1, default=str))
     report["downloads"] = ["package.zip", "model.onnx", "report.json", "MODEL_CARD.md"]
     report["signature"] = sig
     report["selected_model_path"] = str(ctx.dir / "model.onnx")
@@ -1123,13 +1138,68 @@ def _app_qab(pre: dict) -> tuple[np.ndarray, np.ndarray]:
     return f32(a), f32(b)
 
 
-def _frontend_hil_vectors(ctx: Ctx, meta: dict, pre: dict, idx: dict, n: int = 8) -> int:
-    """hil_fe_vectors.npz: raw test windows (int16 counts or float sensor units) and the outputs the board must give
-    for them: the host C front end, the firmware's int8 quantizer (sai_app_quantize_f arithmetic) and the bit-exact
-    SAI program. Rows of a front-end dataset are the rows of its raw parent."""
+DEVICE_PORT = {"md6605": "qemu-virt-rv32", "cortex-m7": "qemu-mps2-an500"}
+DEVICE_MAX_WINDOWS = 1000
+DEVICE_CHUNK = 200
+
+
+def _device_eval(ctx: Ctx, meta, pre, idx, xq, oq, chosen, task, y, labels, y_stats, v, xt, exact) -> dict:
+    """The generated firmware on the emulated MCU of the chosen target, on the whole test split (up to
+    DEVICE_MAX_WINDOWS): with a C front end, raw windows go through it (the package's own example firmware); else
+    the int8 test inputs go through the SAI library. Reports how many outputs are identical to the bit-exact SAI
+    program and the metric computed from the device's own outputs."""
+    from . import boards, hil
+    port = DEVICE_PORT.get(chosen["target"])
+    if not port or not hil.available(port):
+        return {"status": "skipped", "reason": f"no emulated board for {chosen['target']} on this server "
+                                               "(MCU toolchain or QEMU missing)"}
+    rows = np.asarray(idx["test"])[:DEVICE_MAX_WINDOWS]
+    fe = meta.get("frontend")
+    work = ctx.dir / "device"
+    shutil.rmtree(work, ignore_errors=True)
+    try:
+        if fe and meta.get("parent"):
+            raw_store, x, expected, i16, stream = _frontend_vectors(ctx, meta, pre, rows)
+            app = boards.frontend_app_dir(ctx.dir, work / "app")
+            mode = "raw windows -> C front end -> model"
+
+            def build(a, b, out):
+                return hil.build_frontend(ctx.dir / "build", app, port, raw_store[a:b], i16, stream, out, timing=False)
+        else:
+            x, expected = xq[:len(rows)], oq[:len(rows)]
+            mode = "int8 test inputs -> model"
+
+            def build(a, b, out):
+                return hil.build(ctx.dir / "build", port, x[a:b], out, timing=False)
+        outs, text = [], None
+        for k, a in enumerate(range(0, len(rows), DEVICE_CHUNK)):
+            fw = build(a, min(a + DEVICE_CHUNK, len(rows)), work / f"fw{k}")
+            text = fw["text"]
+            outs += hil.run_emulated(fw["elf"], port, timeout=1800)["outputs"]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    dev = np.asarray(outs, np.int64).reshape(len(rows), -1)
+    expv = np.asarray(expected, np.int64).reshape(len(rows), -1)
+    agree = float(np.mean(np.all(dev == expv, axis=1)))
+    n = len(rows)
+    metric = trainer.metrics(task, y[rows], qexport.dequantize_output(dev.astype(np.int8).reshape(np.asarray(expected).shape),
+                                                                     v["q"]["output"]),
+                             labels, y_stats, xt[:n].reshape(n, -1), v["threshold"])
+    return {"status": "ok", "port": port, "target": chosen["target"], "mode": mode, "n": n,
+            "of_test": int(len(idx["test"])), "agreement": agree,
+            "metric": {"headline": metric["headline"], "value": metric["value"]},
+            "host_exact": {"headline": exact["headline"], "value": exact["value"]}, "firmware_text": text,
+            "evidence": "emulated firmware (QEMU) of the package's own code, compared with SAI's bit-exact "
+                        "evaluation window by window"}
+
+
+def _frontend_vectors(ctx: Ctx, meta: dict, pre: dict, rows) -> tuple:
+    """Raw windows of the test rows (int16 counts or float sensor units) and the outputs the firmware must give for
+    them: the host C front end, the firmware's int8 quantizer (sai_app_quantize_f arithmetic) and the bit-exact SAI
+    program. Rows of a front-end dataset are the rows of its raw parent."""
     fe = meta["frontend"]
     Xr, _, _, _ = data.load(meta["parent"])
-    rows = np.asarray(idx["test"])[:n]
+    rows = np.asarray(rows)
     raw = np.asarray(Xr[rows], np.float32).reshape(len(rows), Xr.shape[1], -1)
     F = features.apply(fe, raw).astype(np.float32)                      # [n, C, H, W]
     a, b = _app_qab(pre)
@@ -1137,11 +1207,17 @@ def _frontend_hil_vectors(ctx: Ctx, meta: dict, pre: dict, idx: dict, n: int = 8
     q = np.clip(q, np.float32(-128), np.float32(127))
     x = np.where(q >= 0, np.trunc(q + np.float32(0.5)), np.trunc(q - np.float32(0.5))).astype(np.int8)
     expected = exact_eval.run_exact(ctx.dir / "model.onnx", ctx.dir / "exact_fe", x)
-    i16 = features.int16_input(fe)
-    np.savez(ctx.dir / "hil_fe_vectors.npz", raw=features.quantize_input(fe, raw) if i16 else raw, x=x,
-             expected=expected, int16=i16, stream=bool(i16 and fe["type"] == "logband_stft"))
     shutil.rmtree(ctx.dir / "exact_fe", ignore_errors=True)
-    return len(rows)
+    i16 = features.int16_input(fe)
+    return (features.quantize_input(fe, raw) if i16 else raw, x, expected, i16,
+            bool(i16 and fe["type"] == "logband_stft"))
+
+
+def _frontend_hil_vectors(ctx: Ctx, meta: dict, pre: dict, idx: dict, n: int = 8) -> int:
+    """hil_fe_vectors.npz: the first raw test windows and their expected outputs, for board runs."""
+    raw_store, x, expected, i16, stream = _frontend_vectors(ctx, meta, pre, np.asarray(idx["test"])[:n])
+    np.savez(ctx.dir / "hil_fe_vectors.npz", raw=raw_store, x=x, expected=expected, int16=i16, stream=stream)
+    return len(x)
 
 
 def _cf(v) -> str:

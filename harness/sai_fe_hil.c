@@ -119,6 +119,7 @@ int main(void) {
     uint32_t stack = stack_used();
     port_quiet(0);
 
+#ifndef SAI_HIL_NO_TIMING          /* accuracy runs (many windows) skip the timing loops */
     uint32_t tf[REPS], tm[REPS], overhead = empty_call();
     for (int r = 0; r < WARMUP; r++) { prepare(0); frontend(0); sai_model_run(); }
     for (int r = 0; r < REPS; r++) {
@@ -133,6 +134,7 @@ int main(void) {
     }
     report("CYCFE ", tf);
     report("CYC ", tm);
+#endif
     puts_("STACK "); putu(stack); puts_("\n");
     puts_("DONE ok\n");
     port_exit(0);

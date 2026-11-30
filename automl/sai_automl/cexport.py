@@ -31,7 +31,7 @@ def _f(v: float) -> str:
 
 def _params_c(p: dict) -> str:
     return (f"{{{1 if p['kind'] == 'theta' else 0}, {('none', 'add', 'damped').index(p['trend'])}, {int(p['season'])},"
-            f" {_f(p['alpha'])}, {_f(p['beta'])}, {_f(p['gamma'])}, {_f(p['phi'])}}}")
+            f" {_f(p['alpha'])}, {_f(p['beta'])}, {_f(p['gamma'])}, {_f(p['phi'])}, {1 if p.get('mul') else 0}}}")
 
 
 def model_header(p: dict, H: int, cal: dict | None, family: str, anomaly: dict | None = None) -> str:
@@ -45,7 +45,8 @@ def model_header(p: dict, H: int, cal: dict | None, family: str, anomaly: dict |
                   f"#define SAI_FORECAST_SEASON_FLOATS {sum(int(x['season']) for x in b)}",
                   f"#define SAI_FORECAST_LAM {_f(p['lam'])}",
                   f"#define SAI_FORECAST_COMBINE {1 if p['combine'] == 'weighted' else 0}",
-                  "/* members: " + "; ".join(f"{x['kind']} trend={x['trend']} season={x['season']}" for x in b) + " */",
+                  "/* members: " + "; ".join(f"{x['kind']} trend={x['trend']} season={x['season']}"
+                                             + (" mul" if x.get("mul") else "") for x in b) + " */",
                   "static const sai_fc_params_t sai_forecast_bank[SAI_FORECAST_MEMBERS] = {",
                   *[f"    {_params_c(x)}," for x in b], "};"]
         if anomaly and anomaly.get("threshold") is not None:

@@ -273,7 +273,8 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
                       "portfolio": str(ROOT() / "_portfolio" / f"{p.get('_org') or 'default'}.json"),
                       "objectives": ["primary"] + [o for o in (p.get("objectives") or []) if o != "primary"]
                       if p.get("targets") else ["primary"],
-                      "front_end": {k: v for k, v in (p.get("front_end") or {}).items() if v}},
+                      "front_end": {k: v for k, v in (p.get("front_end") or {}).items() if v},
+                      "pin": p.get("pin") or {}},
            "execution": {"backend": "local", "cpu_threads_per_trial": int(p.get("threads", 2))},
            "selection": {"shortlist": int(p.get("shortlist", 3)), "refit": True, "pick": p.get("pick") or "primary",
                          "ensemble": bool(p.get("ensemble")) and task not in ("anomaly_detection", "forecasting"),

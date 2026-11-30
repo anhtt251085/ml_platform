@@ -273,10 +273,10 @@ def work_floats(fe: dict) -> int:
     if fe["type"] == "rocket":
         return int(fe["raw_length"])
     if fe["type"] == "minirocket":
-        if is_int_minirocket(fe):     # int32 sums + kernel outputs, int16 normalised channels (in float slots)
+        if is_int_minirocket(fe):     # int32 sum, nine-tap sum, kernel output + int16 normalised channels
             T, C = int(fe["raw_length"]), int(fe.get("channels") or 1)
-            return (8 * T + 2 * C * T + 3) // 4
-        return 2 * int(fe["raw_length"])
+            return (12 * T + 2 * C * T + 3) // 4
+        return 3 * int(fe["raw_length"])   # channel sum, nine-tap sum, kernel output
     return WORK
 
 
@@ -450,7 +450,7 @@ def _apply_kernels(L, fe: dict, raw: np.ndarray, a: np.ndarray, b: np.ndarray, q
     else:
         rows, tw, chs = minirocket_tables(fe)
         units = (_MiniUnit * len(rows))(*[_MiniUnit(r[0], r[1], (ctypes.c_uint8 * 3)(*r[2]), *r[3:]) for r in rows])
-        nf, nw = sum(r[6] for r in rows), 2 * t
+        nf, nw = sum(r[6] for r in rows), 3 * t          # channel sum, nine-tap sum, kernel output
     wt = np.asarray(tw, np.float32)
     ct = (ctypes.c_uint8 * len(chs))(*chs)
     wk = np.zeros(nw, np.float32)

@@ -21,6 +21,7 @@ typedef struct {
     int trend;         /* sai_fc_trend_t (ETS only) */
     int season;        /* season length m (1 = no season) */
     float alpha, beta, gamma, phi;
+    int mul;           /* 1: multiplicative season (ETS, positive series): y = (level + trend) * season */
 } sai_fc_params_t;
 
 typedef struct {

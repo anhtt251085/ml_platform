@@ -41,6 +41,12 @@ def params_of(family: str, config: dict, season: int | None) -> dict:
             "phi": float(config.get("phi", 0.98)) if trend == "damped" else 1.0}
 
 
+def _safe(v):
+    """Divisor guard of the multiplicative season (the C runtime uses the same): |v| >= 1e-6, sign kept."""
+    v = np.asarray(v, np.float64)
+    return np.where(np.abs(v) >= 1e-6, v, np.where(v < 0, -1e-6, 1e-6))
+
+
 def run(series: list, p: dict, H: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """All series at once (float64). -> (forecasts [S, H], one-step errors [S, maxlen] (nan where none), lengths)."""
     S = len(series)
@@ -51,6 +57,7 @@ def run(series: list, p: dict, H: int) -> tuple[np.ndarray, np.ndarray, np.ndarr
         Y[k, :len(y)] = y
     m, a, be, g, ph = p["season"], p["alpha"], p["beta"], p["gamma"], p["phi"]
     theta, trend = p["kind"] == "theta", p["trend"] != "none"
+    mul = bool(p.get("mul")) and m > 1 and not theta          # multiplicative season (ratios, not offsets)
     l, b, s = np.zeros(S), np.zeros(S), np.zeros((S, m))
     last = np.zeros(S)
     mt, my, cty, vt, decay = np.zeros(S), np.zeros(S), np.zeros(S), np.zeros(S), np.ones(S)
@@ -73,7 +80,7 @@ def run(series: list, p: dict, H: int) -> tuple[np.ndarray, np.ndarray, np.ndarr
             if t == m - 1:
                 lv = s.mean(1)
                 l = np.where(on, lv, l)
-                s = np.where(on[:, None], s - lv[:, None], s)
+                s = np.where(on[:, None], s / _safe(lv)[:, None] if mul else s - lv[:, None], s)
             continue
         if m == 1 and t == 0:
             l = np.where(on, y, l)
@@ -85,11 +92,18 @@ def run(series: list, p: dict, H: int) -> tuple[np.ndarray, np.ndarray, np.ndarr
             pred = l + b0 / 2 * (1 / a - decay / a) + si
             ln = a * (y - si) + (1 - a) * l
             bn = b
+        elif mul:
+            pred = (l + ph * b) * si
+            ln = a * (y / _safe(si)) + (1 - a) * (l + ph * b)
+            bn = be * (ln - l) + (1 - be) * ph * b if trend else b
         else:
             pred = l + ph * b + si
             ln = a * (y - si) + (1 - a) * (l + ph * b)
             bn = be * (ln - l) + (1 - be) * ph * b if trend else b
-        sn = g * (y - ln) + (1 - g) * si if m > 1 else si
+        if mul:
+            sn = g * (y / _safe(ln)) + (1 - g) * si
+        else:
+            sn = g * (y - ln) + (1 - g) * si if m > 1 else si
         err[:, t] = np.where(on, y - pred, np.nan)
         l, b = np.where(on, ln, l), np.where(on, bn, b)
         s[rows, i] = np.where(on, sn, si)
@@ -106,7 +120,7 @@ def run(series: list, p: dict, H: int) -> tuple[np.ndarray, np.ndarray, np.ndarr
             f = l + b0 / 2 * ((h - 1) + 1 / a - decay / a) + sh
         else:
             cum = cum + ph ** h * b
-            f = l + cum + sh
+            f = (l + cum) * sh if mul else l + cum + sh
         F[:, h - 1] = np.where(ready, f, last)
     return F, err, lens
 
@@ -157,19 +171,33 @@ def state_bytes(p: dict) -> int:
 # ("weighted"). This is online model choice per series: what AutoETS does with AIC over a whole history, with
 # constant memory (sum of the members' states + one score each) and no refit on the device.
 
-def bank_members(season: int | None) -> list[dict]:
+def bank_members(season: int | None, positive: bool = False) -> list[dict]:
+    """The bank's forms. positive (every training value > 0): multiplicative-season ETS members too."""
     m = int(season) if season and int(season) > 1 else 1
-    forms = [("ets", "damped", m), ("ets", "add", m), ("ets", "none", m)]
+    forms = [("ets", "damped", m, False), ("ets", "add", m, False), ("ets", "none", m, False)]
+    if m > 1 and positive:
+        forms += [("ets", "damped", m, True), ("ets", "none", m, True)]
     if m > 1:
-        forms += [("ets", "damped", 1), ("ets", "none", 1)]
-    forms += [("theta", "none", m)] + ([("theta", "none", 1)] if m > 1 else [])
-    return [{"kind": k, "trend": tr, "season": s, "alpha": 0.3, "beta": 0.05, "gamma": 0.1 if s > 1 else 0.0,
-             "phi": 0.95 if tr == "damped" else 1.0} for k, tr, s in forms]
+        forms += [("ets", "damped", 1, False), ("ets", "none", 1, False)]
+    forms += [("theta", "none", m, False)] + ([("theta", "none", 1, False)] if m > 1 else [])
+    return [{"kind": k, "trend": tr, "season": s, "mul": mul, "alpha": 0.3, "beta": 0.05,
+             "gamma": 0.1 if s > 1 else 0.0, "phi": 0.95 if tr == "damped" else 1.0} for k, tr, s, mul in forms]
 
 
-def fit_bank(series: list, season: int | None, lam: float, combine: str, max_iter: int = 120) -> dict:
-    return {"bank": [fit(series, p0, max_iter) for p0 in bank_members(season)], "lam": float(lam),
-            "combine": combine}
+def fit_bank(series: list, season: int | None, lam: float, combine: str, max_iter: int = 120,
+             variants: bool = False, mul: bool = False) -> dict:
+    """Every member fitted globally. variants: each member also with alpha halved and doubled (per-series
+    parameter choice through the online selection, at the cost of 3x the state). mul: multiplicative-season
+    members too, when every training value is positive (M4 Monthly: worse, more members to choose from)."""
+    positive = mul and (all(np.min(np.asarray(y, np.float64)) > 0 for y in series) if series else False)
+    bank = [fit(series, p0, max_iter) for p0 in bank_members(season, positive)]
+    if variants:
+        extra = []
+        for p in bank:
+            for f in (0.5, 2.0):
+                extra.append({**p, "alpha": float(np.clip(p["alpha"] * f, 0.01, 0.99)), "fit": {"variant_of": "alpha"}})
+        bank += extra
+    return {"bank": bank, "lam": float(lam), "combine": combine}
 
 
 def run_bank(series: list, model: dict, H: int) -> tuple[np.ndarray, np.ndarray]:

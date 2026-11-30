@@ -6,6 +6,10 @@
 #pragma GCC optimize("fp-contract=off")
 #endif
 
+/* divisor guard of the multiplicative season: |v| >= 1e-6, sign kept (the engine uses the same) */
+static float safe_div(float v) { return v >= 1e-6f || v <= -1e-6f ? v : (v < 0.0f ? -1e-6f : 1e-6f); }
+static int is_mul(const sai_fc_params_t *p) { return p->mul && p->season > 1 && p->kind == SAI_FC_ETS; }
+
 int sai_fc_init(sai_fc_state_t *st, const sai_fc_params_t *p, float *season) {
     if (!st || !p || !season || p->season < 1 || p->kind < 0 || p->kind > 1 || p->trend < 0 || p->trend > 2 ||
         !(p->alpha > 0.0f && p->alpha < 1.0f))
@@ -40,7 +44,12 @@ void sai_fc_update(sai_fc_state_t *st, float y) {
             for (int i = 0; i < m; i++) sum += st->s[i];
             float lv = sum / (float)m;
             st->l = lv;
-            for (int i = 0; i < m; i++) st->s[i] = st->s[i] - lv;
+            if (is_mul(p)) {
+                float dv = safe_div(lv);
+                for (int i = 0; i < m; i++) st->s[i] = st->s[i] / dv;
+            } else {
+                for (int i = 0; i < m; i++) st->s[i] = st->s[i] - lv;
+            }
         }
         return;
     }
@@ -52,10 +61,14 @@ void sai_fc_update(sai_fc_state_t *st, float y) {
         st->decay = st->decay * (1.0f - a);
     } else {
         float ph = p->trend == SAI_FC_TREND_DAMPED ? p->phi : 1.0f;
-        ln = a * (y - si) + (1.0f - a) * (st->l + ph * st->b);
+        if (is_mul(p)) ln = a * (y / safe_div(si)) + (1.0f - a) * (st->l + ph * st->b);
+        else ln = a * (y - si) + (1.0f - a) * (st->l + ph * st->b);
         if (p->trend != SAI_FC_TREND_NONE) bn = p->beta * (ln - st->l) + (1.0f - p->beta) * ph * st->b;
     }
-    if (m > 1) st->s[i] = p->gamma * (y - ln) + (1.0f - p->gamma) * si;
+    if (m > 1) {
+        if (is_mul(p)) st->s[i] = p->gamma * (y / safe_div(ln)) + (1.0f - p->gamma) * si;
+        else st->s[i] = p->gamma * (y - ln) + (1.0f - p->gamma) * si;
+    }
     st->l = ln; st->b = bn;
 }
 
@@ -81,7 +94,7 @@ void sai_fc_forecast(const sai_fc_state_t *st, int H, float *out) {
         } else {
             phh = phh * ph;
             cum = cum + phh * st->b;
-            out[h - 1] = st->l + cum + sh;
+            out[h - 1] = is_mul(p) ? (st->l + cum) * sh : st->l + cum + sh;
         }
     }
 }

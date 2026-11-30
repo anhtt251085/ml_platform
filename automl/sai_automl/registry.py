@@ -189,6 +189,7 @@ CANDIDATES: list[Candidate] = [
               Space([C("features", [168, 420, 840, 1680, 3360, 6720], default=840),
                      C("keep", [1.0, 0.5, 0.25, 0.1, 0.05], default=1.0),
                      C("arith", ["float", "int"], default="float"),
+                     C("mix", ["unit", "dilation"], default="unit"),
                      C("prune", ["unit", "feature"], default="unit", when={"keep": [0.5, 0.25, 0.1, 0.05]})]),
               ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
               notes="MiniRocket: 84 fixed kernels, fitted biases, PPV features + ridge (Dempster et al., 2021); "
@@ -270,7 +271,8 @@ CANDIDATES += [
                     "(runtime/sai_forecast.c, export --format c)"),
     Candidate("ets_bank", "ets_bank", FC, "series", "forecast",
               Space([C("lam", [0.8, 0.9, 0.95, 0.98], default=0.9), C("combine", ["select", "weighted"],
-                                                                         default="select")]),
+                                                                         default="select"),
+                     C("variants", [0, 1], default=1), C("mul", [0, 1], default=0)]),
               ("numpy", "scipy"), license_status="engine", prediction_type="point", deploy=C_RUNTIME,
               notes="on-device bank of ETS / Theta forms (global parameters) with per-series online selection by "
                     "the running one-step error: constant memory, no refit; exports as C"),

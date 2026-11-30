@@ -93,6 +93,7 @@ int main(void) {
     uint32_t stack = stack_used();
     port_quiet(0);
 
+#ifndef SAI_HIL_NO_TIMING
     /* timing: vector 0, median of REPS after WARMUP, net of an empty call */
     uint32_t t[REPS], overhead = empty_call();
     for (int r = 0; r < WARMUP; r++) run(sai_hil_inputs[0]);
@@ -104,6 +105,7 @@ int main(void) {
     }
     sort(t, REPS);
     puts_("CYC "); putu(t[REPS / 2]); port_putc(' '); putu(t[0]); port_putc(' '); putu(t[REPS - 1]); puts_("\n");
+#endif
     puts_("STACK "); putu(stack); puts_("\n");
     puts_("DONE ok\n");
     port_exit(0);

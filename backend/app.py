@@ -1560,6 +1560,7 @@ class AutoMLIn(BaseModel):
     horizon: int | None = None                # forecasting (time-series datasets): steps ahead
     season: int | None = None                 # forecasting: season length in steps (12 for monthly data)
     context: int | None = None                # forecasting: history the global models read
+    pin: dict = {}                            # fixed values per candidate: {"minirocket": {"features": 840}}
 
 
 @app.post("/api/automl/studies")

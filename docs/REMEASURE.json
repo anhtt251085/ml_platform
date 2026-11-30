@@ -1,0 +1,450 @@
+[
+ {
+  "scenario": "spectrogram_int16",
+  "title": "Spectrogram CNN, int16 streaming (round 9)",
+  "target": "md6605",
+  "config": {
+   "width": 16,
+   "layers": 2,
+   "kernel": 3,
+   "dropout": 0.1,
+   "lr": 0.001,
+   "weight_decay": 0.0001,
+   "batch": 32,
+   "stft_nfft": 32,
+   "stft_bands": 8
+  },
+  "engine_dev_primary": 0.512526051460282,
+  "exact": {
+   "accuracy": 0.925,
+   "macro_f1": 0.9236,
+   "confusion": [
+    [
+     10,
+     0,
+     0,
+     0
+    ],
+    [
+     0,
+     9,
+     1,
+     0
+    ],
+    [
+     1,
+     1,
+     8,
+     0
+    ],
+    [
+     0,
+     0,
+     0,
+     10
+    ]
+   ],
+   "per_class_recall": [
+    1.0,
+    0.9,
+    0.8,
+    1.0
+   ],
+   "headline": "accuracy",
+   "value": 0.925
+  },
+  "device": {
+   "status": "ok",
+   "port": "qemu-virt-rv32",
+   "target": "md6605",
+   "mode": "raw windows -> C front end -> model",
+   "n": 40,
+   "of_test": 40,
+   "agreement": 1.0,
+   "metric": {
+    "headline": "accuracy",
+    "value": 0.925
+   },
+   "host_exact": {
+    "headline": "accuracy",
+    "value": 0.925
+   },
+   "firmware_text": 81916,
+   "evidence": "emulated firmware (QEMU) of the package's own code, compared with SAI's bit-exact evaluation window by window"
+  },
+  "frontend": {
+   "type": "logband_stft",
+   "kind": "logband_stft_stream",
+   "input": "int16",
+   "raw_bytes": 192,
+   "work_bytes": 256,
+   "feature_bytes": 0,
+   "input_bytes": 360,
+   "ram_bytes": 808,
+   "table_bytes": 60,
+   "code_bytes": 6636,
+   "flash_bytes": 6696,
+   "ops": 41760,
+   "streaming": true,
+   "evidence": {
+    "ram_bytes": "static (buffers of the generated example)",
+    "code_bytes": "riscv gcc -Os text (whole sai_features.c)",
+    "ops": "operation count (estimate)",
+    "latency_ms": "operation count x cycles/MAC heuristic (no board run of this front end yet)"
+   },
+   "cycles_per_op": 3.0,
+   "latency_ms": 1.8792000187920002,
+   "violations": []
+  },
+  "deployable": false,
+  "evaluation_reason": "dataset licence 'synthetic' does not allow commercial use",
+  "model": {
+   "ram": 772,
+   "flash": 6266
+  },
+  "job": "job_530b89b3f4",
+  "board_run": {
+   "outputs_match": true,
+   "frontend_cycles": 286689,
+   "cycles": 2362696,
+   "frontend_ratio": 0.1213,
+   "frontend_latency_ms_estimate": 0.8666,
+   "frontend_ms_lower_bound": 4.3,
+   "board": "QEMU-RV32-01",
+   "error": null
+  },
+  "seconds": 54
+ },
+ {
+  "scenario": "rocket",
+  "title": "ROCKET 500 kernels, dense head (round 8, corrected)",
+  "target": "cortex-m7",
+  "config": {
+   "kernels": 500,
+   "keep": 1.0
+  },
+  "engine_dev_primary": 0.9423589525162974,
+  "exact": {
+   "accuracy": 0.9,
+   "macro_f1": 0.9028,
+   "confusion": [
+    [
+     10,
+     0,
+     0,
+     0
+    ],
+    [
+     2,
+     8,
+     0,
+     0
+    ],
+    [
+     0,
+     0,
+     10,
+     0
+    ],
+    [
+     2,
+     0,
+     0,
+     8
+    ]
+   ],
+   "per_class_recall": [
+    1.0,
+    0.8,
+    1.0,
+    0.8
+   ],
+   "headline": "accuracy",
+   "value": 0.9
+  },
+  "device": {
+   "status": "ok",
+   "port": "qemu-mps2-an500",
+   "target": "cortex-m7",
+   "mode": "raw windows -> C front end -> model",
+   "n": 40,
+   "of_test": 40,
+   "agreement": 1.0,
+   "metric": {
+    "headline": "accuracy",
+    "value": 0.9
+   },
+   "host_exact": {
+    "headline": "accuracy",
+    "value": 0.9
+   },
+   "firmware_text": 104848,
+   "evidence": "emulated firmware (QEMU) of the package's own code, compared with SAI's bit-exact evaluation window by window"
+  },
+  "frontend": {
+   "type": "rocket",
+   "kind": "rocket",
+   "input": "int16",
+   "raw_bytes": 1536,
+   "work_bytes": 1024,
+   "feature_bytes": 0,
+   "input_bytes": 1000,
+   "ram_bytes": 3560,
+   "table_bytes": 35260,
+   "code_bytes": 6636,
+   "flash_bytes": 41896,
+   "ops": 1260742,
+   "streaming": false,
+   "evidence": {
+    "ram_bytes": "static (buffers of the generated example)",
+    "code_bytes": "riscv gcc -Os text (whole sai_features.c)",
+    "ops": "operation count (estimate)",
+    "latency_ms": "operation count x cycles/MAC heuristic (no board run of this front end yet)"
+   },
+   "cycles_per_op": 1.05,
+   "latency_ms": 2.757873125,
+   "violations": []
+  },
+  "deployable": false,
+  "evaluation_reason": "dataset licence 'synthetic' does not allow commercial use",
+  "model": {
+   "ram": 36,
+   "flash": 4392
+  },
+  "job": "job_7de42c217b",
+  "board_run": {
+   "outputs_match": true,
+   "frontend_cycles": 342648,
+   "cycles": 610,
+   "frontend_ratio": 561.718,
+   "frontend_latency_ms_estimate": 7.19,
+   "frontend_ms_lower_bound": null,
+   "board": "QEMU-M7-01",
+   "error": null
+  },
+  "seconds": 43
+ },
+ {
+  "scenario": "minirocket_full",
+  "title": "MiniRocket 6,720 features (round 9)",
+  "target": "cortex-m7",
+  "config": {
+   "features": 6720,
+   "keep": 1.0,
+   "arith": "float",
+   "mix": "unit"
+  },
+  "engine_dev_primary": 0.978206904036191,
+  "exact": {
+   "accuracy": 0.95,
+   "macro_f1": 0.9495,
+   "confusion": [
+    [
+     10,
+     0,
+     0,
+     0
+    ],
+    [
+     2,
+     8,
+     0,
+     0
+    ],
+    [
+     0,
+     0,
+     10,
+     0
+    ],
+    [
+     0,
+     0,
+     0,
+     10
+    ]
+   ],
+   "per_class_recall": [
+    1.0,
+    0.8,
+    1.0,
+    1.0
+   ],
+   "headline": "accuracy",
+   "value": 0.95
+  },
+  "device": {
+   "status": "ok",
+   "port": "qemu-mps2-an500",
+   "target": "cortex-m7",
+   "mode": "raw windows -> C front end -> model",
+   "n": 40,
+   "of_test": 40,
+   "agreement": 1.0,
+   "metric": {
+    "headline": "accuracy",
+    "value": 0.95
+   },
+   "host_exact": {
+    "headline": "accuracy",
+    "value": 0.95
+   },
+   "firmware_text": 199904,
+   "evidence": "emulated firmware (QEMU) of the package's own code, compared with SAI's bit-exact evaluation window by window"
+  },
+  "frontend": {
+   "type": "minirocket",
+   "kind": "minirocket",
+   "input": "int16",
+   "raw_bytes": 1536,
+   "work_bytes": 3072,
+   "feature_bytes": 0,
+   "input_bytes": 6720,
+   "ram_bytes": 11328,
+   "table_bytes": 107005,
+   "code_bytes": 6636,
+   "flash_bytes": 113641,
+   "ops": 6030640,
+   "streaming": false,
+   "evidence": {
+    "ram_bytes": "static (buffers of the generated example)",
+    "code_bytes": "riscv gcc -Os text (whole sai_features.c)",
+    "ops": "operation count (estimate)",
+    "latency_ms": "operation count x cycles/MAC heuristic (no board run of this front end yet)"
+   },
+   "cycles_per_op": 1.05,
+   "latency_ms": 13.192025,
+   "violations": []
+  },
+  "deployable": false,
+  "evaluation_reason": "dataset licence 'synthetic' does not allow commercial use",
+  "model": {
+   "ram": 36,
+   "flash": 27276
+  },
+  "job": "job_be5532c740",
+  "board_run": {
+   "outputs_match": true,
+   "frontend_cycles": 1189009,
+   "cycles": 4042,
+   "frontend_ratio": 294.1635,
+   "frontend_latency_ms_estimate": 24.8862,
+   "frontend_ms_lower_bound": null,
+   "board": "QEMU-M7-01",
+   "error": null
+  },
+  "seconds": 56
+ },
+ {
+  "scenario": "minirocket_pruned",
+  "title": "MiniRocket pruned to 672 (round 10)",
+  "target": "cortex-m7",
+  "config": {
+   "features": 6720,
+   "keep": 0.1,
+   "arith": "float",
+   "mix": "unit",
+   "prune": "feature"
+  },
+  "engine_dev_primary": 0.9766755406627223,
+  "exact": {
+   "accuracy": 1.0,
+   "macro_f1": 1.0,
+   "confusion": [
+    [
+     10,
+     0,
+     0,
+     0
+    ],
+    [
+     0,
+     10,
+     0,
+     0
+    ],
+    [
+     0,
+     0,
+     10,
+     0
+    ],
+    [
+     0,
+     0,
+     0,
+     10
+    ]
+   ],
+   "per_class_recall": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "headline": "accuracy",
+   "value": 1.0
+  },
+  "device": {
+   "status": "ok",
+   "port": "qemu-mps2-an500",
+   "target": "cortex-m7",
+   "mode": "raw windows -> C front end -> model",
+   "n": 40,
+   "of_test": 40,
+   "agreement": 1.0,
+   "metric": {
+    "headline": "accuracy",
+    "value": 1.0
+   },
+   "host_exact": {
+    "headline": "accuracy",
+    "value": 1.0
+   },
+   "firmware_text": 81816,
+   "evidence": "emulated firmware (QEMU) of the package's own code, compared with SAI's bit-exact evaluation window by window"
+  },
+  "frontend": {
+   "type": "minirocket",
+   "kind": "minirocket",
+   "input": "int16",
+   "raw_bytes": 1536,
+   "work_bytes": 3072,
+   "feature_bytes": 0,
+   "input_bytes": 672,
+   "ram_bytes": 5280,
+   "table_bytes": 13120,
+   "code_bytes": 6636,
+   "flash_bytes": 19756,
+   "ops": 1118872,
+   "streaming": false,
+   "evidence": {
+    "ram_bytes": "static (buffers of the generated example)",
+    "code_bytes": "riscv gcc -Os text (whole sai_features.c)",
+    "ops": "operation count (estimate)",
+    "latency_ms": "operation count x cycles/MAC heuristic (no board run of this front end yet)"
+   },
+   "cycles_per_op": 1.05,
+   "latency_ms": 2.4475325000000003,
+   "violations": []
+  },
+  "deployable": false,
+  "evaluation_reason": "dataset licence 'synthetic' does not allow commercial use",
+  "model": {
+   "ram": 36,
+   "flash": 3080
+  },
+  "job": "job_942c4b78eb",
+  "board_run": {
+   "outputs_match": true,
+   "frontend_cycles": 189717,
+   "cycles": 414,
+   "frontend_ratio": 458.2536,
+   "frontend_latency_ms_estimate": 4.2618,
+   "frontend_ms_lower_bound": null,
+   "board": "QEMU-M7-01",
+   "error": null
+  },
+  "seconds": 49
+ }
+]

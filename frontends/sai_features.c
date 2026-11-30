@@ -241,6 +241,29 @@ sai_feat_status_t sai_rocket_i16(const int16_t *x, const float *a, const float *
     return rocket_any(0, x, a, b, channels, n, n_kernels, kernels, weights, chans, feat_a, feat_b, work, out, outq, q);
 }
 
+/* units [u0, u1) with the same dilation and channel set as units[u0] (they are stored dilation-major) */
+static int same_group(const sai_minirocket_unit_t *x, const sai_minirocket_unit_t *y, const uint8_t *chans) {
+    if (x->dilation != y->dilation || x->n_ch != y->n_ch) return 0;
+    for (int c = 0; c < x->n_ch; c++)
+        if (chans[x->ch_off + c] != chans[y->ch_off + c]) return 0;
+    return 1;
+}
+
+static int check_unit(const sai_minirocket_unit_t *un, const uint8_t *chans, int channels) {
+    if (un->taps[0] > 8 || un->taps[1] > 8 || un->taps[2] > 8 || un->n_ch < 1 || un->dilation < 1 ||
+        (un->pad != 0 && un->pad != 4 * un->dilation))
+        return 0;
+    for (int c = 0; c < un->n_ch; c++)
+        if (chans[un->ch_off + c] >= channels) return 0;
+    return 1;
+}
+
+/* MiniRocket, float. work: 3 * n floats = channel sum xs, nine-tap sum S (in padded coordinates: S[t] = sum of
+   xs[t + i * d - 4 * d], i = 0..8, zeros outside, accumulated in tap order), kernel output. A group of units with
+   the same dilation and channels computes xs and S once; every kernel of the group then needs only its three taps:
+   padded (pad = 4d) kernel at t: 3 * (xs[t+o0-4d] + xs[t+o1-4d] + xs[t+o2-4d]) - S[t], t < n;
+   unpadded kernel at u: 3 * (xs[u+o0] + xs[u+o1] + xs[u+o2]) - S[u + 4d], u < n - 8d.
+   The engine adds in the same order, so the floats are identical. */
 static sai_feat_status_t minirocket_any(const float *xf, const int16_t *xi, const float *a, const float *b,
                                         int channels, int n, int n_units, const sai_minirocket_unit_t *units,
                                         const float *biases, const uint8_t *chans, const float *fa, const float *fb,
@@ -249,14 +272,35 @@ static sai_feat_status_t minirocket_any(const float *xf, const int16_t *xi, cons
     if ((!xf && (!xi || !a || !b)) || !units || !biases || !chans || !work || bad_out(out, outq, q) ||
         channels < 1 || n < 9 || n_units < 1)
         return SAI_FEAT_BAD_ARG;
+    float *xs = work, *S = work + n, *conv = work + 2 * n;
+    const sai_minirocket_unit_t *grp = 0;
     for (int u = 0; u < n_units; u++) {
         const sai_minirocket_unit_t *un = &units[u];
-        if (un->taps[0] > 8 || un->taps[1] > 8 || un->taps[2] > 8 || un->n_ch < 1 || un->pad > 4 * un->dilation)
-            return SAI_FEAT_BAD_ARG;
-        for (int c = 0; c < un->n_ch; c++)
-            if (chans[un->ch_off + c] >= channels) return SAI_FEAT_BAD_ARG;
-        chan_sum(xf, xi, a, b, n, chans + un->ch_off, un->n_ch, work);
-        int d = un->dilation, outs = n + 2 * un->pad - 8 * d;
+        if (!check_unit(un, chans, channels)) return SAI_FEAT_BAD_ARG;
+        int d = un->dilation, p4 = 4 * d;
+        if (!grp || !same_group(grp, un, chans)) {          /* a new group: channel sum and nine-tap sum */
+            grp = un;
+            chan_sum(xf, xi, a, b, n, chans + un->ch_off, un->n_ch, xs);
+            int padded = 0;                     /* S over the whole window only if a padded kernel needs it */
+            for (int v = u; v < n_units && same_group(grp, &units[v], chans); v++) padded |= units[v].pad != 0;
+            int s_lo = padded ? 0 : p4, s_hi = padded ? n : n - p4;
+            for (int t = s_lo; t < s_hi; t++) {
+                float all = 0.0f;
+                int t0 = t - p4;
+                if (t0 >= 0 && t0 + 8 * d < n) {
+                    const float *pp = xs + t0;
+                    all += pp[0]; all += pp[d]; all += pp[2 * d]; all += pp[3 * d]; all += pp[4 * d];
+                    all += pp[5 * d]; all += pp[6 * d]; all += pp[7 * d]; all += pp[8 * d];
+                } else {
+                    for (int i = 0; i < 9; i++) {
+                        int idx = t0 + i * d;
+                        all += (idx >= 0 && idx < n) ? xs[idx] : 0.0f;
+                    }
+                }
+                S[t] = all;
+            }
+        }
+        int outs = n + 2 * un->pad - 8 * d;
         const float *bs = biases + un->b_off;
         if (outs < 1) {
             for (int j = 0; j < un->n_bias; j++) {
@@ -265,35 +309,22 @@ static sai_feat_status_t minirocket_any(const float *xf, const int16_t *xi, cons
             }
             continue;
         }
-        float *conv = work + n;                 /* outs <= n (pad is 0 or 4 * dilation) */
-        /* interior positions (every tap inside the window) run branch-free; the edges of a padded unit take the
-           checked path. Both add in the same order (taps 0..8, then the three weight-2 taps in order), so the
-           result is the same float as the engine's. */
-        int lo = un->pad < outs ? un->pad : outs, hi = n - 8 * d + un->pad;
-        if (hi > outs) hi = outs;
-        if (hi < lo) hi = lo;
         int o0 = un->taps[0] * d, o1 = un->taps[1] * d, o2 = un->taps[2] * d;
-        for (int t = 0; t < outs; t++) {
-            if (t == lo) {
-                for (; t < hi; t++) {
-                    const float *p = work + t - un->pad;
-                    float all = 0.0f;
-                    all += p[0]; all += p[d]; all += p[2 * d]; all += p[3 * d]; all += p[4 * d];
-                    all += p[5 * d]; all += p[6 * d]; all += p[7 * d]; all += p[8 * d];
-                    float three = 0.0f;
-                    three += p[o0]; three += p[o1]; three += p[o2];
-                    conv[t] = 3.0f * three - all;
-                }
-                if (t >= outs) break;
+        if (un->pad) {
+            for (int t = 0; t < outs; t++) {
+                int i0 = t + o0 - p4, i1 = t + o1 - p4, i2 = t + o2 - p4;
+                float three = 0.0f;
+                three += (i0 >= 0 && i0 < n) ? xs[i0] : 0.0f;
+                three += (i1 >= 0 && i1 < n) ? xs[i1] : 0.0f;
+                three += (i2 >= 0 && i2 < n) ? xs[i2] : 0.0f;
+                conv[t] = 3.0f * three - S[t];
             }
-            float all = 0.0f, three = 0.0f;
-            for (int i = 0; i < 9; i++) {
-                int idx = t + i * d - un->pad;
-                float v = (idx >= 0 && idx < n) ? work[idx] : 0.0f;
-                all += v;
-                if (i == un->taps[0] || i == un->taps[1] || i == un->taps[2]) three += v;
+        } else {
+            for (int t = 0; t < outs; t++) {
+                float three = 0.0f;
+                three += xs[t + o0]; three += xs[t + o1]; three += xs[t + o2];
+                conv[t] = 3.0f * three - S[t + p4];
             }
-            conv[t] = 3.0f * three - all;
         }
         for (int j = 0; j < un->n_bias; j++) {
             int pos = 0;
@@ -375,25 +406,45 @@ sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const 
     if (!x || !qa || !qb || !units || !thresholds || !chans || !work || bad_out(out, outq, q) || channels < 1 ||
         n < 9 || n_units < 1 || (feat_a == 0) != (feat_b == 0))
         return SAI_FEAT_BAD_ARG;
-    int32_t *sum = (int32_t *)work, *conv = sum + n;
+    int32_t *xs = (int32_t *)work, *S = xs + n, *conv = S + n;
     int16_t *norm = (int16_t *)(conv + n);
     for (int c = 0; c < channels; c++)              /* per-channel normalisation, once per window */
         for (int t = 0; t < n; t++) {
             int64_t v = ((int64_t)x[c * n + t] * qa[c] + qb[c]) >> 15;
             norm[c * n + t] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
         }
+    const sai_minirocket_unit_t *grp = 0;
     for (int u = 0; u < n_units; u++) {
         const sai_minirocket_unit_t *un = &units[u];
-        if (un->taps[0] > 8 || un->taps[1] > 8 || un->taps[2] > 8 || un->n_ch < 1 || un->pad > 4 * un->dilation)
-            return SAI_FEAT_BAD_ARG;
-        for (int t = 0; t < n; t++) sum[t] = 0;
-        for (int c = 0; c < un->n_ch; c++) {
-            int ch = chans[un->ch_off + c];
-            if (ch >= channels) return SAI_FEAT_BAD_ARG;
-            const int16_t *p = norm + ch * n;
-            for (int t = 0; t < n; t++) sum[t] += p[t];
+        if (!check_unit(un, chans, channels)) return SAI_FEAT_BAD_ARG;
+        int d = un->dilation, p4 = 4 * d;
+        if (!grp || !same_group(grp, un, chans)) {          /* shared by the units of a group (see the float one) */
+            grp = un;
+            for (int t = 0; t < n; t++) xs[t] = 0;
+            for (int c = 0; c < un->n_ch; c++) {
+                const int16_t *pp = norm + chans[un->ch_off + c] * n;
+                for (int t = 0; t < n; t++) xs[t] += pp[t];
+            }
+            int padded = 0;
+            for (int v = u; v < n_units && same_group(grp, &units[v], chans); v++) padded |= units[v].pad != 0;
+            int s_lo = padded ? 0 : p4, s_hi = padded ? n : n - p4;
+            for (int t = s_lo; t < s_hi; t++) {
+                int32_t all = 0;
+                int t0 = t - p4;
+                if (t0 >= 0 && t0 + 8 * d < n) {
+                    const int32_t *pp = xs + t0;
+                    all = pp[0] + pp[d] + pp[2 * d] + pp[3 * d] + pp[4 * d] + pp[5 * d] + pp[6 * d] + pp[7 * d] +
+                          pp[8 * d];
+                } else {
+                    for (int i = 0; i < 9; i++) {
+                        int idx = t0 + i * d;
+                        all += (idx >= 0 && idx < n) ? xs[idx] : 0;
+                    }
+                }
+                S[t] = all;
+            }
         }
-        int d = un->dilation, outs = n + 2 * un->pad - 8 * d;
+        int outs = n + 2 * un->pad - 8 * d;
         const int32_t *th = thresholds + un->b_off;
         if (outs < 1) {
             for (int j = 0; j < un->n_bias; j++) {
@@ -402,30 +453,21 @@ sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const 
             }
             continue;
         }
-        int lo = un->pad < outs ? un->pad : outs, hi = n - 8 * d + un->pad;
-        if (hi > outs) hi = outs;
-        if (hi < lo) hi = lo;
         int o0 = un->taps[0] * d, o1 = un->taps[1] * d, o2 = un->taps[2] * d;
-        for (int t = 0; t < outs; t++) {
-            int32_t all = 0, three = 0;
-            if (t >= lo && t < hi) {
-                const int32_t *p = sum + t - un->pad;
-                all = p[0] + p[d] + p[2 * d] + p[3 * d] + p[4 * d] + p[5 * d] + p[6 * d] + p[7 * d] + p[8 * d];
-                three = p[o0] + p[o1] + p[o2];
-            } else {
-                for (int i = 0; i < 9; i++) {
-                    int idx = t + i * d - un->pad;
-                    int32_t v = (idx >= 0 && idx < n) ? sum[idx] : 0;
-                    all += v;
-                    if (i == un->taps[0] || i == un->taps[1] || i == un->taps[2]) three += v;
-                }
+        if (un->pad) {
+            for (int t = 0; t < outs; t++) {
+                int i0 = t + o0 - p4, i1 = t + o1 - p4, i2 = t + o2 - p4;
+                int32_t three = ((i0 >= 0 && i0 < n) ? xs[i0] : 0) + ((i1 >= 0 && i1 < n) ? xs[i1] : 0) +
+                                ((i2 >= 0 && i2 < n) ? xs[i2] : 0);
+                conv[t] = 3 * three - S[t];
             }
-            conv[t] = 3 * three - all;
+        } else {
+            for (int t = 0; t < outs; t++) conv[t] = 3 * (xs[t + o0] + xs[t + o1] + xs[t + o2]) - S[t + p4];
         }
         for (int j = 0; j < un->n_bias; j++) {
             int pos = 0;
-            int32_t b = th[j];
-            for (int t = 0; t < outs; t++) pos += conv[t] > b;
+            int32_t bb = th[j];
+            for (int t = 0; t < outs; t++) pos += conv[t] > bb;
             int k = un->b_off + j;
             float v = (float)pos / (float)outs;
             put(feat_a ? v * feat_a[k] + feat_b[k] : v, out, outq, q, k);

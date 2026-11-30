@@ -108,7 +108,8 @@ int sai_logband_stream_push(sai_logband_stream_t *s, const int16_t *sample, floa
    out[b_off + j] = PPV of bias j of the unit, standardised when feat_a / feat_b are given (value * feat_a[k] +
    feat_b[k] per feature k: the scaler the head was trained with; NULL for raw PPVs). PPVs of a few useful
    kernels move by a fraction of a percent, so standardising before the int8 model input keeps them.
-   work: 2 * n floats. Tables are generated with the model. */
+   Units with the same dilation and channels share their channel sum and nine-tap sum (stored consecutively).
+   work: 3 * n floats. Tables are generated with the model. */
 typedef struct {
     uint16_t dilation;
     uint16_t pad;
@@ -132,7 +133,7 @@ sai_feat_status_t sai_minirocket_i16(const int16_t *x, const float *a, const flo
    in int32, the kernel is 3 * (three taps) - (all nine) in int32, and each feature counts the positions above its
    integer threshold. The engine fits the thresholds on the same integers, so host and MCU agree exactly.
    work: SAI_MINIROCKET_Q15_WORK_BYTES(channels, n) bytes, 4-byte aligned. */
-#define SAI_MINIROCKET_Q15_WORK_BYTES(channels, n) (8 * (n) + 2 * (channels) * (n))
+#define SAI_MINIROCKET_Q15_WORK_BYTES(channels, n) (12 * (n) + 2 * (channels) * (n))
 sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const int32_t *qb, int channels, int n,
                                      int n_units, const sai_minirocket_unit_t *units, const int32_t *thresholds,
                                      const uint8_t *chans, const float *feat_a, const float *feat_b, void *work,
