@@ -76,7 +76,8 @@ def to_counts(X: np.ndarray, q: float) -> np.ndarray:
     return np.clip(np.round(np.asarray(X, np.float64) * q), -32768, 32767).astype(np.int64)
 
 
-def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "float", mix: str = "unit") -> dict:
+def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "float", mix: str = "unit",
+                   max_dilation: int = 0) -> dict:
     """Fit MiniRocket's parameters on training windows [N, C, T]: dilations, per (dilation, kernel) unit a channel
     subset, padding and biases (quantiles of the unit's output on one random training window, at low-discrepancy
     quantile levels). Returns JSON-able tables, the same ones the C front end reads.
@@ -97,7 +98,10 @@ def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "floa
     rng = np.random.default_rng(seed)
     per_k = max(1, int(n_features) // 84)
     n_dil = min(per_k, 32)
-    max_exp = np.log2(max(1.0, (T - 1) / 8))
+    # max_dilation > 0 caps the receptive field (8 * dilation + 1 samples): a streaming front end then keeps only
+    # that many samples per channel instead of the window
+    reach = (T - 1) / 8 if not max_dilation else min((T - 1) / 8, float(max_dilation))
+    max_exp = np.log2(max(1.0, reach))
     dil, cnt = np.unique(np.floor(2.0 ** np.linspace(0, max_exp, n_dil)).astype(int), return_counts=True)
     cnt = (cnt * (per_k / n_dil)).astype(int)
     i = 0
@@ -195,7 +199,8 @@ class RocketAdapter:
             raise Unsupported("ROCKET reads windows [N, C, T]")
         if self.family == "minirocket":
             mr = minirocket_fit(X, int(config.get("features", 840)), int(budget.get("seed", 0)),
-                                config.get("arith", "float"), config.get("mix", "unit"))
+                                config.get("arith", "float"), config.get("mix", "unit"),
+                                int(config.get("max_dilation", 0)))
             self.state = {"minirocket": mr}
             F = minirocket_transform(X, mr)
             ks = None

@@ -190,6 +190,7 @@ CANDIDATES: list[Candidate] = [
                      C("keep", [1.0, 0.5, 0.25, 0.1, 0.05], default=1.0),
                      C("arith", ["float", "int"], default="float"),
                      C("mix", ["unit", "dilation"], default="unit"),
+                     C("max_dilation", [0, 16, 8, 4], default=0),
                      C("prune", ["unit", "feature"], default="unit", when={"keep": [0.5, 0.25, 0.1, 0.05]})]),
               ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
               notes="MiniRocket: 84 fixed kernels, fitted biases, PPV features + ridge (Dempster et al., 2021); "

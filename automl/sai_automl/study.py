@@ -359,7 +359,9 @@ class Study:
             spec = {**spec, "front_end": {"type": cid, "raw_length": int(spec["window"]),
                                           "channels": int(spec.get("channels") or 1),
                                           **({"kernels": int(cfg.get("kernels", 500))} if cid == "rocket" else
-                                             {"n_features": int(cfg.get("features", 840))}),
+                                             {"n_features": int(cfg.get("features", 840)),
+                                              "arith": cfg.get("arith", "float"),
+                                              "max_dilation": int(cfg.get("max_dilation", 0))}),
                                           "keep_fraction": float(cfg.get("keep", 1.0)),
                                           "seed": int(self.cfg["protocol"]["seeds"][0]), **inp}}
         key = json.dumps([cid, cfg, spec], sort_keys=True, default=str)
@@ -1368,9 +1370,13 @@ class Study:
         if cand.id == "ets_bank":                 # alarms from the one-step error, threshold on development data
             from . import online
             hist = [ds.target[r].astype(np.float64) for r in forecasting.series_index(ds).values()]
-            anomaly = online.alarm_threshold(online.bank_anomaly_scores(hist, ad.model),
+            res = online.bank_residuals(hist, ad.model)
+            anomaly = online.alarm_threshold([np.abs(r) for r in res],
                                              float(self.cfg["calibration"].get("anomaly_far", 0.01)))
             anomaly["score"] = "|y - one-step forecast of the best member| / its running mean absolute error"
+            anomaly["cusum"] = online.change_threshold(
+                res, float(self.cfg["calibration"].get("change_per_1000", 1.0)),
+                float(self.cfg["calibration"].get("change_k", 1.0)))
         f = self.dir / "trials" / str(t["id"]) / "predictions_dev.json"
         cal = None
         if f.exists():

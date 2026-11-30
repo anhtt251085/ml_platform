@@ -84,6 +84,14 @@ def _tab(n_fft: int):
     return t
 
 
+class _MRStream(ctypes.Structure):
+    _fields_ = [("channels", ctypes.c_int), ("n", ctypes.c_int), ("n_units", ctypes.c_int), ("ring_len", ctypes.c_int),
+                ("max_reach", ctypes.c_int), ("units", ctypes.c_void_p), ("thresholds", ctypes.c_void_p),
+                ("qa", ctypes.c_void_p), ("qb", ctypes.c_void_p), ("chans", ctypes.c_void_p),
+                ("feat_a", ctypes.c_void_p), ("feat_b", ctypes.c_void_p), ("ring", ctypes.c_void_p),
+                ("counts", ctypes.c_void_p), ("k", ctypes.c_int)]
+
+
 class _Stream(ctypes.Structure):
     _fields_ = [("channels", ctypes.c_int), ("n", ctypes.c_int), ("n_fft", ctypes.c_int), ("bands", ctypes.c_int),
                 ("frames", ctypes.c_int), ("edges", ctypes.POINTER(ctypes.c_int)),
@@ -125,6 +133,8 @@ def minirocket_tables(fe: dict) -> tuple[list, list, list]:
 def frontend_kind(fe: dict) -> str:
     """What a front end's time per counted operation depends on: its code path (type, integer or float kernels,
     streaming or batch spectrogram)."""
+    if fe["type"] == "minirocket" and is_stream_minirocket(fe):
+        return "minirocket_stream"
     if fe["type"] == "minirocket" and is_int_minirocket(fe):
         return "minirocket_int"
     if fe["type"] == "logband_stft" and int16_input(fe):
@@ -134,6 +144,17 @@ def frontend_kind(fe: dict) -> str:
 
 def is_int_minirocket(fe: dict) -> bool:
     return fe.get("type") == "minirocket" and (fe.get("params") or {}).get("arith") == "int"
+
+
+def is_stream_minirocket(fe: dict) -> bool:
+    """Integer MiniRocket on int16 samples streams on the MCU (sai_minirocket_stream_push): only the receptive
+    field is held, not the window."""
+    return is_int_minirocket(fe) and int16_input(fe)
+
+
+def ring_len(fe: dict) -> int:
+    """Samples per channel a streaming MiniRocket keeps: 8 * (largest dilation) + 1."""
+    return 8 * max(int(u["dilation"]) for u in fe["params"]["units"]) + 1
 
 
 def q15_affine(fe: dict, channels: int) -> tuple[np.ndarray, np.ndarray]:
@@ -240,6 +261,10 @@ def lib():
                                                   ctypes.c_int, ctypes.POINTER(ctypes.c_int),
                                                   ctypes.POINTER(_FFTTab), fp, fp, i16]
             L.sai_logband_stream_push.argtypes = [ctypes.POINTER(_Stream), i16, fp, fp, i8, q8]
+            L.sai_minirocket_stream_init.argtypes = [ctypes.POINTER(_MRStream), ctypes.c_int, ctypes.c_int,
+                                                     ctypes.c_int, ctypes.POINTER(_MiniUnit), i32, u8, i32, i32, fp,
+                                                     fp, i16, ctypes.c_int, ctypes.POINTER(ctypes.c_uint16)]
+            L.sai_minirocket_stream_push.argtypes = [ctypes.POINTER(_MRStream), i16, fp, i8, q8]
             _lib = L
     return _lib
 
@@ -315,6 +340,19 @@ def resources(fe: dict, channels: int) -> dict:
     input (no float feature buffer), and the spectrogram streams: n_fft samples per channel instead of the window."""
     import math
     C, T = int(channels), int(fe["raw_length"])
+    if fe["type"] == "minirocket" and not fe.get("params"):
+        # before training (search pre-screen): the structure of the configuration (pruning, dilation cap,
+        # integer arithmetic) with unknown biases, so RAM, flash and operations follow it
+        from .automl_bridge import engine
+        engine()
+        from sai_automl.adapters.rocket import minirocket_fit, prune_minirocket
+        p_ = minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840), int(fe.get("seed", 0)),
+                            fe.get("arith") or "float", "unit", int(fe.get("max_dilation") or 0))
+        kf = float(fe.get("keep_fraction") or 1.0)
+        if kf < 1:                            # a pruned front end keeps features spread over the units
+            n = p_["n_features"]
+            p_ = prune_minirocket(p_, np.unique(np.linspace(0, n - 1, max(8, int(round(kf * n)))).astype(int)))
+        fe = {**fe, "params": p_}
     shape = output_shape({**fe, "channels": C}, C)
     n_feat = int(np.prod(shape))
     i16 = int16_input(fe)
@@ -322,6 +360,9 @@ def resources(fe: dict, channels: int) -> dict:
     held = int(fe["n_fft"]) if (i16 and fe["type"] == "logband_stft") else T
     raw = (2 if i16 else 4) * C * held
     work = 4 * work_floats(fe)
+    if fe.get("params") and is_stream_minirocket(fe):    # ring of the receptive field + one count per feature
+        raw = 2 * C * ring_len(fe)
+        work = 2 * n_feat
     table = 8 * C if (i16 or (fe.get("norm") and fe["type"] in KERNEL_TYPES)) else 0      # per-channel affine
     ops = 0
     if fe["type"] == "logband_stft":
@@ -334,18 +375,6 @@ def resources(fe: dict, channels: int) -> dict:
         table += 16 * len(rows) + 4 * len(w) + len(ch) + 8 * 2 * len(rows)      # + the per-feature scaler
         ops = sum(r[1] * T + r[0] * (T + 2 * r[3] - (r[0] - 1) * r[2]) for r in rows)
     elif fe["type"] == "minirocket":
-        if not fe.get("params"):              # before training (search prescreen): the structure, biases unknown
-            from .automl_bridge import engine
-            engine()
-            from sai_automl.adapters.rocket import minirocket_fit
-            p_ = minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840), int(fe.get("seed", 0)))
-            kf = float(fe.get("keep_fraction") or 1.0)
-            if kf < 1:                            # a pruned front end keeps features spread over the units
-                from sai_automl.adapters.rocket import prune_minirocket
-                n = p_["n_features"]
-                p_ = prune_minirocket(p_, np.unique(np.linspace(0, n - 1, max(8, int(round(kf * n)))).astype(int)))
-            fe = {**fe, "params": p_}
-            shape = output_shape(fe, C)
         rows, bs, ch = minirocket_tables(fe)
         table += 14 * len(rows) + 12 * len(bs) + len(ch)          # + the per-feature scaler (always shipped)
         ops = sum(r[3] * T + max(0, T + 2 * r[1] - 8 * r[0]) * (11 + r[6]) for r in rows)
@@ -360,7 +389,8 @@ def resources(fe: dict, channels: int) -> dict:
             "work_bytes": work,
             "feature_bytes": feat, "input_bytes": n_feat, "ram_bytes": raw + work + feat + n_feat,
             "table_bytes": table, "code_bytes": code, "flash_bytes": table + (code or 0), "ops": int(ops),
-            "streaming": bool(i16 and fe["type"] == "logband_stft"),
+            "streaming": bool(i16 and fe["type"] == "logband_stft") or bool(fe.get("params") and
+                                                                           is_stream_minirocket(fe)),
             "evidence": {"ram_bytes": "static (buffers of the generated example)", "code_bytes": how,
                          "ops": "operation count (estimate)"}}
 
@@ -508,6 +538,43 @@ def _apply_kernels(L, fe: dict, raw: np.ndarray, a: np.ndarray, b: np.ndarray, q
     return out
 
 
+def stream_minirocket(fe: dict, raw: np.ndarray) -> np.ndarray:
+    """The firmware's streaming integer MiniRocket, sample by sample (sai_minirocket_stream_push): to check it
+    against the batch front end the head is trained on."""
+    L = lib()
+    raw = raw.reshape(raw.shape[0], raw.shape[1], -1)
+    n, C, t = raw.shape
+    rows, bs, chs = minirocket_tables(fe)
+    units = (_MiniUnit * len(rows))(*[_MiniUnit(r[0], r[1], (ctypes.c_uint8 * 3)(*r[2]), *r[3:]) for r in rows])
+    th = np.asarray(bs, np.int64).astype(np.int32)
+    ct = (ctypes.c_uint8 * len(chs))(*chs)
+    qa, qb = q15_affine(fe, C)
+    fa = feature_affine(fe)
+    nf = sum(r[6] for r in rows)
+    rl = ring_len(fe)
+    ring = np.zeros(C * rl, np.int16)
+    counts = np.zeros(nf, np.uint16)
+    i32p = lambda v: v.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))  # noqa: E731
+    st = _MRStream()
+    if L.sai_minirocket_stream_init(ctypes.byref(st), C, t, len(rows), units, i32p(th), ct, i32p(qa), i32p(qb),
+                                    *((_p(fa[0]), _p(fa[1])) if fa else (None, None)),
+                                    ring.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), rl,
+                                    counts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))):
+        raise ValueError("minirocket stream: bad arguments")
+    xs = quantize_input(fe, raw)
+    out = np.zeros((n, 1, 1, nf), np.float32)
+    for i in range(n):
+        buf = np.zeros(nf, np.float32)
+        for k in range(t):
+            smp = np.ascontiguousarray(xs[i, :, k])
+            r = L.sai_minirocket_stream_push(ctypes.byref(st), smp.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+                                             _p(buf), None, None)
+            if r < 0 or (r == 1) != (k == t - 1):
+                raise ValueError("minirocket stream: unexpected state")
+        out[i, 0, 0] = buf
+    return out
+
+
 def stream_logband(fe: dict, raw: np.ndarray, q8: list | None = None) -> np.ndarray:
     """The firmware's streaming spectrogram, sample by sample through sai_logband_stream_push (int16 input): used to
     check it against the batch front end the model was trained with. q8: per-channel (a, b) -> int8 output."""
@@ -560,6 +627,8 @@ def config_header(fe: dict) -> str:
         rows, bs, ch = minirocket_tables(fe)
         if is_int_minirocket(fe):
             qa, qb = q15_affine(fe, C)
+            if is_stream_minirocket(fe):
+                lines += [f"#define SAI_FRONTEND_RING_LEN {ring_len(fe)} /* streaming: samples per channel kept */"]
             lines += ["#define SAI_FRONTEND_MINIROCKET_INT 1 /* integer kernels: int32 thresholds, Q15 inputs */",
                       "static const int32_t sai_frontend_qa[] = {" + ", ".join(map(str, qa.tolist())) + "};",
                       "static const int32_t sai_frontend_qb[] = {" + ", ".join(map(str, qb.tolist())) + "};",

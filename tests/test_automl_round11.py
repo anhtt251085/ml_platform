@@ -47,7 +47,7 @@ def test_integer_minirocket_c_is_exact_against_an_integer_reference():
     ref = [(_conv9(nrm[:, u["channels"]].sum(1), u["dilation"], u["pad"], u["taps"]) > int(b)).mean(1)
            for u in p["units"] for b in u["biases"]]
     assert np.array_equal(c, np.stack(ref, 1).astype(np.float32))
-    assert features.frontend_kind(fe) == "minirocket_int"
+    assert features.frontend_kind(fe) == "minirocket_stream"        # on int16 input the MCU streams it (round 13)
     h = features.config_header(fe)
     assert "sai_frontend_thresholds[]" in h and "sai_frontend_biases[]" not in h
     with pytest.raises(ValueError, match="int16"):

@@ -475,3 +475,100 @@ sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const 
     }
     return SAI_FEAT_OK;
 }
+
+/* ---- streaming integer MiniRocket ---------------------------------------------------------------------------- */
+static int32_t ring_at(const sai_minirocket_stream_t *s, int ch_off, int n_ch, int idx) {
+    /* normalised channel sum at window index idx (0 outside [0, n), i.e. the zero padding) */
+    if (idx < 0 || idx >= s->n) return 0;
+    int32_t v = 0;
+    int slot = idx % s->ring_len;
+    for (int c = 0; c < n_ch; c++) v += s->ring[s->chans[ch_off + c] * s->ring_len + slot];
+    return v;
+}
+
+/* the nine tap values (channel sums) of a group whose last tap is window index last; returns their sum */
+static int32_t group_taps(const sai_minirocket_stream_t *s, const sai_minirocket_unit_t *g, int last, int32_t *v) {
+    int d = g->dilation, first = last - 8 * d;
+    int32_t all = 0;
+    for (int i = 0; i < 9; i++) {
+        v[i] = ring_at(s, g->ch_off, g->n_ch, first + i * d);
+        all += v[i];
+    }
+    return all;
+}
+
+static void unit_count(sai_minirocket_stream_t *s, const sai_minirocket_unit_t *un, const int32_t *v, int32_t all) {
+    int32_t conv = 3 * (v[un->taps[0]] + v[un->taps[1]] + v[un->taps[2]]) - all;
+    const int32_t *th = s->thresholds + un->b_off;
+    for (int j = 0; j < un->n_bias; j++) s->counts[un->b_off + j] += conv > th[j];
+}
+
+sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int n_units,
+                                             const sai_minirocket_unit_t *units, const int32_t *thresholds,
+                                             const uint8_t *chans, const int32_t *qa, const int32_t *qb,
+                                             const float *feat_a, const float *feat_b, int16_t *ring, int ring_len,
+                                             uint16_t *counts) {
+    if (!s || !units || !thresholds || !chans || !qa || !qb || !ring || !counts || channels < 1 || n < 9 ||
+        n_units < 1 || (feat_a == 0) != (feat_b == 0) || n > 65535)
+        return SAI_FEAT_BAD_ARG;
+    int reach = 0, nf = 0;
+    for (int u = 0; u < n_units; u++) {
+        if (!check_unit(&units[u], chans, channels)) return SAI_FEAT_BAD_ARG;
+        if (8 * units[u].dilation > reach) reach = 8 * units[u].dilation;
+        if (units[u].b_off + units[u].n_bias > nf) nf = units[u].b_off + units[u].n_bias;
+    }
+    if (ring_len < reach + 1) return SAI_FEAT_BAD_ARG;
+    s->channels = channels; s->n = n; s->n_units = n_units; s->ring_len = ring_len; s->max_reach = reach;
+    s->units = units; s->thresholds = thresholds; s->chans = chans; s->qa = qa; s->qb = qb;
+    s->feat_a = feat_a; s->feat_b = feat_b; s->ring = ring; s->counts = counts; s->k = 0;
+    for (int i = 0; i < nf; i++) counts[i] = 0;
+    return SAI_FEAT_OK;
+}
+
+int sai_minirocket_stream_push(sai_minirocket_stream_t *s, const int16_t *sample, float *out, int8_t *outq,
+                               const sai_feat_q8_t *q) {
+    if (!s || !sample || bad_out(out, outq, q)) return -1;
+    int k = s->k, slot = k % s->ring_len;
+    int32_t v[9], all = 0;
+    for (int c = 0; c < s->channels; c++) {             /* normalise and keep the sample */
+        int64_t x = ((int64_t)sample[c] * s->qa[c] + s->qb[c]) >> 15;
+        s->ring[c * s->ring_len + slot] = (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
+    }
+    /* each unit's kernel at the position whose last tap is sample k (unpadded: position k - 8d, padded: k - 4d);
+       consecutive units of a group (same dilation and channels) share the nine tap values */
+    const sai_minirocket_unit_t *g = 0;
+    for (int u = 0; u < s->n_units; u++) {
+        const sai_minirocket_unit_t *un = &s->units[u];
+        if (k - 8 * un->dilation + un->pad < 0) continue;
+        if (!g || !same_group(g, un, s->chans)) { g = un; all = group_taps(s, g, k, v); }
+        unit_count(s, un, v, all);
+    }
+    if (++s->k < s->n) return 0;
+    /* window complete: the padded units' last 4d positions read zeros past the end */
+    int u = 0;
+    while (u < s->n_units) {
+        int u1 = u + 1;
+        while (u1 < s->n_units && same_group(&s->units[u], &s->units[u1], s->chans)) u1++;
+        int d = s->units[u].dilation, any_pad = 0;
+        for (int w = u; w < u1; w++) any_pad |= s->units[w].pad != 0;
+        for (int last = s->n; any_pad && last < s->n + 4 * d; last++) {
+            if (last - 4 * d < 0) continue;
+            all = group_taps(s, &s->units[u], last, v);
+            for (int w = u; w < u1; w++)
+                if (s->units[w].pad) unit_count(s, &s->units[w], v, all);
+        }
+        u = u1;
+    }
+    for (int u = 0; u < s->n_units; u++) {
+        const sai_minirocket_unit_t *un = &s->units[u];
+        int outs = s->n + 2 * un->pad - 8 * un->dilation;
+        for (int j = 0; j < un->n_bias; j++) {
+            int kk = un->b_off + j;
+            float v = outs > 0 ? (float)s->counts[kk] / (float)outs : 0.0f;
+            put(s->feat_a ? v * s->feat_a[kk] + s->feat_b[kk] : v, out, outq, q, kk);
+            s->counts[kk] = 0;
+        }
+    }
+    s->k = 0;
+    return 1;
+}

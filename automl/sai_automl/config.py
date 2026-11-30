@@ -283,6 +283,8 @@ def validate(raw: dict) -> dict:
     cal.setdefault("alpha", 0.1)
     cal.setdefault("adaptive_gamma", 0.01)
     cal.setdefault("anomaly_far", 0.01)
+    cal.setdefault("change_per_1000", 1.0)              # false change alarms (CUSUM) per 1,000 samples
+    cal.setdefault("change_k", 1.0)                     # CUSUM allowance, in running-error units
     if cal["classification"] not in ("temperature", "none"):
         p.append("calibration.classification: temperature or none")
     for k, lo, hi in (("alpha", 0.001, 0.5), ("adaptive_gamma", 0.0, 0.5), ("anomaly_far", 0.0001, 0.5)):

@@ -568,5 +568,118 @@
    "error": null
   },
   "seconds": 48
+ },
+ {
+  "scenario": "minirocket_md6605",
+  "title": "MiniRocket 336, integer, streaming, max dilation 8 (round 13)",
+  "target": "md6605",
+  "config": {
+   "features": 6720,
+   "keep": 0.05,
+   "arith": "int",
+   "mix": "unit",
+   "max_dilation": 8,
+   "prune": "unit"
+  },
+  "engine_dev_primary": 0.9758493193080456,
+  "exact": {
+   "accuracy": 1.0,
+   "macro_f1": 1.0,
+   "confusion": [
+    [
+     10,
+     0,
+     0,
+     0
+    ],
+    [
+     0,
+     10,
+     0,
+     0
+    ],
+    [
+     0,
+     0,
+     10,
+     0
+    ],
+    [
+     0,
+     0,
+     0,
+     10
+    ]
+   ],
+   "per_class_recall": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "headline": "accuracy",
+   "value": 1.0
+  },
+  "device": {
+   "status": "ok",
+   "port": "qemu-virt-rv32",
+   "target": "md6605",
+   "mode": "raw windows -> C front end -> model",
+   "n": 40,
+   "of_test": 40,
+   "agreement": 1.0,
+   "metric": {
+    "headline": "accuracy",
+    "value": 1.0
+   },
+   "host_exact": {
+    "headline": "accuracy",
+    "value": 1.0
+   },
+   "firmware_text": 71244,
+   "evidence": "emulated firmware (QEMU) of the package's own code, compared with SAI's bit-exact evaluation window by window"
+  },
+  "frontend": {
+   "type": "minirocket",
+   "kind": "minirocket_stream",
+   "input": "int16",
+   "raw_bytes": 390,
+   "work_bytes": 672,
+   "feature_bytes": 0,
+   "input_bytes": 336,
+   "ram_bytes": 1398,
+   "table_bytes": 4513,
+   "code_bytes": 7828,
+   "flash_bytes": 12341,
+   "ops": 171360,
+   "streaming": true,
+   "evidence": {
+    "ram_bytes": "static (buffers of the generated example)",
+    "code_bytes": "riscv gcc -Os text (whole sai_features.c)",
+    "ops": "operation count (estimate)",
+    "latency_ms": "operation count x cycles/MAC heuristic (no board run of this front end yet)"
+   },
+   "cycles_per_op": 3.0,
+   "latency_ms": 7.711200077112,
+   "violations": []
+  },
+  "deployable": false,
+  "evaluation_reason": "dataset licence 'synthetic' does not allow commercial use",
+  "model": {
+   "ram": 16,
+   "flash": 1536
+  },
+  "job": "job_283a50bcb8",
+  "board_run": {
+   "outputs_match": true,
+   "frontend_cycles": 3047850,
+   "cycles": 11063,
+   "frontend_ratio": 275.4994,
+   "frontend_latency_ms_estimate": 15.4555,
+   "frontend_ms_lower_bound": 45.718,
+   "board": "QEMU-RV32-01",
+   "error": null
+  },
+  "seconds": 44
  }
 ]

@@ -66,6 +66,19 @@ int sai_fc_bank_forecast(const sai_fc_bank_t *bk, int H, float *out, float *tmp)
    score exceeds the model's threshold (SAI_FORECAST_ALARM_THRESHOLD). Same as sai_fc_bank_update otherwise. */
 float sai_fc_bank_anomaly(sai_fc_bank_t *bk, float y);
 
+/* The signed residual behind the score: (y - forecast) / running error. Returns 1 with *r set, or 0 while no member
+   is ready (no residual); updates the bank like sai_fc_bank_update. */
+int sai_fc_bank_residual(sai_fc_bank_t *bk, float y, float *r);
+
+/* Change detection: two-sided CUSUM on the residual. g+ = max(0, g+ + r - k), g- = max(0, g- - r - k); returns +1
+   (upward change) or -1 (downward) when one exceeds h, then both restart; 0 otherwise. k and h come with the model
+   (SAI_FORECAST_CUSUM_K, SAI_FORECAST_CUSUM_H, h calibrated for a false-alarm rate on development data). */
+typedef struct {
+    float k, h, gp, gn;
+} sai_fc_cusum_t;
+void sai_fc_cusum_init(sai_fc_cusum_t *c, float k, float h);
+int sai_fc_cusum_update(sai_fc_cusum_t *c, float r);
+
 #ifdef __cplusplus
 }
 #endif

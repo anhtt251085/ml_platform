@@ -53,6 +53,11 @@ def model_header(p: dict, H: int, cal: dict | None, family: str, anomaly: dict |
             lines += [f"/* anomaly alarm: sai_fc_bank_anomaly() score above this, {100 * anomaly['far']:g} % false "
                       f"alarms on {anomaly['n']} development samples (conformal) */",
                       f"#define SAI_FORECAST_ALARM_THRESHOLD {_f(anomaly['threshold'])}"]
+            cu = anomaly.get("cusum") or {}
+            if cu.get("h") is not None:
+                lines += [f"/* change detection: two-sided CUSUM on the residual, {cu['per_1000']:g} false change "
+                          f"alarms per 1,000 development samples */",
+                          f"#define SAI_FORECAST_CUSUM_K {_f(cu['k'])}", f"#define SAI_FORECAST_CUSUM_H {_f(cu['h'])}"]
     else:
         lines += [f"#define SAI_FORECAST_SEASON {int(p['season'])}",
                   f"static const sai_fc_params_t sai_forecast_params = {_params_c(p)};"]
@@ -90,22 +95,33 @@ static float seasons[SAI_FORECAST_SEASON_FLOATS], scores[SAI_FORECAST_MEMBERS], 
 static uint8_t seen[SAI_FORECAST_MEMBERS];
 static sai_fc_bank_t bank;
 static float forecast[SAI_FORECAST_HORIZON];
+#ifdef SAI_FORECAST_CUSUM_H
+static sai_fc_cusum_t change;
+#endif
 
 int sai_forecast_setup(void) {
+#ifdef SAI_FORECAST_CUSUM_H
+    sai_fc_cusum_init(&change, SAI_FORECAST_CUSUM_K, SAI_FORECAST_CUSUM_H);
+#endif
     return sai_fc_bank_init(&bank, SAI_FORECAST_MEMBERS, sai_forecast_bank, states, seasons, scores, seen,
                             SAI_FORECAST_LAM, SAI_FORECAST_COMBINE);
 }
 
 /* Call with every new sample; returns the next SAI_FORECAST_HORIZON values (forecast[0] is the next sample).
-   *alarm (may be 0): 1 when the sample is anomalous for this series (score above the calibrated threshold). */
+   *alarm (may be 0): bit 0 = the sample is anomalous (score above the calibrated threshold), bit 1 = a level
+   shift or drift was detected (CUSUM). */
 const float *sai_forecast_step(float sample, int *alarm) {
-    float score = sai_fc_bank_anomaly(&bank, sample);
+    float r;
+    int a = 0;
+    if (sai_fc_bank_residual(&bank, sample, &r)) {
 #ifdef SAI_FORECAST_ALARM_THRESHOLD
-    if (alarm) *alarm = score > SAI_FORECAST_ALARM_THRESHOLD;
-#else
-    (void)score;
-    if (alarm) *alarm = 0;
+        a |= (r < 0.0f ? -r : r) > SAI_FORECAST_ALARM_THRESHOLD;
 #endif
+#ifdef SAI_FORECAST_CUSUM_H
+        a |= (sai_fc_cusum_update(&change, r) != 0) << 1;
+#endif
+    }
+    if (alarm) *alarm = a;
     sai_fc_bank_forecast(&bank, SAI_FORECAST_HORIZON, forecast, tmp);
     return forecast;
 }

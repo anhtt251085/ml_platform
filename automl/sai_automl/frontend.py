@@ -64,6 +64,17 @@ def cost(fe: dict) -> dict:
         ops = sum(len(x["channels"]) * T + max(0, T + 2 * x["pad"] - 8 * x["dilation"]) * (11 + len(x["biases"]))
                   for x in u)
     feat = 0 if i16 else 4 * n_feat
+    p_ = fe.get("params") or {}
+    if fe["type"] == "minirocket" and i16 and (p_.get("arith") or fe.get("arith")) == "int":
+        # streaming integer MiniRocket: the receptive field per channel and one uint16 count per feature
+        if p_.get("units"):
+            dmax = max(int(u["dilation"]) for u in p_["units"])
+        else:
+            md = int(fe.get("max_dilation") or 0)
+            reach = (T - 1) / 8 if not md else min((T - 1) / 8, md)
+            dmax = max(1, int(np.floor(2.0 ** np.log2(max(1.0, reach)) + 1e-9)))
+        raw = 2 * C * (8 * dmax + 1)
+        work = n_feat // 2                          # 2 bytes per feature, counted in floats below
     return {"type": fe["type"], "input": "int16" if i16 else "float32", "raw_bytes": raw, "work_bytes": 4 * work,
             "feature_bytes": feat, "input_bytes": n_feat, "ram_bytes": raw + 4 * work + feat + n_feat,
             "table_bytes": table, "code_bytes": None, "flash_bytes": table, "ops": int(ops),

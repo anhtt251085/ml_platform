@@ -1210,7 +1210,7 @@ def _frontend_vectors(ctx: Ctx, meta: dict, pre: dict, rows) -> tuple:
     shutil.rmtree(ctx.dir / "exact_fe", ignore_errors=True)
     i16 = features.int16_input(fe)
     return (features.quantize_input(fe, raw) if i16 else raw, x, expected, i16,
-            bool(i16 and fe["type"] == "logband_stft"))
+            bool(i16 and fe["type"] == "logband_stft") or features.is_stream_minirocket(fe))
 
 
 def _frontend_hil_vectors(ctx: Ctx, meta: dict, pre: dict, idx: dict, n: int = 8) -> int:
@@ -1332,7 +1332,8 @@ def _example_main_frontend(pre: dict, tpl: dict, fe: dict) -> str:
     """Raw signal -> C feature front end -> model, as separate entry points (sai_frontend / sai_frontend_push,
     sai_model_run) so a board run can time the front end and the model apart, plus sai_infer / sai_push."""
     i16 = features.int16_input(fe)
-    stream = i16 and fe["type"] == "logband_stft"
+    mr_stream = features.is_stream_minirocket(fe)
+    stream = (i16 and fe["type"] == "logband_stft") or mr_stream
     raw_t = "const int16_t" if i16 else "float" if (fe["type"] in features.KERNEL_TYPES and fe.get("norm")) else "const float"
     head = f"""/* {tpl['name']}: {'int16 sensor samples' if i16 else 'raw signal'} -> SAI feature front end (same C as training) -> model.
    No heap.{' Sensor value = count * SAI_FRONTEND_INPUT_SCALE; feed the ADC counts at that scale.' if i16 else ''}
@@ -1352,7 +1353,22 @@ static sai_model_t model;
     setup_extra = ("    for (int c = 0; c < SAI_APP_CHANNELS; c++) { q8[c].a = sai_app_qa[c]; q8[c].b = sai_app_qb[c]; }\n"
                    if i16 else "")
     body, pre_fn = "", ""
-    if stream:
+    if mr_stream:
+        head += ("static int16_t ring[SAI_FRONTEND_CHANNELS * SAI_FRONTEND_RING_LEN];\n"
+                 "static uint16_t counts[SAI_FRONTEND_FEATURES];\nstatic sai_minirocket_stream_t stream;\n")
+        setup_extra += """    if (sai_minirocket_stream_init(&stream, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_UNITS,
+                                   sai_frontend_units, sai_frontend_thresholds, sai_frontend_channels,
+                                   sai_frontend_qa, sai_frontend_qb, SAI_FRONTEND_FEAT_A, SAI_FRONTEND_FEAT_B, ring,
+                                   SAI_FRONTEND_RING_LEN, counts) != SAI_FEAT_OK) return -1;
+"""
+        body = """/* One sample of every channel (sample[c]) as it arrives: 1 when a window of SAI_FRONTEND_RAW_LENGTH samples is
+   complete (the model input is ready), 0 while it fills, -1 on error. Integer MiniRocket, streaming: only
+   SAI_FRONTEND_RING_LEN samples per channel and one count per feature are kept. */
+int sai_frontend_push(const int16_t *sample) {
+    return sai_minirocket_stream_push(&stream, sample, 0, input, &q8[0]);
+}
+"""
+    elif stream:
         head += "static int16_t ring[SAI_FRONTEND_RING_SAMPLES];\nstatic sai_logband_stream_t stream;\n"
         setup_extra += """    if (sai_logband_stream_init(&stream, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_N_FFT,
                                 SAI_FRONTEND_BANDS, sai_frontend_edges, &sai_frontend_fft, sai_frontend_in_a,
