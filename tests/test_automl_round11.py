@@ -116,7 +116,7 @@ def test_integer_minirocket_is_bit_exact_and_much_cheaper_without_an_fpu(tmp_pat
         sai_engine.compile_build(d / "model.onnx", "md6605", "fast", d / "build")
         app = boards.frontend_app_dir(jd, d / "app")
         fw = hil.build_frontend(d / "build", app, "qemu-virt-rv32-nofpu", features.quantize_input(fe, X[:3]), True,
-                                False, d / "fw")
+                                features.is_stream_minirocket(fe), d / "fw")   # integer: streams (round 13)
         r = hil.run_emulated(fw["elf"], "qemu-virt-rv32-nofpu", timeout=600)
         assert np.array_equal(np.array(r["outputs"]), expected.astype(int))
         counts[arith] = r["frontend_cycles"]
