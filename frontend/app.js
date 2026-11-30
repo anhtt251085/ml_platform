@@ -1695,7 +1695,8 @@ async function forecastView(jid, series) {
   const X = (x) => P + (x - x0) / Math.max(x1 - x0, 1e-9) * (W - 2 * P), Y = (y) => Hh - P + (y0 - y) / Math.max(y1 - y0, 1e-9) * (Hh - 2 * P);
   const line = (tt, yy) => tt.map((x, i) => `${i ? "L" : "M"}${X(x).toFixed(1)},${Y(yy[i]).toFixed(1)}`).join("");
   const band = f.half_width ? `<path d="${line(f.t, hi)}${f.t.slice().reverse().map((x, i) => `L${X(x).toFixed(1)},${Y(lo[lo.length - 1 - i]).toFixed(1)}`).join("")}Z" fill="var(--accent)" opacity="0.15"/>` : "";
-  const alarms = (t.alarms || []).filter((i) => t.t && i < t.t.length).map((i) => `<circle cx="${X(t.t[i])}" cy="${Y(t.y[i])}" r="6" fill="none" stroke="var(--bad)" stroke-width="2"><title>alarm</title></circle>`).join("");
+  const alarms = (t.alarms || []).filter((i) => t.t && i < t.t.length).map((i) => `<circle cx="${X(t.t[i])}" cy="${Y(t.y[i])}" r="6" fill="none" stroke="var(--bad)" stroke-width="2"><title>alarm</title></circle>`).join("")
+    + (t.changes || []).filter((i) => t.t && i < t.t.length).map((i) => `<path d="M${X(t.t[i]) - 6},${Hh - P} L${X(t.t[i]) + 6},${Hh - P} L${X(t.t[i])},${Hh - P - 10} Z" fill="var(--warn)"><title>change detected (CUSUM)</title></path><line x1="${X(t.t[i])}" y1="${P}" x2="${X(t.t[i])}" y2="${Hh - P}" stroke="var(--warn)" stroke-dasharray="3 3"/>`).join("");
   const svg = `<svg viewBox="0 0 ${W} ${Hh}" style="width:100%;max-width:${W}px;height:auto" role="img" aria-label="forecast of series ${esc(v.selected)}">
     <line x1="${P}" y1="${Hh - P}" x2="${W - P}" y2="${Hh - P}" stroke="var(--line)"/>
     <text x="${P}" y="${P - 10}" font-size="11" fill="var(--muted)">${fmt(y1, 2)}</text><text x="${P}" y="${Hh - P + 16}" font-size="11" fill="var(--muted)">${fmt(y0, 2)}</text>
@@ -1707,10 +1708,10 @@ async function forecastView(jid, series) {
   box.classList.remove("muted");
   box.innerHTML = `<div class="row" style="gap:10px;align-items:center;flex-wrap:wrap"><label class="f" style="min-width:200px">Series<select id="fcs">${v.series.map((s) => `<option ${s === v.selected ? "selected" : ""}>${esc(s)}</option>`).join("")}</select></label>
       <span class="small">${esc(v.candidate)}${v.member ? ` · member in use: <b>${esc(v.member)}</b>` : ""}${f.half_width ? ` · band: ${fmt(100 * f.coverage)} % conformal interval` : ""}</span></div>${svg}
-    <div class="small muted">history (solid) · forecast from the end of the development data (dashed)${t.t ? " · sealed test values (green)" : " · test values appear once the sealed test is opened"}${t.alarms ? " · red rings: alarms" : ""}</div>
+    <div class="small muted">history (solid) · forecast from the end of the development data (dashed)${t.t ? " · sealed test values (green)" : " · test values appear once the sealed test is opened"}${t.alarms ? " · red rings: alarms" : ""}${t.changes && t.changes.length ? " · orange markers: level shift / drift detected" : ""}</div>
     ${t.mae_by_horizon ? `<div class="grid g2" style="margin-top:10px"><div><b class="small">Test MAE by horizon</b><table class="t"><tbody>${t.mae_by_horizon.map((m, i) => `<tr><td>h+${i + 1}</td><td class="n">${fmt(m, 3)}</td></tr>`).join("")}</tbody></table></div>
       <div><b class="small">Worst series (test MAE)</b><table class="t"><tbody>${worst.map(([s, m]) => `<tr><td><a href="#" data-fcs="${esc(s)}">${esc(s)}</a></td><td class="n">${fmt(m, 3)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
-    ${an ? `<p class="small" style="margin-top:8px"><b>Alarms on the test samples:</b> ${fmt(an.alarms)} of ${fmt(an.test_points)} (${fmt(100 * an.alarm_rate, 1)} %; target false-alarm rate ${fmt(100 * an.target_far, 1)} %, threshold ${fmt(an.threshold, 2)})${an.labelled ? ` · against the labels: precision ${an.precision == null ? "–" : fmt(an.precision, 2)}, recall ${an.recall == null ? "–" : fmt(an.recall, 2)} (${an.true_alarms} caught, ${an.missed} missed, ${an.false_alarms} false)` : ""}</p>` : ""}`;
+    ${an ? `<p class="small" style="margin-top:8px"><b>Alarms on the test samples:</b> ${fmt(an.alarms)} of ${fmt(an.test_points)} (${fmt(100 * an.alarm_rate, 1)} %; target false-alarm rate ${fmt(100 * an.target_far, 1)} %, threshold ${fmt(an.threshold, 2)})${an.change_alarms != null ? ` · <b>change alarms</b>: ${fmt(an.change_alarms)} (target ${fmt(an.change_per_1000)} false per 1,000 samples)` : ""}${an.labelled ? ` · against the labels: precision ${an.precision == null ? "–" : fmt(an.precision, 2)}, recall ${an.recall == null ? "–" : fmt(an.recall, 2)} (${an.true_alarms} caught, ${an.missed} missed, ${an.false_alarms} false)` : ""}</p>` : ""}`;
   $("#fcs").onchange = () => forecastView(jid, $("#fcs").value);
   box.querySelectorAll("[data-fcs]").forEach((a) => { a.onclick = (e) => { e.preventDefault(); forecastView(jid, a.dataset.fcs); }; });
 }
@@ -1746,7 +1747,20 @@ route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
     if ($("#acpkg")) $("#acpkg").onclick = () => busy($("#acpkg"), "Building…", async () => {
       const r = await api(`/api/automl/studies/${jid}/c-package`, { method: "POST" });
       const hc = r.host_check || {};
-      $("#acpkgo").innerHTML = `${esc(r.family)}: ${bytes(r.ram_bytes_per_series)} RAM per series · ${hc.verified ? `<span class="badge b-ok">C matches the engine (max diff ${hc.max_abs_diff})</span>` : `<span class="badge b-warn">${esc(hc.reason || "not verified")}</span>`} · <a class="btn sm" href="${esc(r.download)}">⬇ forecaster .zip</a>`;
+      $("#acpkgo").innerHTML = `${esc(r.family)}: ${bytes(r.ram_bytes_per_series)} RAM per series · ${hc.verified ? `<span class="badge b-ok">C matches the engine (max diff ${hc.max_abs_diff})</span>` : `<span class="badge b-warn">${esc(hc.reason || "not verified")}</span>`} · ${r.approval && r.approval.status === "approved" ? `<a class="btn sm" href="${esc(r.download)}">⬇ forecaster .zip</a>` : `<a class="btn sm" href="#/packages">request download approval (${esc((r.approval || {}).status || "not requested")})</a>`}
+        · <button class="btn sm" data-fcbr="md6605">Run on emulated MD6605</button> <button class="btn sm" data-fcbr="cortex-m7">Run on emulated Cortex-M7</button><div id="acbro" class="small"></div>`;
+      document.querySelectorAll("[data-fcbr]").forEach((b) => { b.onclick = () => busy(b, "Running…", async () => {
+        const run = await api(`/api/automl/studies/${jid}/c-package/board-run`, { json: { target: b.dataset.fcbr } });
+        for (let i = 0; i < 240; i++) {
+          const rr = (await api(`/api/boards/runs?job_id=${jid}`)).find((x) => x.id === run.id);
+          if (rr && ["succeeded", "failed"].includes(rr.status)) {
+            const res = rr.result || {};
+            $("#acbro").innerHTML = `${esc(rr.board_id)}: ${res.outputs_match ? `<span class="badge b-ok">forecast bit-exact with the host C</span>` : `<span class="badge b-bad">${esc(res.error || "forecast differs")}</span>`} · ${fmt(res.cycles)} ${(res.config || {}).counts === "instructions" ? "instructions" : "emulated cycles"} per sample · stack ${bytes(res.stack_painted)}`;
+            return;
+          }
+          await new Promise((ok) => setTimeout(ok, 1000));
+        }
+      }); });
     });
     if ($("#axp")) $("#axp").onclick = () => busy($("#axp"), "…", async () => { $("#axpo").textContent = (await api(`/api/automl/studies/${jid}/explain`)).text; });
     if ($("#ali")) $("#ali").onclick = () => busy($("#ali"), "Checking…", async () => {

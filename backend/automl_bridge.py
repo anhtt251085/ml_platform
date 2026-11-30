@@ -408,7 +408,11 @@ def forecast_view(st, dataset_id: str | None, series: str | None = None, n_hist:
         an = ft.get("anomaly")
         if an:
             test["alarms"] = an["alarm_index_by_series"].get(sel, [])
-            test["anomaly"] = {k: an[k] for k in ("threshold", "target_far", "test_points", "alarms", "alarm_rate")}
+            test["changes"] = (an.get("change_index_by_series") or {}).get(sel, [])
+            test["anomaly"] = {k: an.get(k) for k in ("threshold", "target_far", "test_points", "alarms", "alarm_rate",
+                                                      "change_alarms")}
+            if an.get("cusum"):
+                test["anomaly"]["change_per_1000"] = an["cusum"].get("per_1000")
             if dataset_id:
                 test["anomaly"].update(_alarm_scores(dataset_id, an, H))
         out["test"] = test

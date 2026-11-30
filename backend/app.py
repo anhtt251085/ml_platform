@@ -1698,8 +1698,10 @@ def automl_ensemble_package(jid: str, body: dict | None = None, u: dict = Depend
 @app.post("/api/automl/studies/{jid}/c-package")
 def automl_c_package(jid: str, u: dict = Depends(auth.require("research"))):
     """The frozen on-device forecaster as C (runtime, model header, example, test vectors), verified on the host."""
+    import json as _json
+
     from . import automl_bridge
-    _automl_job(jid, u)
+    j = _automl_job(jid, u)
     st = automl_bridge.open_study(jid)
     if not (st.dir / "selection_manifest.json").exists():
         raise HTTPException(409, "freeze the selection first")
@@ -1707,10 +1709,55 @@ def automl_c_package(jid: str, u: dict = Depends(auth.require("research"))):
         r = st.export("c")
     except Exception as e:                    # noqa: BLE001 - StudyError: not an on-device forecaster
         _bad(e)
+    # the package of record: jobs/<id>/package.zip (approvals, downloads, board runs as for SAI packages)
+    import io
+    import zipfile
+    jd = config.DATA_DIR / "jobs" / jid
+    jd.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(Path(r["path"]).iterdir()):
+            z.write(f, Path("sai_forecaster") / f.name)
+    (jd / "package.zip").write_bytes(buf.getvalue())
+    ds = _ds(j["params"]["dataset_id"], u) if (j.get("params") or {}).get("dataset_id") else {}
+    (jd / "forecaster.json").write_text(_json.dumps({
+        "family": r.get("family"), "ram_bytes_per_series": r.get("ram_bytes_per_series"),
+        "host_check": r.get("host_check"), "c_dir": r["path"], "deployable": bool(ds.get("commercial_use")),
+        "licence": ds.get("licence")}, default=str))
     auth.audit(u, "automl_c_package", jid, {"family": r.get("family")})
     return {k: r[k] for k in ("family", "ram_bytes_per_series", "host_check")} | {
         "files": sorted(p.name for p in Path(r["path"]).iterdir()),
-        "download": f"/api/automl/studies/{jid}/c-package.zip"}
+        "download": f"/api/automl/studies/{jid}/c-package.zip", "approval": approvals.get(jid)}
+
+
+@app.post("/api/automl/studies/{jid}/c-package/board-run")
+def automl_c_package_board_run(jid: str, body: dict | None = None, u: dict = Depends(auth.require("research"))):
+    """The exported forecaster on a farm board: the development series sample by sample, the forecast checked
+    bit-exactly against the same C on the host, cycles per sample and stack measured."""
+    import json as _json
+
+    from . import hil
+    j = _automl_job(jid, u)
+    jd = config.DATA_DIR / "jobs" / jid
+    if not (jd / "forecaster.json").exists():
+        raise HTTPException(409, "build the C forecaster package first")
+    info = _json.loads((jd / "forecaster.json").read_text())
+    target = (body or {}).get("target") or "md6605"
+    if target not in sai_engine.MCU_TARGETS:
+        raise HTTPException(400, f"target must be one of {sai_engine.MCU_TARGETS}")
+    if boards.open_runs(job_id=jid):
+        raise HTTPException(409, "a board run of this study is already queued or running")
+    plan = commercial.check_board_run(u, "emulated")
+    allowed = None if plan["farm"] == "all" else ["emulated", "simulated"]
+    try:
+        exp = hil.forecaster_expected(Path(info["c_dir"]), jd / "fc_host")
+    except hil.HilError as e:
+        raise HTTPException(400, str(e)) from None
+    r = boards.request_run(jid, target, None, {"forecaster": True, "forecaster_dir": info["c_dir"],
+                                               "expected_outputs": exp, "allowed_kinds": allowed,
+                                               "family": info.get("family")}, j.get("org_id"))
+    auth.audit(u, "board_run_requested", r["id"], {"job": jid, "target": target, "forecaster": True})
+    return r
 
 
 @app.get("/api/automl/studies/{jid}/forecasts")
@@ -1728,19 +1775,15 @@ def automl_forecasts(jid: str, series: str | None = None, u: dict = Depends(auth
 
 @app.get("/api/automl/studies/{jid}/c-package.zip")
 def automl_c_package_zip(jid: str, u: dict = Depends(auth.require("research"))):
-    from . import automl_bridge
+    """The forecaster package: like every compiled package, its download needs a manager's approval."""
     _automl_job(jid, u)
-    d = automl_bridge.open_study(jid).dir / "export" / "c"
-    if not (d / "MANIFEST.json").exists():
+    pz = config.DATA_DIR / "jobs" / jid / "package.zip"
+    if not pz.exists():
         raise HTTPException(404, "build the C package first (POST .../c-package)")
-    import io
-    import zipfile
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(d.iterdir()):
-            z.write(f, Path("sai_forecaster") / f.name)
-    return Response(buf.getvalue(), media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{jid}_forecaster.zip"'})
+    _approval_call(approvals.check_download, jid)
+    approvals.count_download(jid)
+    auth.audit(u, "download", jid, {"file": "forecaster package"})
+    return FileResponse(pz, media_type="application/zip", filename=f"{jid}_forecaster.zip")
 
 
 @app.get("/api/automl/studies/{jid}/packages")

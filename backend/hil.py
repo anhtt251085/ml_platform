@@ -224,3 +224,82 @@ def run_emulated(elf: str, port: str, timeout: int = 120) -> dict:
         raise HilError(f"{port}: harness did not finish ({res['status']}); output tail: {stdout[-300:]!r}; "
                        f"qemu: {stderr.strip()[-300:]!r}")
     return res
+
+
+# ---- on-device forecasters ----------------------------------------------------------------------------------------
+FC_HOST = r"""#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include "sai_forecast_model.h"
+#include "test_vectors.h"
+static float out[SAI_FORECAST_HORIZON];
+int main(void) {
+#ifdef SAI_FORECAST_MEMBERS
+    static sai_fc_state_t st[SAI_FORECAST_MEMBERS];
+    static float seasons[SAI_FORECAST_SEASON_FLOATS], scores[SAI_FORECAST_MEMBERS], tmp[SAI_FORECAST_HORIZON];
+    static uint8_t seen[SAI_FORECAST_MEMBERS];
+    sai_fc_bank_t bk;
+    if (sai_fc_bank_init(&bk, SAI_FORECAST_MEMBERS, sai_forecast_bank, st, seasons, scores, seen, SAI_FORECAST_LAM,
+                         SAI_FORECAST_COMBINE)) return 2;
+    for (int i = 0; i < SAI_TV_N; i++) { sai_fc_bank_update(&bk, sai_tv_series[i]);
+                                         sai_fc_bank_forecast(&bk, SAI_FORECAST_HORIZON, out, tmp); }
+#else
+    static float season[SAI_FORECAST_SEASON];
+    sai_fc_state_t st1;
+    if (sai_fc_init(&st1, &sai_forecast_params, season)) return 2;
+    for (int i = 0; i < SAI_TV_N; i++) { sai_fc_update(&st1, sai_tv_series[i]);
+                                         sai_fc_forecast(&st1, SAI_FORECAST_HORIZON, out); }
+#endif
+    unsigned char b[sizeof out];
+    memcpy(b, out, sizeof b);
+    for (unsigned k = 0; k < sizeof b; k++) printf("%d ", (int)(signed char)b[k]);
+    printf("\n");
+    return 0;
+}
+"""
+
+
+def forecaster_expected(c_dir: Path, work: Path) -> list:
+    """The forecast bytes (as int8, the harness's OUT encoding) of the same C built on the host: IEEE float32
+    without FMA (-ffp-contract=off), so the MCU must print the same bytes."""
+    import shutil as _sh
+    cc = _sh.which("cc") or _sh.which("gcc")
+    if not cc:
+        raise HilError("no host C compiler to compute the expected forecast")
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "host_fc.c").write_text(FC_HOST)
+    exe = work / "host_fc"
+    p = subprocess.run([cc, "-O2", "-std=c11", "-ffp-contract=off", "-I", str(c_dir), str(work / "host_fc.c"),
+                        str(c_dir / "sai_forecast.c"), "-o", str(exe)], capture_output=True, text=True)
+    if p.returncode:
+        raise HilError("host forecaster build failed: " + p.stderr[-800:])
+    r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+    if r.returncode:
+        raise HilError("host forecaster run failed")
+    return [[int(v) for v in r.stdout.split()]]
+
+
+def build_forecaster(c_dir: Path, port: str, out: Path) -> dict:
+    """The forecaster harness (harness/sai_fc_hil.c) + the exported C (c_dir: sai_forecast.c/.h,
+    sai_forecast_model.h, test_vectors.h) for one board port."""
+    p = PORTS[port]
+    out.mkdir(parents=True, exist_ok=True)
+    elf = out / f"sai_fc_hil_{port}.elf"
+    cc = cc_for(port)
+    pf = p.get("port_file", port).replace("-", "_")
+    flags = p["flags"] if not p.get("app_flags") else \
+        [f for f in p["flags"] if not f.startswith(("-march", "-mabi"))] + p["app_flags"]
+    srcs = [H / "sai_fc_hil.c", c_dir / "sai_forecast.c", H / "ports" / f"{pf}.c", H / p["startup"]]
+    cmd = [cc, *flags, "-ffp-contract=off", "-I", str(c_dir), "-I", str(H), *map(str, srcs), "-nostartfiles",
+           "--specs=nano.specs", "--specs=nosys.specs", "-Wl,--gc-sections", "-T", str(H / "ld" / f"{pf}.ld"),
+           "-lm", "-lgcc", "-o", str(elf)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if proc.returncode:
+        raise HilError(f"forecaster harness build for {port} failed: {proc.stderr[-1500:]}")
+    size_tool = cc[:-3] + "size" if cc.endswith("gcc") else "size"
+    sz = subprocess.run([size_tool, str(elf)], capture_output=True, text=True)
+    text = data = bss = None
+    m = re.search(r"^\s*(\d+)\s+(\d+)\s+(\d+)", sz.stdout, re.M)
+    if m:
+        text, data, bss = map(int, m.groups())
+    return {"elf": str(elf), "port": port, "text": text, "data": data, "bss": bss}
