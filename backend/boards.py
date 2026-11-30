@@ -273,8 +273,12 @@ def measurements() -> dict:
 def frontend_calibration() -> dict:
     """`target:kind` -> cycles per counted front-end operation (median over runs). Physical measurements win over
     emulated instruction counts (which are a lower bound on cycles)."""
-    with db.conn() as c:
-        rows = [db.row(r) for r in c.execute("SELECT * FROM frontend_calibration")]
+    import sqlite3
+    try:
+        with db.conn() as c:
+            rows = [db.row(r) for r in c.execute("SELECT * FROM frontend_calibration")]
+    except sqlite3.OperationalError:          # no database yet (offline profiling): nothing calibrated
+        return {}
     out = {}
     for key in {(r["target"], r["kind"]) for r in rows}:
         rs = [r for r in rows if (r["target"], r["kind"]) == key]

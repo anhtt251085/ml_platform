@@ -29,8 +29,8 @@ def _shape(fe: dict) -> tuple[int, int]:
         return n_features("rocket", {"kernels": int(fe["kernels"]), "keep": keep}), T
     if fe["type"] == "minirocket":
         if fe.get("params"):
-            return int(fe["params"]["n_features"]), 2 * T
-        return n_features("minirocket", {"features": int(fe.get("n_features") or 840), "keep": keep}), 2 * T
+            return int(fe["params"]["n_features"]), 3 * T
+        return n_features("minirocket", {"features": int(fe.get("n_features") or 840), "keep": keep}), 3 * T
     raise ValueError(f"unknown front end {fe['type']}")
 
 

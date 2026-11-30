@@ -320,7 +320,12 @@ class Study:
             extra.append(Cat("stft_bands", sb, default=sb[0]))
         if fe.get("bands") and view_of(c, self._kind()) == "table" and self._kind() != "tabular":
             extra.append(Cat("bands", sorted(set(fe["bands"])), default=4 if 4 in fe["bands"] else fe["bands"][0]))
-        return Space(list(c.space.params) + extra, c.space.forbidden, c.space.version)
+        params = list(c.space.params) + extra
+        pin = ((self.cfg["search"].get("pin") or {}).get(c.id) or {})
+        if pin:                 # search.pin: fixed values (reproducible re-measurements, user-chosen settings)
+            params = [Cat(p.name, [pin[p.name]], default=pin[p.name], when=p.when) if p.name in pin else p
+                      for p in params]
+        return Space(params, c.space.forbidden, c.space.version)
 
     def _kind(self) -> str:
         return json.loads((self.dir / "data" / "dev.npz.json").read_text())["kind"]

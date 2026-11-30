@@ -76,12 +76,14 @@ def to_counts(X: np.ndarray, q: float) -> np.ndarray:
     return np.clip(np.round(np.asarray(X, np.float64) * q), -32768, 32767).astype(np.int64)
 
 
-def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "float") -> dict:
+def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "float", mix: str = "unit") -> dict:
     """Fit MiniRocket's parameters on training windows [N, C, T]: dilations, per (dilation, kernel) unit a channel
     subset, padding and biases (quantiles of the unit's output on one random training window, at low-discrepancy
     quantile levels). Returns JSON-able tables, the same ones the C front end reads.
     arith "int": the windows become int16 counts (q counts per normalised unit, the peak at 80 % of the range) and
-    the biases integer thresholds on the integer kernel output, so the MCU runs it without floating point."""
+    the biases integer thresholds on the integer kernel output, so the MCU runs it without floating point.
+    mix "dilation": one channel subset per dilation (all 84 kernels of a dilation read the same channels), so the
+    C front end computes the channel sum and the nine-tap sum once per dilation instead of once per unit."""
     q = None
     if arith == "int":
         m = float(np.max(np.abs(X))) if np.size(X) else 0.0
@@ -104,10 +106,16 @@ def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "floa
         i += 1
     units, q_i = [], 0
     for di, (d, nb) in enumerate(zip(dil.tolist(), cnt.tolist())):
+        if mix == "dilation":
+            nc = int(np.clip(2 ** rng.uniform(0, np.log2(min(C, 9) + 1)), 1, C))
+            chs_d = sorted(int(c) for c in rng.choice(C, nc, replace=False))
         for ki, taps in enumerate(TAPS):
             pad = 4 * d if (di + ki) % 2 == 0 else 0
-            nc = int(np.clip(2 ** rng.uniform(0, np.log2(min(C, 9) + 1)), 1, C))
-            chs = sorted(int(c) for c in rng.choice(C, nc, replace=False))
+            if mix == "dilation":
+                chs = chs_d
+            else:
+                nc = int(np.clip(2 ** rng.uniform(0, np.log2(min(C, 9) + 1)), 1, C))
+                chs = sorted(int(c) for c in rng.choice(C, nc, replace=False))
             ex = X[int(rng.integers(N)), chs].sum(0)[None]
             out = _conv9(ex, d, pad, taps)[0]
             qs = [((q_i + j + 1) * PHI) % 1 for j in range(nb)]
@@ -187,7 +195,7 @@ class RocketAdapter:
             raise Unsupported("ROCKET reads windows [N, C, T]")
         if self.family == "minirocket":
             mr = minirocket_fit(X, int(config.get("features", 840)), int(budget.get("seed", 0)),
-                                config.get("arith", "float"))
+                                config.get("arith", "float"), config.get("mix", "unit"))
             self.state = {"minirocket": mr}
             F = minirocket_transform(X, mr)
             ks = None

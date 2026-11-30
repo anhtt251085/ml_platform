@@ -204,6 +204,9 @@ def validate(raw: dict) -> dict:
     s.setdefault("mo_sampler", "tpe")
     if s["mo_sampler"] not in ("tpe", "nsga2"):
         p.append("search.mo_sampler: tpe or nsga2")
+    pin = s.setdefault("pin", {})
+    if not isinstance(pin, dict) or not all(isinstance(v, dict) for v in pin.values()):
+        p.append("search.pin: {candidate id: {parameter: value}}")
     fe = s.setdefault("front_end", {})
     for k in ("window", "decimate", "bands", "stft_nfft", "stft_bands"):
         v = fe.get(k)

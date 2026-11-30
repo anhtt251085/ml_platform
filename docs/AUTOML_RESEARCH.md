@@ -294,6 +294,30 @@ Status (engine 0.4.0): built as follows.
   - The study page draws, per series, the history, the forecast from the end of the development data with its conformal band, and the bank member in use.
   - Once the sealed test is open, it adds the test values, alarms, MAE by horizon and the worst series. Before that, the endpoint never reads the sealed data.
 
+### Round 12 (engine 0.13.0)
+
+- **Shared-sum MiniRocket:**
+  - Units with the same dilation and channels (stored consecutively) share the channel sum and the nine-tap sum. Each kernel then adds only its three weight-2 taps. The summation order is unchanged, so the result is bit-identical to the engine (tested for float and integer).
+  - Univariate data shares automatically: RV32 float 6.22 M to 2.36 M instructions, integer 6.46 M to 2.28 M, Cortex-M7 integer 150 k to 55 k SysTick ticks, about 2.5-2.9x. The cost is one window of work memory (3n floats).
+  - Multivariate: `mix: dilation` (one channel subset per dilation) gives the same ~2.9x, but costs accuracy as the channel count grows (UEA, 3 seeds, per-unit vs per-dilation channels): BasicMotions 1.000 / 1.000, Epilepsy 1.000 / 0.998, ERing 0.977 / 0.963, RacketSports 0.899 / 0.855, NATOPS (24 channels) 0.933 / 0.854. It is a searched option, `unit` by default.
+- **The firmware over the whole test split:**
+  - After packaging, every project runs its own firmware on the emulated MCU over the test split (up to 1,000 windows): raw windows through the C front end when there is one, else the int8 inputs.
+  - Each output is compared with SAI's bit-exact evaluation, and the metric is computed from the device's own outputs. The result is shown on the project page.
+  - In every re-measured scenario, 100 % of outputs were identical.
+- **Re-measured claims** (`tools/remeasure.py`, pinned configurations, docs/REMEASURE.md):
+  - Round 7: the float-input spectrogram model does not fit the MD6605 (confirmed by the pre-screen).
+  - Round 9: the int16 streaming spectrogram fits (808 B front end). The pinned small CNN (width 16, 2 layers) scores 0.925. Round 9's 0.975 came from the search's larger configuration.
+  - **Round 8 corrected:** ROCKET with its dense head scores 0.900, not 1.0 (that was the template CNN).
+  - Round 9: MiniRocket with 6,720 features scores 0.950 (confirmed).
+  - Round 10: MiniRocket pruned to 672 scores 1.000 (confirmed); its front-end flash is now 19.8 KB, up from 17.9 KB, because the C library grew.
+  - Round 12: integer, unit-pruned, per-dilation MiniRocket on Cortex-M7 scores 1.000. Its front end costs 105x the model's count, against 458x for round 10's pruned float version: about 4.4x faster.
+  - Its front end needs ~7 KB of RAM, so no MiniRocket fits the MD6605's 2 KB of application RAM.
+- **Closer to AutoETS:**
+  - `ets_bank` members now come with alpha halved and doubled (default), so the online selection also picks per-series smoothing.
+  - M4 Monthly sealed test, 30 series, MASE: **0.694** (0.734 before; AutoETS with per-series fits 0.691). State is 1.8 KB per series.
+  - Multiplicative-season members (C runtime too) made it worse on M4 (0.755) and are opt-in (`mul`).
+- **`search.pin`:** fixed values per candidate, for reproducible re-measurements and user-chosen settings.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines
