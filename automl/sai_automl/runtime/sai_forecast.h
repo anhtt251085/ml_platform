@@ -38,6 +38,28 @@ void sai_fc_update(sai_fc_state_t *st, float y);
 /* out[0..H): forecasts of the next H samples (the last value until the first season has been seen). */
 void sai_fc_forecast(const sai_fc_state_t *st, int H, float *out);
 
+/* A bank of members (ets_bank): every member runs on the series; each keeps an exponentially weighted mean absolute
+   one-step error (score = lam * score + (1 - lam) * |e|, the first error as is). The forecast comes from the member
+   with the lowest score (combine 0, ties -> the first) or from all, weighted by 1 / score^2 (combine 1). Memory per
+   series: the members' states and seasons, plus one score and one flag each. */
+typedef struct {
+    int n;                          /* members */
+    const sai_fc_params_t *params;  /* [n] */
+    sai_fc_state_t *st;             /* [n], the caller's */
+    float *score;                   /* [n], the caller's */
+    uint8_t *seen;                  /* [n], the caller's */
+    float lam;
+    int combine;                    /* 0 select, 1 weighted */
+} sai_fc_bank_t;
+
+/* seasons: the members' season buffers back to back (sum of params[i].season floats). 0 or -1. */
+int sai_fc_bank_init(sai_fc_bank_t *bk, int n, const sai_fc_params_t *params, sai_fc_state_t *st, float *seasons,
+                     float *score, uint8_t *seen, float lam, int combine);
+void sai_fc_bank_update(sai_fc_bank_t *bk, float y);
+/* out[0..H); tmp: H floats of scratch (weighted combine only, may be 0 for select). Returns the chosen member
+   (select) or -1 (weighted). */
+int sai_fc_bank_forecast(const sai_fc_bank_t *bk, int H, float *out, float *tmp);
+
 #ifdef __cplusplus
 }
 #endif

@@ -227,7 +227,7 @@ def _lag_features(b: Batch) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate(parts, 1).astype(np.float32), sc
 
 
-ONLINE = ("ets_online", "theta_online")
+ONLINE = ("ets_online", "theta_online", "ets_bank")
 
 
 def _longest_histories(b: Batch) -> list:
@@ -250,7 +250,15 @@ class ForecastAdapter:
         f = self.family
         if f in ONLINE:                              # global smoothing parameters, one recursion per series
             from . import online
-            self.model = online.fit(_longest_histories(b), online.params_of(f, config, self.m))
+            hist = _longest_histories(b)
+            if f == "ets_bank":
+                self.model = online.fit_bank(hist, self.m, float(config.get("lam", 0.9)),
+                                             config.get("combine", "select"))
+                if callbacks:
+                    callbacks(step=1, fidelity=1.0)
+                return {"params": 4 * len(self.model["bank"]),
+                        "state_bytes_per_series": online.bank_state_bytes(self.model)}
+            self.model = online.fit(hist, online.params_of(f, config, self.m))
             if callbacks:
                 callbacks(step=1, fidelity=1.0)
             return {"params": 4, "state_bytes_per_series": online.state_bytes(self.model)}
@@ -376,7 +384,11 @@ class ForecastAdapter:
             from . import online
             hist = [np.asarray(h, np.float64) if h is not None and len(h) >= len(y) else np.asarray(y, np.float64)
                     for h, y in zip(b.scale_hist, b.y_ctx)]
-            return (online.run(hist, self.model, self.H)[0] if len(b) else np.zeros((0, self.H))), None
+            if not len(b):
+                return np.zeros((0, self.H)), None
+            if f == "ets_bank":
+                return online.run_bank(hist, self.model, self.H)[0], None
+            return online.run(hist, self.model, self.H)[0], None
         if f in ("naive", "seasonal_naive", "ets", "arima", "theta", "comb", "auto_ets"):
             # local models see each series' whole history (as AutoETS does), not only the model context
             hist = [np.asarray(h, np.float64) if h is not None and len(h) >= len(y) else y

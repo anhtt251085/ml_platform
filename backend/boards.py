@@ -176,6 +176,9 @@ def claim(agent_id: str) -> dict | None:
 
 
 RESULT_KEYS = {"ok": bool, "simulated": bool, "emulated": bool, "outputs": list, "cycles": int, "cycles_min": int,
+               "frontend_cycles": int, "frontend_cycles_min": int, "frontend_cycles_max": int,
+               "frontend_latency_ms": float, "frontend_ratio": float, "frontend_latency_ms_estimate": float,
+               "frontend_ms_lower_bound": float,
                "cycles_max": int, "latency_ms": float, "stack_painted": int, "energy_uj": float, "active_power_mw": float,
                "sleep_power_uw": float, "board": str,
                "n_vectors": int, "firmware": str, "log": list, "error": str, "config": dict}
@@ -276,6 +279,37 @@ def calibration() -> dict:
 
 
 # ------------------------------------------------------------------------------------------------------------------
+def _fe_ratio(res: dict, model_ms: float | None, port: str | None = None, target: str | None = None) -> dict:
+    """Emulated counts are not time. Two labelled readings of them: the front end / model ratio (unit-free) times
+    SAI's model estimate, and, where the port counts instructions (QEMU RV32: mcycle under -icount), a lower bound
+    on the board: instructions / clock (a scalar in-order core retires at most one instruction per cycle)."""
+    from . import hil
+    fe, m = res.get("frontend_cycles"), res.get("cycles")
+    if not fe or not m:
+        return {}
+    r = fe / m
+    out = {"frontend_ratio": round(r, 4),
+           "frontend_latency_ms_estimate": round(r * model_ms, 4) if model_ms else None}
+    clock = sai_engine.TARGETS.get(target or "", {}).get("clock_hz")
+    if port and hil.PORTS.get(port, {}).get("counts") == "instructions" and clock:
+        out["frontend_ms_lower_bound"] = round(fe / clock * 1000, 3)
+    return out
+
+
+def frontend_app_dir(jobdir: Path, dst: Path) -> Path:
+    """The package's example firmware as the front-end harness compiles it: main_example.c, sai_app.h and
+    frontend/ (generated config + the sai_features sources)."""
+    import shutil
+    from . import features
+    (dst / "frontend").mkdir(parents=True, exist_ok=True)
+    for name in ("main_example.c", "sai_app.h"):
+        shutil.copy(jobdir / name, dst / name)
+    shutil.copy(jobdir / "sai_frontend_config.h", dst / "frontend" / "sai_frontend_config.h")
+    for name in ("sai_features.c", "sai_features.h"):
+        shutil.copy(features.SRC / name, dst / "frontend" / name)
+    return dst
+
+
 class EmulatedAgent(threading.Thread):
     """In-process lab of QEMU boards: the real HIL harness firmware, cross-compiled with SAI's target flags and
     linked with the job's SAI build, runs on an emulated Cortex-M7 (MPS2-AN500) and RV32IMAFC (virt). Outputs are
@@ -315,10 +349,16 @@ class EmulatedAgent(threading.Thread):
         req = run["request"]
         port = next(b["port"] for b in self.BOARDS if b["id"] == run["board_id"])
         jobdir = config.DATA_DIR / "jobs" / run["job_id"]
-        vec = np.load(jobdir / "hil_vectors.npz")
         fwdir = jobdir / "hil" / run["id"]
         try:
-            fw = hil.build(Path(req["build_dir"]), port, vec["x"], fwdir)
+            if req.get("frontend"):              # raw windows -> the package's front end -> model, timed apart
+                fv = np.load(jobdir / "hil_fe_vectors.npz")
+                app = frontend_app_dir(jobdir, fwdir / "app")
+                fw = hil.build_frontend(Path(req["build_dir"]), app, port, fv["raw"], bool(fv["int16"]),
+                                        bool(fv["stream"]), fwdir)
+            else:
+                vec = np.load(jobdir / "hil_vectors.npz")
+                fw = hil.build(Path(req["build_dir"]), port, vec["x"], fwdir)
             res = hil.run_emulated(fw["elf"], port)
         finally:
             import shutil
@@ -326,11 +366,18 @@ class EmulatedAgent(threading.Thread):
         complete(run["id"], {
             "ok": True, "emulated": True, "outputs": res["outputs"], "cycles": res["cycles"],
             "cycles_min": res.get("cycles_min"), "cycles_max": res.get("cycles_max"), "latency_ms": None,
+            "frontend_cycles": res.get("frontend_cycles"), "frontend_cycles_min": res.get("frontend_cycles_min"),
+            "frontend_cycles_max": res.get("frontend_cycles_max"),
+            # emulated counts are not time, but front end / model within one run is unit-free: scaled by SAI's
+            # model latency estimate it gives the front end's time on this ISA (labelled an estimate)
+            **(_fe_ratio(res, req.get("estimated_ms"), port, run["target"]) if req.get("frontend") else {}),
             "stack_painted": res["stack_painted"], "board": run["board_id"], "n_vectors": len(res["outputs"]),
             "config": res.get("config") or {},
-            "firmware": f"sai-hil-harness 1 ({port}, text {fw['text']} B, bss {fw['bss']} B)",
+            "firmware": f"sai-{'fe-' if req.get('frontend') else ''}hil-harness 1 ({port}, text {fw['text']} B, "
+                        f"bss {fw['bss']} B)",
             "log": [f"built {Path(fw['elf']).name}", f"qemu {port}: DONE {res['status']}",
-                    "cycles: QEMU -icount instruction clock (emulated, not latency evidence)"]})
+                    "cycles: QEMU -icount instruction clock (emulated, not latency evidence)"]
+            + (["front end + model on raw windows; CYCFE = front end, CYC = model"] if req.get("frontend") else [])})
 
 
 class SimulatedAgent(threading.Thread):

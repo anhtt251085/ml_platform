@@ -224,8 +224,15 @@ class Agent:
             if sum(i.file_size for i in zf.infolist()) > 512 * 1024 * 1024:
                 raise hil.HilError("package too large")
             zf.extractall(work)                   # extractall strips absolute paths and '..' components
-            vec = np.array(json.loads((work / "sai_package" / "hil_vectors.json").read_text()), np.int8)
-            fw = hil.build(work / "sai_package", drv.cfg["port"], vec, work / "fw")
+            req = run.get("request") or {}
+            if req.get("frontend"):               # raw windows -> the package's own front end -> model
+                fv = json.loads((work / "sai_package" / "hil_fe_vectors.json").read_text())
+                raw = np.array(fv["raw"], np.int16 if fv["int16"] else np.float32)
+                fw = hil.build_frontend(work / "sai_package", work / "sai_package" / "app", drv.cfg["port"], raw,
+                                        bool(fv["int16"]), bool(fv["stream"]), work / "fw")
+            else:
+                vec = np.array(json.loads((work / "sai_package" / "hil_vectors.json").read_text()), np.int8)
+                fw = hil.build(work / "sai_package", drv.cfg["port"], vec, work / "fw")
             try:
                 res = drv.run(fw["elf"])
             except hil.HilError:
@@ -239,6 +246,9 @@ class Agent:
             self._post_result(rid, {
                 "ok": True, "emulated": drv.emulated, "outputs": res["outputs"], "cycles": res["cycles"],
                 "latency_ms": None if drv.emulated or not clock else round(res["cycles"] / clock * 1000, 4),
+                "frontend_cycles": res.get("frontend_cycles"),
+                "frontend_latency_ms": None if drv.emulated or not clock or not res.get("frontend_cycles")
+                else round(res["frontend_cycles"] / clock * 1000, 4),
                 "stack_painted": res["stack_painted"], "board": board, "n_vectors": len(res["outputs"]),
                 "config": res.get("config", {}),
                 "firmware": f"sai-hil-harness 1 ({drv.cfg['port']}, text {fw['text']} B)",

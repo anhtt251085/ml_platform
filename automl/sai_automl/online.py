@@ -147,3 +147,57 @@ def fit(series: list, p0: dict, max_iter: int = 200) -> dict:
 def state_bytes(p: dict) -> int:
     """Device RAM per series: the C state struct plus the season buffer (float32)."""
     return 48 + 4 * p["season"]
+
+
+# ---- a bank of online models with per-series online selection (ets_bank) -----------------------------------------
+# Each device series runs every member of a small bank (ETS forms with and without season, Theta), each with
+# global parameters. Per member it keeps an exponentially weighted mean absolute one-step error,
+#     score = |e|  (first error),  score = lam * score + (1 - lam) * |e|  (afterwards),
+# and forecasts with the member of lowest score ("select"; ties -> the first) or with weights 1 / score^2
+# ("weighted"). This is online model choice per series: what AutoETS does with AIC over a whole history, with
+# constant memory (sum of the members' states + one score each) and no refit on the device.
+
+def bank_members(season: int | None) -> list[dict]:
+    m = int(season) if season and int(season) > 1 else 1
+    forms = [("ets", "damped", m), ("ets", "add", m), ("ets", "none", m)]
+    if m > 1:
+        forms += [("ets", "damped", 1), ("ets", "none", 1)]
+    forms += [("theta", "none", m)] + ([("theta", "none", 1)] if m > 1 else [])
+    return [{"kind": k, "trend": tr, "season": s, "alpha": 0.3, "beta": 0.05, "gamma": 0.1 if s > 1 else 0.0,
+             "phi": 0.95 if tr == "damped" else 1.0} for k, tr, s in forms]
+
+
+def fit_bank(series: list, season: int | None, lam: float, combine: str, max_iter: int = 120) -> dict:
+    return {"bank": [fit(series, p0, max_iter) for p0 in bank_members(season)], "lam": float(lam),
+            "combine": combine}
+
+
+def run_bank(series: list, model: dict, H: int) -> tuple[np.ndarray, np.ndarray]:
+    """-> (forecasts [S, H], chosen member per series [S] (select) or -1 (weighted))."""
+    F, E = [], []
+    for p in model["bank"]:
+        f, e, _ = run(series, p, H)
+        F.append(f)
+        E.append(e)
+    F, E = np.stack(F), np.stack(E)                  # [K, S, H], [K, S, T]
+    K, S, T = E.shape
+    lam = model["lam"]
+    sc, init = np.zeros((K, S)), np.zeros((K, S), bool)
+    for t in range(T):
+        e = np.abs(E[:, :, t])
+        ok = np.isfinite(e)
+        e = np.nan_to_num(e)
+        sc = np.where(ok, np.where(init, lam * sc + (1 - lam) * e, e), sc)
+        init |= ok
+    big = np.where(init, sc, np.inf)
+    if model["combine"] == "weighted":
+        w = np.where(init, 1.0 / np.maximum(sc, 1e-12) ** 2, 0.0)
+        tot = w.sum(0)
+        w = np.where(tot > 0, w / np.where(tot > 0, tot, 1.0), np.eye(K)[0][:, None])
+        return (w[:, :, None] * F).sum(0), np.full(S, -1)
+    best = np.where(np.isfinite(big).any(0), big.argmin(0), 0)
+    return F[best, np.arange(S)], best
+
+
+def bank_state_bytes(model: dict) -> int:
+    return sum(state_bytes(p) + 8 for p in model["bank"])

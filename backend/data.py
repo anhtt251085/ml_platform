@@ -103,6 +103,14 @@ def load(did: str):
         return z["X"], z["y"], [str(s) for s in z["labels"]], json.loads((d / "meta.json").read_text())
 
 
+def load_meta(did: str) -> dict:
+    """meta.json of any dataset (windows or time series)."""
+    f = config.DATA_DIR / "datasets" / did / "meta.json"
+    if not f.exists():
+        raise DataError(f"dataset {did} not found")
+    return json.loads(f.read_text())
+
+
 def load_groups(did: str) -> np.ndarray | None:
     with np.load(config.DATA_DIR / "datasets" / did / "data.npz", allow_pickle=False) as z:
         return z["groups"] if "groups" in z else None
@@ -479,3 +487,123 @@ def ingest_url(url: str, template: dict, **kw) -> dict:
     raw = safe_fetch(url, config.MAX_UPLOAD_BYTES)
     name = url.rstrip("/").rsplit("/", 1)[-1].split("?")[0] or "download.csv"
     return ingest_bytes(raw, name, template, **kw)
+
+
+# ---- time series for forecasting -------------------------------------------------------------------------------
+# A forecasting dataset is long format: one row per (series, time) with a numeric value. It is stored as
+# series.npz (series id, time, value) with meta kind "series"; it never becomes windows (the AutoML engine builds
+# rolling-origin backtests from it, and the sealed test is the last horizon of every series).
+SERIES_COLS = ("series", "id", "entity", "unique_id", "item", "sensor", "machine")
+VALUE_COLS = ("value", "y", "target", "reading", "load", "demand")
+MAX_SERIES_POINTS = 5_000_000
+
+
+def _parse_time(vals: list[str]) -> np.ndarray:
+    try:
+        return np.array([float(v) for v in vals])
+    except ValueError:
+        pass
+    from datetime import datetime
+    out = []
+    for v in vals:
+        try:
+            out.append(datetime.fromisoformat(v.strip().replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            raise DataError(f"time value {v!r} is neither a number nor an ISO date") from None
+    return np.array(out)
+
+
+def save_series(series: np.ndarray, t: np.ndarray, y: np.ndarray, meta: dict) -> dict:
+    series = np.asarray([str(s) for s in series])
+    t, y = np.asarray(t, np.float64), np.asarray(y, np.float64)
+    if not (len(series) == len(t) == len(y)) or len(y) == 0:
+        raise DataError("series, time and value columns must have the same, non-zero length")
+    if len(y) > MAX_SERIES_POINTS:
+        raise DataError(f"{len(y):,} points: at most {MAX_SERIES_POINTS:,} per dataset")
+    if not np.isfinite(y).all() or not np.isfinite(t).all():
+        raise DataError("some values or times are missing / not finite: fill or drop those rows")
+    order = np.lexsort((t, series))
+    series, t, y = series[order], t[order], y[order]
+    ids, counts = np.unique(series, return_counts=True)
+    dup = sum(int((np.diff(t[series == s]) == 0).any()) for s in ids)
+    if dup:
+        raise DataError(f"{dup} series have repeated time stamps: one value per (series, time)")
+    if counts.min() < 8:
+        raise DataError(f"series {ids[counts.argmin()]!r} has only {counts.min()} points: at least 8 per series")
+    lic = meta.get("licence") or ("synthetic" if meta.get("synthetic") else "unknown")
+    if lic not in LICENCES:
+        raise DataError(f"licence must be one of {', '.join(LICENCES)}")
+    did = "ds_" + uuid.uuid4().hex[:10]
+    d = config.DATA_DIR / "datasets" / did
+    d.mkdir(parents=True)
+    np.savez_compressed(d / "series.npz", series=series, t=t, y=y)
+    steps = [float(np.median(np.diff(t[series == s]))) for s in ids[:50]]
+    meta = {**meta, "id": did, "kind": "series", "task": "forecasting", "licence": lic,
+            "commercial_use": LICENCES[lic]["commercial"], "n": int(len(y)), "n_series": int(len(ids)),
+            "min_length": int(counts.min()), "max_length": int(counts.max()), "median_step": float(np.median(steps)),
+            "shape": None, "labels": [], "warnings": meta.get("warnings", [])}
+    (d / "meta.json").write_text(json.dumps(meta, indent=1))
+    return meta
+
+
+def load_series(did: str) -> tuple[dict, dict]:
+    d = config.DATA_DIR / "datasets" / did
+    if not (d / "series.npz").exists():
+        raise DataError(f"dataset {did} is not a time-series dataset")
+    with np.load(d / "series.npz", allow_pickle=False) as z:
+        cols = {"series": z["series"].astype(object), "t": z["t"], "y": z["y"]}
+    return cols, json.loads((d / "meta.json").read_text())
+
+
+def from_series_csv(raw: bytes, name: str, licence: str = "unknown", series_col: str | None = None,
+                    time_col: str | None = None, value_col: str | None = None) -> dict:
+    """Long-format CSV (one row per series and time) -> a forecasting dataset. Columns are named explicitly or
+    guessed: series id (optional: one series), time (number or ISO date), value."""
+    text = raw.decode("utf-8-sig", "replace")
+    rows = list(csv.reader(io.StringIO(text)))
+    if len(rows) < 9:
+        raise DataError("the CSV needs a header and at least 8 rows")
+    head = [h.strip() for h in rows[0]]
+    low = [h.lower() for h in head]
+
+    def pick(given, names, what, required=True):
+        if given:
+            if given not in head:
+                raise DataError(f"no column {given!r} ({what}); columns: {', '.join(head)}")
+            return head.index(given)
+        for nm in names:
+            if nm in low:
+                return low.index(nm)
+        if required:
+            raise DataError(f"cannot tell which column is the {what}; name it (columns: {', '.join(head)})")
+        return None
+    si = pick(series_col, SERIES_COLS, "series id", required=False)
+    ti = pick(time_col, TIME, "time")
+    vi = pick(value_col, VALUE_COLS, "value")
+    body = [r for r in rows[1:] if r and any(c.strip() for c in r)]
+    try:
+        y = np.array([float(r[vi]) for r in body])
+    except (ValueError, IndexError):
+        raise DataError(f"column {head[vi]!r} must be numeric on every row") from None
+    t = _parse_time([r[ti] for r in body])
+    s = np.array([r[si].strip() for r in body] if si is not None else ["s0"] * len(body))
+    return save_series(s, t, y, {"name": name, "source": "upload (time series)", "licence": licence,
+                                  "columns": {"series": head[si] if si is not None else None, "time": head[ti],
+                                              "value": head[vi]}})
+
+
+def series_demo(n_series: int = 12, length: int = 144, season: int = 12, seed: int = 7) -> dict:
+    """Synthetic monthly-like series: level, trend, season and noise differing per series (some with no season)."""
+    rng = np.random.default_rng(seed)
+    s, t, y = [], [], []
+    for k in range(n_series):
+        lvl, tr = rng.uniform(50, 500), rng.uniform(-0.3, 1.0)
+        amp = rng.uniform(0, 0.25) * lvl if k % 3 else 0.0
+        e = rng.normal(0, 0.03 * lvl, length)
+        v = lvl + tr * np.arange(length) + amp * np.sin(2 * np.pi * (np.arange(length) + k) / season) + e
+        s += [f"s{k:02d}"] * length
+        t += list(range(length))
+        y += v.tolist()
+    return save_series(np.array(s), np.array(t, float), np.array(y), {
+        "name": f"Synthetic demo - {n_series} seasonal series", "source": "synthetic", "synthetic": True,
+        "season_hint": season})
