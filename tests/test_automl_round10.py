@@ -227,5 +227,5 @@ def test_forecasting_study_in_the_platform_exports_the_c_forecaster():
         assert "sai_forecast_model.h" in pk["files"] and pk["ram_bytes_per_series"] == 96
         if shutil.which("cc"):
             assert pk["host_check"]["verified"], pk
-        z = c.get(pk["download"])
-        assert z.status_code == 200 and z.content[:2] == b"PK"
+        z = c.get(pk["download"])                 # round 13: like every compiled package, approval first
+        assert z.status_code == 403 and "approval" in z.json()["detail"]

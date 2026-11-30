@@ -1345,8 +1345,7 @@ def _example_main_frontend(pre: dict, tpl: dict, fe: dict) -> str:
 #include "frontend/sai_frontend_config.h"
 
 static uint8_t workspace[SAI_MODEL_WORKSPACE_BYTES + 1] __attribute__((aligned(SAI_MODEL_WORKSPACE_ALIGNMENT)));
-static float work[SAI_FRONTEND_WORK_FLOATS];
-{'' if i16 else 'static float feat[SAI_MODEL_INPUT0_BYTES];' + chr(10)}static int8_t input[SAI_MODEL_INPUT0_BYTES];
+{'' if mr_stream else 'static float work[SAI_FRONTEND_WORK_FLOATS];' + chr(10)}{'' if i16 else 'static float feat[SAI_MODEL_INPUT0_BYTES];' + chr(10)}static int8_t input[SAI_MODEL_INPUT0_BYTES];
 static int8_t output[SAI_MODEL_OUTPUT0_BYTES];
 static sai_model_t model;
 {'static sai_feat_q8_t q8[SAI_APP_CHANNELS];' + chr(10) if i16 else ''}"""
