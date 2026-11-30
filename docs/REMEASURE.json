@@ -669,7 +669,7 @@
    "ram": 16,
    "flash": 1536
   },
-  "job": "job_283a50bcb8",
+  "job": "job_7818688b9f",
   "board_run": {
    "outputs_match": true,
    "frontend_cycles": 3047850,
@@ -680,6 +680,6 @@
    "board": "QEMU-RV32-01",
    "error": null
   },
-  "seconds": 44
+  "seconds": 52
  }
 ]

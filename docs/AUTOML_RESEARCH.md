@@ -318,6 +318,22 @@ Status (engine 0.4.0): built as follows.
   - Multiplicative-season members (C runtime too) made it worse on M4 (0.755) and are opt-in (`mul`).
 - **`search.pin`:** fixed values per candidate, for reproducible re-measurements and user-chosen settings.
 
+### Round 13 (engine 0.14.0)
+
+- **Streaming integer MiniRocket fits the MD6605:**
+  - The C front end now consumes one sample at a time into a ring of `8 x max dilation + 1` int16 samples per channel, updates the per-unit counts as soon as a kernel's taps are available, and flushes the padded positions at the window end. It is bit-identical to the batch front end (tested for 1-3 channels, with and without a dilation cap).
+  - `max_dilation` is a searched option (0 = no cap, 16, 8, 4); capping the reach is what makes the ring small.
+  - The pre-screen and the engine's cost model both count the ring and the counts, so a streaming MiniRocket is known to fit before any training.
+  - Bearing data, 3 channels, 336 features (5 % of 6,720), max dilation 8: accuracy **1.000**; the firmware on the emulated MD6605 gives 100 % identical outputs on 40 test windows; front end **1,398 B RAM**, 12.3 KB flash; it costs 275x the model's instruction count (>= 45.7 ms per window at the board clock).
+- **Change detection (CUSUM)** on the forecaster bank's one-step residuals:
+  - The threshold `h` is calibrated on the development series for a target false-alarm rate (`calibration.change_per_1000`, default 1 per 1,000 samples); the C runtime (`sai_fc_cusum_*`) gives the engine's alarms exactly and restarts after each alarm.
+  - Synthetic seasonal series: 5 of 5 level shifts and drifts caught within 0-1 samples, no false alarm on unchanged series.
+  - The forecast view marks change points; the exported step function reports spike (bit 0) and change (bit 1).
+- **Forecasters on boards, behind approvals:**
+  - The exported C forecaster is now a package of record (`jobs/<id>/package.zip`): its download needs a manager's approval like every compiled package.
+  - It runs on the (emulated) board farm: MD6605 bit-exact, ~3.6 k instructions per sample, 87 B stack; Cortex-M7 bit-exact, 100 SysTick ticks per sample.
+- **Codebase split** (no behaviour change): `backend/app.py` into `backend/web.py` + `backend/api/<domain>.py` (route table verified identical), firmware generation into `backend/firmware.py`, the release half of a study into `sai_automl/study_release.py`.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines
