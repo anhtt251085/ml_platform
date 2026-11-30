@@ -81,8 +81,10 @@ def run(name: str, sc: dict, c) -> dict:
     jid = j.json()["id"]
     fz = c.post(f"/api/automl/studies/{jid}/freeze", json={})
     if fz.status_code != 200:                 # e.g. nothing fits the board: that is the result
-        lb = (c.get(f"/api/automl/studies/{jid}").json().get("leaderboard") or [{}])[0]
-        return {"not_frozen": fz.json().get("detail"), "violations": lb.get("violations"),
+        info = c.get(f"/api/automl/studies/{jid}").json()
+        lb = (info.get("leaderboard") or [{}])[0]
+        reasons = [t["reason"] for t in info.get("trials") or [] if t.get("reason")]
+        return {"not_frozen": fz.json().get("detail"), "violations": lb.get("violations") or reasons[:2],
                 "resources": (lb.get("resources") or {}).get(sc["target"])}
     man = fz.json()
     pr = c.post(f"/api/automl/studies/{jid}/project", json={"targets": [sc["target"]], "input": sc["input"]})
@@ -125,9 +127,9 @@ def table(rows: list) -> str:
         if r.get("not_frozen"):
             fr = (r.get("resources") or {}).get("frontend") or {}
             why = "; ".join(r.get("violations") or []) or r["not_frozen"]
-            lines.append(f"| {r['title']} | {r['target']} | no model selected: {why[:160]} | - | "
-                         f"{fr.get('ram_bytes', 0):,} B / {fr.get('flash_bytes', 0):,} B "
-                         f"{'(' + '; '.join(fr['violations']) + ')' if fr.get('violations') else ''} | - |")
+            fes = (f"{fr.get('ram_bytes', 0):,} B / {fr.get('flash_bytes', 0):,} B "
+                   f"{'(' + '; '.join(fr['violations']) + ')' if fr.get('violations') else ''}") if fr else "-"
+            lines.append(f"| {r['title']} | {r['target']} | no model selected: {why[:160]} | - | {fes} | - |")
             continue
         dv = r.get("device") or {}
         dev = (f"{dv['metric']['headline']} {f(dv['metric']['value'])}, {dv['n']} windows, "
