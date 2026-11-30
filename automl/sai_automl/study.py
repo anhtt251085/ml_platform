@@ -1359,6 +1359,13 @@ class Study:
             shutil.rmtree(fdir)
         meta = ad.save(fdir / "model")
         (fdir / "pipeline.json").write_text(json.dumps({"view": "series", "state": {}}))
+        anomaly = None
+        if cand.id == "ets_bank":                 # alarms from the one-step error, threshold on development data
+            from . import online
+            hist = [ds.target[r].astype(np.float64) for r in forecasting.series_index(ds).values()]
+            anomaly = online.alarm_threshold(online.bank_anomaly_scores(hist, ad.model),
+                                             float(self.cfg["calibration"].get("anomaly_far", 0.01)))
+            anomaly["score"] = "|y - one-step forecast of the best member| / its running mean absolute error"
         f = self.dir / "trials" / str(t["id"]) / "predictions_dev.json"
         cal = None
         if f.exists():
@@ -1369,7 +1376,10 @@ class Study:
                "config_hash": C.digest(pick["config"]), "seeds": pick["seeds"], "primary_metric": self.primary,
                "dev_primary": pick["primary"], "dev_primary_std": pick["primary_std"], "metric_basis": "float",
                "refit": {"fit_on": "all development history (sliding windows)", "seed": seed}, "fit": info,
-               "model_sha256": meta.get("sha256"), "calibration": cal, "threshold_policy": None, "ensemble": None,
+               "model_sha256": meta.get("sha256"), "calibration": cal, "anomaly": anomaly,
+               "threshold_policy": ("anomaly alarm: score > conformal threshold at false-alarm rate "
+                                    f"{anomaly['far']}") if anomaly and anomaly.get("threshold") else None,
+               "ensemble": None,
                "deploy": self._deploy(cand.id), "pick_rule": self.cfg["selection"].get("pick"),
                "objectives": self.objectives, "forecast": forecasting.settings(self.cfg),
                "dataset_sha256": json.loads((self.dir / "dataset_manifest.json").read_text())["source"]["sha256"],
@@ -1494,12 +1504,13 @@ class Study:
         if self.cfg["task"] == "forecasting":
             from . import forecasting
             ev = forecasting.evaluate(load_subset(self.dir / "data" / "dev.npz"), ds, self.cfg, ad, man["config"],
-                                      man.get("calibration"))
+                                      man.get("calibration"), man.get("anomaly"))
             prim = M.value(ev["metrics"], self.primary)
             res = {"opened_at": time.time(), "selection": man["trial"], "candidate": man["candidate"], "n": ev["n"],
                    "metrics": ev["metrics"], "primary": prim, "metric_basis": "float", "dev_primary": man["dev_primary"],
                    "generalization_gap": (prim - man["dev_primary"]) if prim is not None else None,
-                   "per_group": ev["per_group"], "worst_group": None, "bootstrap_by_group": None}
+                   "per_group": ev["per_group"], "worst_group": None, "bootstrap_by_group": None,
+                   "anomaly": ev.get("anomaly")}
             out.write_text(json.dumps(res, indent=1, default=float))
             (self.dir / "predictions_test.json").write_text(json.dumps({"id": ev["ids"], "pred": ev["pred"]}, default=float))
             self.write_report(res)

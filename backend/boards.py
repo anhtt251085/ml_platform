@@ -238,6 +238,15 @@ def complete(rid: str, result: dict, agent_id: str | None = None):
         if status == "succeeded" and real and result.get("cycles") and req.get("macs"):
             c.execute("INSERT INTO calibration VALUES (?,?,?,?,?,?)",
                       (run["target"], req.get("objective"), int(req["macs"]), int(result["cycles"]), rid, db.now()))
+        fe_est = req.get("frontend_estimate") or {}
+        counts_instr = (result.get("config") or {}).get("counts") == "instructions"
+        if status == "succeeded" and result.get("frontend_cycles") and fe_est.get("ops") and fe_est.get("kind") \
+                and not result.get("simulated") and (real or counts_instr):
+            # front-end time per counted operation: measured cycles (physical board at the reference clock) or
+            # emulated instructions (a lower bound on cycles for a scalar core)
+            c.execute("INSERT INTO frontend_calibration VALUES (?,?,?,?,?,?,?)",
+                      (run["target"], fe_est["kind"], int(fe_est["ops"]), int(result["frontend_cycles"]),
+                       "measured" if real else "emulated_instructions", rid, db.now()))
         if status == "succeeded" and real and result.get("cycles") and req.get("plan_digest"):
             c.execute("INSERT INTO measurements VALUES (?,?,?,?,?,?,?)",
                       (run["target"], req["plan_digest"], int(result["cycles"]), result.get("stack_painted"),
@@ -259,6 +268,21 @@ def measurements() -> dict:
         e["board"] = r["board"]
     return {k: {"cycles": float(np.median(v["samples"])), "runs": len(v["samples"]), "board": v["board"],
                 "stack_painted": max(v["stack"]) if v["stack"] else None} for k, v in out.items()}
+
+
+def frontend_calibration() -> dict:
+    """`target:kind` -> cycles per counted front-end operation (median over runs). Physical measurements win over
+    emulated instruction counts (which are a lower bound on cycles)."""
+    with db.conn() as c:
+        rows = [db.row(r) for r in c.execute("SELECT * FROM frontend_calibration")]
+    out = {}
+    for key in {(r["target"], r["kind"]) for r in rows}:
+        rs = [r for r in rows if (r["target"], r["kind"]) == key]
+        real = [r for r in rs if r["evidence"] == "measured"]
+        use = real or rs
+        out[f"{key[0]}:{key[1]}"] = {"cycles_per_op": float(np.median([r["cycles"] / max(r["ops"], 1) for r in use])),
+                                     "runs": len(use), "evidence": "measured" if real else "emulated_instructions"}
+    return out
 
 
 def calibration() -> dict:
@@ -372,7 +396,8 @@ class EmulatedAgent(threading.Thread):
             # model latency estimate it gives the front end's time on this ISA (labelled an estimate)
             **(_fe_ratio(res, req.get("estimated_ms"), port, run["target"]) if req.get("frontend") else {}),
             "stack_painted": res["stack_painted"], "board": run["board_id"], "n_vectors": len(res["outputs"]),
-            "config": res.get("config") or {},
+            "config": {**(res.get("config") or {}),
+                       **({"counts": hil.PORTS[port]["counts"]} if hil.PORTS[port].get("counts") else {})},
             "firmware": f"sai-{'fe-' if req.get('frontend') else ''}hil-harness 1 ({port}, text {fw['text']} B, "
                         f"bss {fw['bss']} B)",
             "log": [f"built {Path(fw['elf']).name}", f"qemu {port}: DONE {res['status']}",

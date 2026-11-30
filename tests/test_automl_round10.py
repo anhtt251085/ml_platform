@@ -191,7 +191,9 @@ def test_series_csv_upload_guesses_columns_and_parses_dates():
                                             for d in range(20)]
     meta = data.from_series_csv("\n".join(rows).encode(), "plant.csv", "proprietary")
     assert meta["kind"] == "series" and meta["n_series"] == 2 and meta["median_step"] == 86400.0
-    assert meta["columns"] == {"series": "sensor", "time": "timestamp", "value": "reading"}
+    assert {k: meta["columns"][k] for k in ("series", "time", "value")} == {
+        "series": "sensor", "time": "timestamp", "value": "reading"}
+    assert meta["columns"]["anomaly"] is None and meta["anomaly_labels"] is None      # no label column here
     cols, _ = data.load_series(meta["id"])
     assert len(cols["y"]) == 40
     with pytest.raises(data.DataError, match="repeated time"):

@@ -127,6 +127,17 @@ sai_feat_status_t sai_minirocket_i16(const int16_t *x, const float *a, const flo
                                      const uint8_t *chans, const float *feat_a, const float *feat_b, float *work,
                                      float *out, int8_t *outq, const sai_feat_q8_t *q);
 
+/* Integer MiniRocket (no floating point until the per-feature scaling of the output): each int16 sample is
+   normalised per channel in Q15, v = (x * qa[c] + qb[c]) >> 15 (saturated to int16), the unit's channels are summed
+   in int32, the kernel is 3 * (three taps) - (all nine) in int32, and each feature counts the positions above its
+   integer threshold. The engine fits the thresholds on the same integers, so host and MCU agree exactly.
+   work: SAI_MINIROCKET_Q15_WORK_BYTES(channels, n) bytes, 4-byte aligned. */
+#define SAI_MINIROCKET_Q15_WORK_BYTES(channels, n) (8 * (n) + 2 * (channels) * (n))
+sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const int32_t *qb, int channels, int n,
+                                     int n_units, const sai_minirocket_unit_t *units, const int32_t *thresholds,
+                                     const uint8_t *chans, const float *feat_a, const float *feat_b, void *work,
+                                     float *out, int8_t *outq, const sai_feat_q8_t *q);
+
 typedef struct {
     int sample_rate;   /* Hz */
     int frame;         /* samples per frame (<= n_fft) */

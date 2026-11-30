@@ -129,6 +129,11 @@ MIGRATIONS: list[str] = [
     CREATE TABLE partner_boards (id TEXT PRIMARY KEY, partner TEXT, board TEXT, vendor TEXT, mcu TEXT, core TEXT,
                                  target TEXT, status TEXT, url TEXT, notes TEXT, created REAL);
     """,
+    # 12: front-end timing from board runs (cycles per counted operation, per target and front-end kind)
+    """
+    CREATE TABLE frontend_calibration (target TEXT, kind TEXT, ops INTEGER, cycles INTEGER, evidence TEXT,
+                                       run_id TEXT, created REAL);
+    """,
 ]
 
 

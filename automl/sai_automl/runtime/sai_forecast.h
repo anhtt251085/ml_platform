@@ -60,6 +60,11 @@ void sai_fc_bank_update(sai_fc_bank_t *bk, float y);
    (select) or -1 (weighted). */
 int sai_fc_bank_forecast(const sai_fc_bank_t *bk, int H, float *out, float *tmp);
 
+/* Anomaly score of a new sample y, then the update: |y - one-step forecast of the best member| / that member's
+   running mean absolute error (scale-free). Returns -1 while no member has a running error yet. Alarm when the
+   score exceeds the model's threshold (SAI_FORECAST_ALARM_THRESHOLD). Same as sai_fc_bank_update otherwise. */
+float sai_fc_bank_anomaly(sai_fc_bank_t *bk, float y);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1678,6 +1678,42 @@ function testCard(t, prim) {
     ${t.robustness ? robCard(t.robustness, prim) : ""}
     ${t.intervals ? `<div class="small">Interval coverage (target ${pct(t.intervals.target_coverage)}): static ${pct(t.intervals.static_coverage)}, adaptive ${pct(t.intervals.adaptive_coverage)}</div>` : ""}</div>`;
 }
+/* Forecast view of a frozen forecasting study: history, forecast with its conformal band, the test (once open) and
+   alarms, plus per-horizon and per-series errors. Plain SVG, colours from the theme variables. */
+async function forecastView(jid, series) {
+  const box = $("#fcv");
+  if (!box) return;
+  let v;
+  try { v = await api(`/api/automl/studies/${jid}/forecasts${series ? `?series=${encodeURIComponent(series)}` : ""}`); }
+  catch (e) { box.textContent = String(e.message || e); return; }
+  const h = v.history, f = v.forecast, t = v.test || {};
+  const W = 720, Hh = 240, P = 36;
+  const xs = [...h.t, ...f.t, ...(t.t || [])], lo = (f.half_width || []).map((w, i) => f.y[i] - w), hi = (f.half_width || []).map((w, i) => f.y[i] + w);
+  const ys = [...h.y, ...f.y, ...lo, ...hi, ...(t.y || [])];
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const X = (x) => P + (x - x0) / Math.max(x1 - x0, 1e-9) * (W - 2 * P), Y = (y) => Hh - P + (y0 - y) / Math.max(y1 - y0, 1e-9) * (Hh - 2 * P);
+  const line = (tt, yy) => tt.map((x, i) => `${i ? "L" : "M"}${X(x).toFixed(1)},${Y(yy[i]).toFixed(1)}`).join("");
+  const band = f.half_width ? `<path d="${line(f.t, hi)}${f.t.slice().reverse().map((x, i) => `L${X(x).toFixed(1)},${Y(lo[lo.length - 1 - i]).toFixed(1)}`).join("")}Z" fill="var(--accent)" opacity="0.15"/>` : "";
+  const alarms = (t.alarms || []).filter((i) => t.t && i < t.t.length).map((i) => `<circle cx="${X(t.t[i])}" cy="${Y(t.y[i])}" r="6" fill="none" stroke="var(--bad)" stroke-width="2"><title>alarm</title></circle>`).join("");
+  const svg = `<svg viewBox="0 0 ${W} ${Hh}" style="width:100%;max-width:${W}px;height:auto" role="img" aria-label="forecast of series ${esc(v.selected)}">
+    <line x1="${P}" y1="${Hh - P}" x2="${W - P}" y2="${Hh - P}" stroke="var(--line)"/>
+    <text x="${P}" y="${P - 10}" font-size="11" fill="var(--muted)">${fmt(y1, 2)}</text><text x="${P}" y="${Hh - P + 16}" font-size="11" fill="var(--muted)">${fmt(y0, 2)}</text>
+    ${band}<path d="${line(h.t, h.y)}" fill="none" stroke="var(--text)" stroke-width="1.5"/>
+    <path d="${line([h.t[h.t.length - 1], ...f.t], [h.y[h.y.length - 1], ...f.y])}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-dasharray="5 3"/>
+    ${t.t ? `<path d="${line(t.t, t.y)}" fill="none" stroke="var(--ok)" stroke-width="1.5"/>` + t.t.map((x, i) => `<circle cx="${X(x)}" cy="${Y(t.y[i])}" r="2.5" fill="var(--ok)"/>`).join("") : ""}${alarms}</svg>`;
+  const worst = t.per_series_mae ? Object.entries(t.per_series_mae).sort((a, b) => b[1] - a[1]).slice(0, 8) : [];
+  const an = t.anomaly;
+  box.classList.remove("muted");
+  box.innerHTML = `<div class="row" style="gap:10px;align-items:center;flex-wrap:wrap"><label class="f" style="min-width:200px">Series<select id="fcs">${v.series.map((s) => `<option ${s === v.selected ? "selected" : ""}>${esc(s)}</option>`).join("")}</select></label>
+      <span class="small">${esc(v.candidate)}${v.member ? ` · member in use: <b>${esc(v.member)}</b>` : ""}${f.half_width ? ` · band: ${fmt(100 * f.coverage)} % conformal interval` : ""}</span></div>${svg}
+    <div class="small muted">history (solid) · forecast from the end of the development data (dashed)${t.t ? " · sealed test values (green)" : " · test values appear once the sealed test is opened"}${t.alarms ? " · red rings: alarms" : ""}</div>
+    ${t.mae_by_horizon ? `<div class="grid g2" style="margin-top:10px"><div><b class="small">Test MAE by horizon</b><table class="t"><tbody>${t.mae_by_horizon.map((m, i) => `<tr><td>h+${i + 1}</td><td class="n">${fmt(m, 3)}</td></tr>`).join("")}</tbody></table></div>
+      <div><b class="small">Worst series (test MAE)</b><table class="t"><tbody>${worst.map(([s, m]) => `<tr><td><a href="#" data-fcs="${esc(s)}">${esc(s)}</a></td><td class="n">${fmt(m, 3)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
+    ${an ? `<p class="small" style="margin-top:8px"><b>Alarms on the test samples:</b> ${fmt(an.alarms)} of ${fmt(an.test_points)} (${fmt(100 * an.alarm_rate, 1)} %; target false-alarm rate ${fmt(100 * an.target_far, 1)} %, threshold ${fmt(an.threshold, 2)})${an.labelled ? ` · against the labels: precision ${an.precision == null ? "–" : fmt(an.precision, 2)}, recall ${an.recall == null ? "–" : fmt(an.recall, 2)} (${an.true_alarms} caught, ${an.missed} missed, ${an.false_alarms} false)` : ""}</p>` : ""}`;
+  $("#fcs").onchange = () => forecastView(jid, $("#fcs").value);
+  box.querySelectorAll("[data-fcs]").forEach((a) => { a.onclick = (e) => { e.preventDefault(); forecastView(jid, a.dataset.fcs); }; });
+}
+
 route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
   let timer = null;
   const draw = async () => {
@@ -1699,8 +1735,10 @@ route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
       ${d.selection_manifest ? `<div class="card" style="margin-top:16px"><h2>Frozen selection</h2>${calCard(d.selection_manifest.calibration)}<p class="small">Trial ${d.selection_manifest.trial}: <b>${esc(d.selection_manifest.candidate)}</b> · development ${esc(prim)} ${fmt(d.selection_manifest.dev_primary, 4)} · refit on all development data (${esc(JSON.stringify(d.selection_manifest.refit))})</p>
         <div class="row">${d.final_test_metrics ? "" : `<button class="btn primary" id="aev">Open the sealed test (once)</button>`}${d.selection_manifest.ensemble ? (d.selection_manifest.deploy.sai ? `<button class="btn primary" id="aepkg">Build the ensemble on one board</button>` + d.selection_manifest.ensemble.members.map((m, i) => `<button class="btn" data-mem="${i}">Build ${esc(m.candidate)} with SAI</button>`).join("") + `<span class="small muted">one project per member, then the multi-model build (one shared workspace) starts by itself</span>${(d.packages || []).map((k) => `<div class="small">Package ${esc(k.id)}: ${esc(k.status)}${k.multimodel_job ? ` · <a href="#/job/${esc(k.multimodel_job)}">multi-model build</a>` : ""} · projects ${k.member_jobs.map((m) => `<a href="#/job/${esc(m)}">${esc(m)}</a>`).join(", ")}${k.error ? ` · <span style="color:var(--bad)">${esc(k.error)}</span>` : ""}</div>`).join("")}` : `<span class="small muted">A member has no SAI lowering yet: the ensemble exports natively.</span>`) : d.selection_manifest.deploy.sai ? `<button class="btn" id="aprj">Build it with SAI (new project)</button>` : d.selection_manifest.deploy.c ? `<button class="btn" id="acpkg">Build the C forecaster package</button><span class="small muted">runtime + model header + test vectors, checked against the engine on the server</span><div id="acpkgo" class="small"></div>` : `<span class="small muted">This family has no SAI lowering yet (ongoing): it cannot become an MCU project.</span>`}</div>
         ${d.final_test_metrics ? testCard(d.final_test_metrics, prim) : ""}</div>` : ""}
+      ${d.selection_manifest && d.selection_manifest.forecast ? `<div class="card" style="margin-top:16px"><h2>Forecasts</h2><div id="fcv" class="small muted">loading…</div></div>` : ""}
       ${d.trials ? `<div class="card" style="margin-top:16px"><h2>Trials</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Id</th><th>Stage</th><th>Candidate</th><th>Status</th><th class="n">${esc(prim)}</th><th class="n">Wall</th><th>Config / reason</th></tr></thead><tbody>
         ${d.trials.map((t) => `<tr><td>${t.id}</td><td class="small">${esc(t.stage)}</td><td>${esc(t.candidate)}</td><td><span class="badge ${t.status === "COMPLETED" ? "b-ok" : t.status === "SKIPPED" ? "" : t.status === "PRUNED" ? "b-info" : t.status === "FAILED" ? "b-bad" : "b-warn"}">${esc(t.status)}</span></td><td class="n">${t.primary != null ? fmt(t.primary, 4) : ""}</td><td class="n">${t.cost ? fmt(t.cost.wall_s, 1) + " s" : ""}</td><td class="small mono" style="word-break:break-all;max-width:420px">${esc(t.reason || (t.config && t.config.members ? "members: trials " + t.config.members.map((m) => `${m.trial} ×${m.weight}`).join(", ") : JSON.stringify(t.config || {})))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}`;
+    if ($("#fcv")) forecastView(jid, null);
     if ($("#afz")) $("#afz").onclick = () => busy($("#afz"), "Refitting…", async () => { await api(`/api/automl/studies/${jid}/freeze`, { json: {} }); draw(); });
     if ($("#aev")) $("#aev").onclick = () => { if (!confirm("Open the sealed test set? It can be used once; later changes need a new study.")) return; busy($("#aev"), "Evaluating…", async () => { await api(`/api/automl/studies/${jid}/evaluate`, { method: "POST" }); draw(); }); };
     if ($("#aprj")) $("#aprj").onclick = () => busy($("#aprj"), "Creating…", async () => { const r = await api(`/api/automl/studies/${jid}/project`, { json: {} }); location.hash = `#/job/${r.job.id}`; });

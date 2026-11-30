@@ -71,11 +71,24 @@ def _conv9(x: np.ndarray, d: int, pad: int, taps) -> np.ndarray:
     return 3.0 * (sl[taps[0]] + sl[taps[1]] + sl[taps[2]]) - sum(sl)
 
 
-def minirocket_fit(X: np.ndarray, n_features: int, seed: int) -> dict:
+def to_counts(X: np.ndarray, q: float) -> np.ndarray:
+    """Integer MiniRocket's input: normalised windows on an int16 grid of q counts per unit (int64 for the sums)."""
+    return np.clip(np.round(np.asarray(X, np.float64) * q), -32768, 32767).astype(np.int64)
+
+
+def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "float") -> dict:
     """Fit MiniRocket's parameters on training windows [N, C, T]: dilations, per (dilation, kernel) unit a channel
     subset, padding and biases (quantiles of the unit's output on one random training window, at low-discrepancy
-    quantile levels). Returns JSON-able tables, the same ones the C front end reads."""
-    X = np.asarray(X, np.float64)
+    quantile levels). Returns JSON-able tables, the same ones the C front end reads.
+    arith "int": the windows become int16 counts (q counts per normalised unit, the peak at 80 % of the range) and
+    the biases integer thresholds on the integer kernel output, so the MCU runs it without floating point."""
+    q = None
+    if arith == "int":
+        m = float(np.max(np.abs(X))) if np.size(X) else 0.0
+        q = 32767.0 / (1.25 * m) if m > 0 else 1.0
+        X = to_counts(X, q)
+    else:
+        X = np.asarray(X, np.float64)
     N, C, T = X.shape
     if T < 9:
         raise Unsupported("MiniRocket needs windows of at least 9 samples")
@@ -100,12 +113,25 @@ def minirocket_fit(X: np.ndarray, n_features: int, seed: int) -> dict:
             qs = [((q_i + j + 1) * PHI) % 1 for j in range(nb)]
             q_i += nb
             b = np.quantile(out, qs).tolist() if out.size else [0.0] * nb
-            units.append({"dilation": int(d), "pad": int(pad), "taps": list(taps), "channels": chs,
-                          "biases": [float(v) for v in b]})
-    return {"type": "minirocket", "n_features": sum(len(u["biases"]) for u in units), "units": units}
+            b = [int(np.floor(v)) for v in b] if q else [float(v) for v in b]
+            units.append({"dilation": int(d), "pad": int(pad), "taps": list(taps), "channels": chs, "biases": b})
+    out = {"type": "minirocket", "n_features": sum(len(u["biases"]) for u in units), "units": units}
+    if q:
+        out.update(arith="int", q=q)
+    return out
 
 
 def minirocket_transform(X: np.ndarray, params: dict) -> np.ndarray:
+    if params.get("arith") == "int":                 # exact integers, as the C runs them
+        Xc = to_counts(X, params["q"])
+        F = np.empty((Xc.shape[0], params["n_features"]), np.float32)
+        j = 0
+        for u in params["units"]:
+            out = _conv9(Xc[:, u["channels"]].sum(1), u["dilation"], u["pad"], u["taps"])
+            for b in u["biases"]:
+                F[:, j] = (out > int(b)).mean(1) if out.shape[1] else 0.0
+                j += 1
+        return F
     X = np.asarray(X, np.float32)
     N = X.shape[0]
     F = np.empty((N, params["n_features"]), np.float32)
@@ -160,7 +186,8 @@ class RocketAdapter:
         if X.ndim != 3:
             raise Unsupported("ROCKET reads windows [N, C, T]")
         if self.family == "minirocket":
-            mr = minirocket_fit(X, int(config.get("features", 840)), int(budget.get("seed", 0)))
+            mr = minirocket_fit(X, int(config.get("features", 840)), int(budget.get("seed", 0)),
+                                config.get("arith", "float"))
             self.state = {"minirocket": mr}
             F = minirocket_transform(X, mr)
             ks = None
@@ -179,7 +206,27 @@ class RocketAdapter:
         n_keep = n_features(self.family, config)
         if n_keep < F.shape[1]:                  # prune: keep what the head weighs most, refit on it
             imp = np.abs(np.atleast_2d(m.coef_)).sum(0)
-            if self.family == "minirocket":
+            if self.family == "minirocket" and config.get("prune", "unit") == "unit":
+                # whole (kernel, dilation) units: the MCU's time is per unit (one convolution each), so keep the
+                # units the head weighs most (mean |weight| of their features) with all their features; the last
+                # one is trimmed to its best features so exactly n_keep remain
+                spans, j = [], 0
+                for u in self.state["minirocket"]["units"]:
+                    spans.append((j, j + len(u["biases"])))
+                    j += len(u["biases"])
+                order = sorted(range(len(spans)), key=lambda k: -float(imp[spans[k][0]:spans[k][1]].mean()))
+                cols_l = []
+                for k in order:
+                    a, b = spans[k]
+                    take = np.arange(a, b)
+                    if len(cols_l) + len(take) > n_keep:
+                        take = take[np.argsort(-imp[a:b], kind="stable")[:n_keep - len(cols_l)]]
+                    cols_l += take.tolist()
+                    if len(cols_l) >= n_keep:
+                        break
+                cols = np.sort(np.asarray(cols_l, int))
+                self.state["minirocket"] = prune_minirocket(self.state["minirocket"], cols)
+            elif self.family == "minirocket":
                 cols = np.sort(np.argsort(-imp, kind="stable")[:n_keep])
                 self.state["minirocket"] = prune_minirocket(self.state["minirocket"], cols)
             else:

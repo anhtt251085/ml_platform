@@ -43,6 +43,13 @@ PORTS = {
                        "emulator": ["qemu-system-riscv32", "-M", "virt", "-bios", "none", "-nographic",
                                     "-monitor", "none", "-icount", "shift=0", "-kernel"], "clock_hz": None,
                        "counts": "instructions"},
+    # the same emulated core with the front end compiled for an MCU without FPU (RV32IMAC: Cortex-M0/M3-class
+    # arithmetic): measures what integer front ends save there. The SAI library is linked unchanged.
+    "qemu-virt-rv32-nofpu": {"target": "md6605", "isa": "riscv", "flags": RV_FLAGS, "startup": "startup_rv32.S",
+                             "app_flags": ["-march=rv32imac_zicsr", "-mabi=ilp32"],
+                             "emulator": ["qemu-system-riscv32", "-M", "virt", "-bios", "none", "-nographic",
+                                          "-monitor", "none", "-icount", "shift=0", "-kernel"], "clock_hz": None,
+                             "counts": "instructions", "port_file": "qemu-virt-rv32"},
     "stm32h753-nucleo": {"target": "cortex-m7", "isa": "arm", "flags": M7_FLAGS, "startup": "startup_cm7.c",
                          "emulator": None, "clock_hz": 480_000_000},
     "md6605-evb": {"target": "md6605", "isa": "riscv", "flags": RV_FLAGS, "startup": "startup_rv32.S",
@@ -123,12 +130,25 @@ def build_frontend(sai_build: Path, app_dir: Path, port: str, raw: np.ndarray, i
     elf = out / f"sai_fe_hil_{port}.elf"
     cc = cc_for(port)
     fe = app_dir / "frontend"
-    srcs = [H / "sai_fe_hil.c", app_dir / "main_example.c", fe / "sai_features.c",
-            H / "ports" / f"{port.replace('-', '_')}.c", H / p["startup"]]
-    cmd = [cc, *p["flags"], "-ffp-contract=off", "-I", str(out), "-I", str(app_dir), "-I", str(fe), "-I",
-           str(sai_build), "-I", str(sai_build / "model"), "-I", str(H), *map(str, srcs),
+    pf = p.get("port_file", port).replace("-", "_")
+    inc = ["-I", str(out), "-I", str(app_dir), "-I", str(fe), "-I", str(sai_build), "-I", str(sai_build / "model"),
+           "-I", str(H)]
+    app_srcs = [app_dir / "main_example.c", fe / "sai_features.c"]
+    objs = []
+    if p.get("app_flags"):                 # the application (front end + example) for another core variant
+        flags = [f for f in p["flags"] if not f.startswith(("-march", "-mabi"))] + p["app_flags"]
+        for src in app_srcs:
+            o = out / (src.stem + ".o")
+            r = subprocess.run([cc, *flags, "-ffp-contract=off", *inc, "-c", str(src), "-o", str(o)],
+                               capture_output=True, text=True, timeout=300)
+            if r.returncode:
+                raise HilError(f"front-end build for {port} failed: {r.stderr[-1500:]}")
+            objs.append(str(o))
+        app_srcs = []
+    srcs = [H / "sai_fe_hil.c", *app_srcs, H / "ports" / f"{pf}.c", H / p["startup"]]
+    cmd = [cc, *p["flags"], "-ffp-contract=off", *inc, *map(str, srcs), *objs,
            str(sai_build / "lib" / "libsai_model.a"), "-nostartfiles", "--specs=nano.specs", "--specs=nosys.specs",
-           "-Wl,--gc-sections", "-T", str(H / "ld" / f"{port.replace('-', '_')}.ld"), "-lm", "-lgcc", "-o", str(elf)]
+           "-Wl,--gc-sections", "-T", str(H / "ld" / f"{pf}.ld"), "-lm", "-lgcc", "-o", str(elf)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if proc.returncode:
         raise HilError(f"front-end harness build for {port} failed: {proc.stderr[-1500:]}")

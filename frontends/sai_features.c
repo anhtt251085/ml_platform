@@ -367,3 +367,69 @@ sai_feat_status_t sai_mfcc(const float *audio, int n, const sai_mfcc_cfg_t *c, f
     }
     return SAI_FEAT_OK;
 }
+
+sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const int32_t *qb, int channels, int n,
+                                     int n_units, const sai_minirocket_unit_t *units, const int32_t *thresholds,
+                                     const uint8_t *chans, const float *feat_a, const float *feat_b, void *work,
+                                     float *out, int8_t *outq, const sai_feat_q8_t *q) {
+    if (!x || !qa || !qb || !units || !thresholds || !chans || !work || bad_out(out, outq, q) || channels < 1 ||
+        n < 9 || n_units < 1 || (feat_a == 0) != (feat_b == 0))
+        return SAI_FEAT_BAD_ARG;
+    int32_t *sum = (int32_t *)work, *conv = sum + n;
+    int16_t *norm = (int16_t *)(conv + n);
+    for (int c = 0; c < channels; c++)              /* per-channel normalisation, once per window */
+        for (int t = 0; t < n; t++) {
+            int64_t v = ((int64_t)x[c * n + t] * qa[c] + qb[c]) >> 15;
+            norm[c * n + t] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+        }
+    for (int u = 0; u < n_units; u++) {
+        const sai_minirocket_unit_t *un = &units[u];
+        if (un->taps[0] > 8 || un->taps[1] > 8 || un->taps[2] > 8 || un->n_ch < 1 || un->pad > 4 * un->dilation)
+            return SAI_FEAT_BAD_ARG;
+        for (int t = 0; t < n; t++) sum[t] = 0;
+        for (int c = 0; c < un->n_ch; c++) {
+            int ch = chans[un->ch_off + c];
+            if (ch >= channels) return SAI_FEAT_BAD_ARG;
+            const int16_t *p = norm + ch * n;
+            for (int t = 0; t < n; t++) sum[t] += p[t];
+        }
+        int d = un->dilation, outs = n + 2 * un->pad - 8 * d;
+        const int32_t *th = thresholds + un->b_off;
+        if (outs < 1) {
+            for (int j = 0; j < un->n_bias; j++) {
+                int k = un->b_off + j;
+                put(feat_a ? 0.0f * feat_a[k] + feat_b[k] : 0.0f, out, outq, q, k);
+            }
+            continue;
+        }
+        int lo = un->pad < outs ? un->pad : outs, hi = n - 8 * d + un->pad;
+        if (hi > outs) hi = outs;
+        if (hi < lo) hi = lo;
+        int o0 = un->taps[0] * d, o1 = un->taps[1] * d, o2 = un->taps[2] * d;
+        for (int t = 0; t < outs; t++) {
+            int32_t all = 0, three = 0;
+            if (t >= lo && t < hi) {
+                const int32_t *p = sum + t - un->pad;
+                all = p[0] + p[d] + p[2 * d] + p[3 * d] + p[4 * d] + p[5 * d] + p[6 * d] + p[7 * d] + p[8 * d];
+                three = p[o0] + p[o1] + p[o2];
+            } else {
+                for (int i = 0; i < 9; i++) {
+                    int idx = t + i * d - un->pad;
+                    int32_t v = (idx >= 0 && idx < n) ? sum[idx] : 0;
+                    all += v;
+                    if (i == un->taps[0] || i == un->taps[1] || i == un->taps[2]) three += v;
+                }
+            }
+            conv[t] = 3 * three - all;
+        }
+        for (int j = 0; j < un->n_bias; j++) {
+            int pos = 0;
+            int32_t b = th[j];
+            for (int t = 0; t < outs; t++) pos += conv[t] > b;
+            int k = un->b_off + j;
+            float v = (float)pos / (float)outs;
+            put(feat_a ? v * feat_a[k] + feat_b[k] : v, out, outq, q, k);
+        }
+    }
+    return SAI_FEAT_OK;
+}
