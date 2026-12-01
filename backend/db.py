@@ -147,7 +147,7 @@ def postgres() -> bool:
 
 
 # ---- PostgreSQL ----------------------------------------------------------------------------------------------------
-UPSERT_KEYS = {"templates": "id", "datasets": "id", "package_approvals": "job_id", "settings": "key"}
+UPSERT_KEYS = {"templates": "id", "datasets": "id", "package_approvals": "job_id", "settings": "key", "jobs": "id"}
 _UPSERT = re.compile(r"^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+(\w+)\s*\(([^)]*)\)", re.I | re.S)
 
 
