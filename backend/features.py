@@ -86,7 +86,7 @@ def _tab(n_fft: int):
 
 class _MRStream(ctypes.Structure):
     _fields_ = [("channels", ctypes.c_int), ("n", ctypes.c_int), ("n_units", ctypes.c_int), ("ring_len", ctypes.c_int),
-                ("max_reach", ctypes.c_int), ("units", ctypes.c_void_p), ("thresholds", ctypes.c_void_p),
+                ("max_reach", ctypes.c_int), ("stride", ctypes.c_int), ("units", ctypes.c_void_p), ("thresholds", ctypes.c_void_p),
                 ("qa", ctypes.c_void_p), ("qb", ctypes.c_void_p), ("chans", ctypes.c_void_p),
                 ("feat_a", ctypes.c_void_p), ("feat_b", ctypes.c_void_p), ("ring", ctypes.c_void_p),
                 ("counts", ctypes.c_void_p), ("k", ctypes.c_int), ("sorted", ctypes.c_int)]
@@ -153,6 +153,11 @@ def is_stream_minirocket(fe: dict) -> bool:
     """Integer MiniRocket on int16 samples streams on the MCU (sai_minirocket_stream_push): only the receptive
     field is held, not the window."""
     return is_int_minirocket(fe) and int16_input(fe)
+
+
+def stride(fe: dict) -> int:
+    """Integer MiniRocket counts every stride-th kernel output position (1, 2 or 4)."""
+    return int((fe.get("params") or {}).get("stride", 1))
 
 
 def ring_len(fe: dict) -> int:
@@ -257,7 +262,7 @@ def lib():
             L.sai_minirocket_i16.argtypes = [i16, fp, fp, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                              ctypes.POINTER(_MiniUnit), fp, u8, fp, fp, fp, fp, i8, q8]
             i32 = ctypes.POINTER(ctypes.c_int32)
-            L.sai_minirocket_q15.argtypes = [i16, i32, i32, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            L.sai_minirocket_q15.argtypes = [i16, i32, i32, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                              ctypes.POINTER(_MiniUnit), i32, u8, fp, fp, ctypes.c_void_p, fp, i8,
                                              q8]
             L.sai_logband_stream_init.argtypes = [ctypes.POINTER(_Stream), ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -265,7 +270,7 @@ def lib():
                                                   ctypes.POINTER(_FFTTab), fp, fp, i16]
             L.sai_logband_stream_push.argtypes = [ctypes.POINTER(_Stream), i16, fp, fp, i8, q8]
             L.sai_minirocket_stream_init.argtypes = [ctypes.POINTER(_MRStream), ctypes.c_int, ctypes.c_int,
-                                                     ctypes.c_int, ctypes.POINTER(_MiniUnit), i32, u8, i32, i32, fp,
+                                                     ctypes.c_int, ctypes.c_int, ctypes.POINTER(_MiniUnit), i32, u8, i32, i32, fp,
                                                      fp, i16, ctypes.c_int, ctypes.POINTER(ctypes.c_uint16)]
             L.sai_minirocket_stream_push.argtypes = [ctypes.POINTER(_MRStream), i16, fp, i8, q8]
             _lib = L
@@ -311,18 +316,60 @@ def work_floats(fe: dict) -> int:
 _CODE: dict = {}
 
 
-def code_bytes() -> tuple[int | None, str]:
-    """Text size of the compiled front-end library for the MCU (riscv gcc -Os when configured): an upper bound
-    (every front end in the file); None when no cross compiler is configured."""
-    if "v" in _CODE:
-        return _CODE["v"]
+# the C API each kind of front end calls (backend/firmware.py's generated example)
+KIND_FUNCTIONS = {
+    "minirocket_stream": ("sai_minirocket_stream_init", "sai_minirocket_stream_push"),
+    "minirocket_int": ("sai_minirocket_q15",),
+    "minirocket": ("sai_minirocket",), "minirocket_i16": ("sai_minirocket_i16",),
+    "rocket": ("sai_rocket",), "rocket_i16": ("sai_rocket_i16",),
+    "logband_stft_stream": ("sai_logband_stream_init", "sai_logband_stream_push"),
+    "logband_stft": ("sai_logband_stft",), "band_energy": ("sai_band_energy",), "mfcc": ("sai_mfcc",),
+}
+
+
+def code_functions(fe: dict) -> tuple:
+    kind = frontend_kind(fe)
+    if kind in ("rocket", "minirocket") and int16_input(fe):
+        kind += "_i16"
+    return KIND_FUNCTIONS.get(kind, ())
+
+
+def code_bytes(functions: tuple = ()) -> tuple[int | None, str]:
+    """Flash of the front-end code a firmware links for these C functions: sai_features.c with a stub that keeps
+    only them, linked for the MD6605 (riscv gcc -O2, as the harness builds it, --gc-sections; libgcc / libm helpers
+    they pull in included). Without functions: the whole library (an upper bound). None when no cross compiler."""
+    key = tuple(functions)
+    if key in _CODE:
+        return _CODE[key]
     gcc = config.SAI_MD6605_GCC
     out = (None, "no MCU compiler configured")
     if gcc:
         import shutil
         import tempfile
         size = gcc[:-3] + "size" if gcc.endswith("gcc") else shutil.which("size")
+        nm = gcc[:-3] + "nm" if gcc.endswith("gcc") else shutil.which("nm")
         with tempfile.TemporaryDirectory() as d:
+            if key:
+                stub = Path(d) / "keep.c"
+                stub.write_text('#include "sai_features.h"\ntypedef void (*sai_fn)(void);\n'
+                                "volatile sai_fn sai_keep[] = {" + ", ".join(f"(sai_fn){f}" for f in key) + "};\n"
+                                "int main(void) { return sai_keep[0] != 0; }\n")
+                elf = Path(d) / "k.elf"
+                p = subprocess.run([gcc, "-O2", "-std=c11", "-march=rv32imafc_zicsr", "-mabi=ilp32", "-ffunction-sections",
+                                    "-fdata-sections", "-I", str(SRC), str(stub), str(SRC / "sai_features.c"),
+                                    "-nostartfiles", "-Wl,-e,main", "-Wl,--gc-sections", "--specs=nano.specs",
+                                    "--specs=nosys.specs", "-lm", "-lgcc", "-o", str(elf)], capture_output=True, text=True)
+                if p.returncode == 0 and size and nm:
+                    r = subprocess.run([size, "-A", str(elf)], capture_output=True, text=True)
+                    sec = {ln.split()[0]: int(ln.split()[1]) for ln in r.stdout.splitlines()[2:]
+                           if len(ln.split()) >= 2 and ln.split()[1].isdigit()}
+                    m = subprocess.run([nm, "-S", str(elf)], capture_output=True, text=True).stdout
+                    stub_b = sum(int(ln.split()[1], 16) for ln in m.splitlines()
+                                 if len(ln.split()) == 4 and ln.split()[3] in ("main", "sai_keep"))
+                    total = sum(v for k, v in sec.items() if k in (".text", ".rodata", ".srodata", ".data", ".sdata"))
+                    out = (total - stub_b, "riscv gcc -O2, linked with --gc-sections: " + ", ".join(key))
+                _CODE[key] = out
+                return out
             o = Path(d) / "f.o"
             p = subprocess.run([gcc, "-Os", "-std=c11", "-march=rv32imfc", "-mabi=ilp32f", "-I", str(SRC), "-c",
                                 str(SRC / "sai_features.c"), "-o", str(o)], capture_output=True, text=True)
@@ -332,7 +379,7 @@ def code_bytes() -> tuple[int | None, str]:
                     out = (int(r.stdout.splitlines()[1].split()[0]), "riscv gcc -Os text (whole sai_features.c)")
                 except (IndexError, ValueError):
                     pass
-    _CODE["v"] = out
+    _CODE[key] = out
     return out
 
 
@@ -350,7 +397,8 @@ def resources(fe: dict, channels: int) -> dict:
         engine()
         from sai_automl.adapters.rocket import minirocket_fit, prune_minirocket
         p_ = minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840), int(fe.get("seed", 0)),
-                            fe.get("arith") or "float", "unit", int(fe.get("max_dilation") or 0))
+                            fe.get("arith") or "float", "unit", int(fe.get("max_dilation") or 0),
+                            int(fe.get("stride") or 1) if (fe.get("arith") == "int") else 1)
         kf = float(fe.get("keep_fraction") or 1.0)
         if kf < 1:                            # a pruned front end keeps features spread over the units
             n = p_["n_features"]
@@ -380,19 +428,20 @@ def resources(fe: dict, channels: int) -> dict:
     elif fe["type"] == "minirocket":
         rows, bs, ch = minirocket_tables(fe)
         table += 14 * len(rows) + 12 * len(bs) + len(ch)          # + the per-feature scaler (always shipped)
-        if is_stream_minirocket(fe) and all(bs[r[5]:r[5] + r[6]] == sorted(bs[r[5]:r[5] + r[6]]) for r in rows):
-            # sorted thresholds: one binary search per kernel output instead of one compare per feature
-            per = lambda r: 11 + 2 * max(1, math.ceil(math.log2(r[6] + 1)))   # noqa: E731
+        if is_stream_minirocket(fe):           # the streaming C front end: its fitted instruction count (RV32)
+            from .automl_bridge import engine
+            engine()
+            from sai_automl.adapters.rocket import stream_cost
+            ops = stream_cost(fe["params"], T, C)
         else:
-            per = lambda r: 11 + r[6]                                          # noqa: E731
-        ops = sum(r[3] * T + max(0, T + 2 * r[1] - 8 * r[0]) * per(r) for r in rows)
+            ops = sum(r[3] * T + max(0, T + 2 * r[1] - 8 * r[0]) * (11 + r[6]) for r in rows)
     elif fe["type"] == "band_energy":
         nf = int(fe["n_fft"])
         ops = C * (5 * nf * int(math.log2(nf)) + 2 * nf)
     else:
         nf, fr = int(fe["n_fft"]), shape[1]
         ops = fr * (5 * nf * int(math.log2(nf)) + int(fe["n_mels"]) * nf // 2 + int(fe["n_mels"]) * int(fe["n_coef"]))
-    code, how = code_bytes()
+    code, how = code_bytes(code_functions(fe))
     return {"type": fe["type"], "kind": frontend_kind(fe), "input": "int16" if i16 else "float32", "raw_bytes": raw,
             "work_bytes": work,
             "feature_bytes": feat, "input_bytes": n_feat, "ram_bytes": raw + work + feat + n_feat,
@@ -515,7 +564,7 @@ def _apply_kernels(L, fe: dict, raw: np.ndarray, a: np.ndarray, b: np.ndarray, q
             x = np.ascontiguousarray(xs[i])
             buf = np.zeros(nf, np.int8 if q8 else np.float32)
             st = L.sai_minirocket_q15(x.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), i32p(qa), i32p(qb), ch, t,
-                                      len(rows), units, i32p(th), ct, *((_p(fa[0]), _p(fa[1])) if fa else (None, None)),
+                                      stride(fe), len(rows), units, i32p(th), ct, *((_p(fa[0]), _p(fa[1])) if fa else (None, None)),
                                       wk.ctypes.data_as(ctypes.c_void_p), None if q8 else _p(buf),
                                       buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)) if q8 else None,
                                       ctypes.byref(q_) if q8 else None)
@@ -564,7 +613,7 @@ def stream_minirocket(fe: dict, raw: np.ndarray) -> np.ndarray:
     counts = np.zeros(nf, np.uint16)
     i32p = lambda v: v.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))  # noqa: E731
     st = _MRStream()
-    if L.sai_minirocket_stream_init(ctypes.byref(st), C, t, len(rows), units, i32p(th), ct, i32p(qa), i32p(qb),
+    if L.sai_minirocket_stream_init(ctypes.byref(st), C, t, stride(fe), len(rows), units, i32p(th), ct, i32p(qa), i32p(qb),
                                     *((_p(fa[0]), _p(fa[1])) if fa else (None, None)),
                                     ring.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), rl,
                                     counts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))):
@@ -637,6 +686,7 @@ def config_header(fe: dict) -> str:
             qa, qb = q15_affine(fe, C)
             if is_stream_minirocket(fe):
                 lines += [f"#define SAI_FRONTEND_RING_LEN {ring_len(fe)} /* streaming: samples per channel kept */"]
+            lines += [f"#define SAI_FRONTEND_STRIDE {stride(fe)} /* every stride-th kernel output position */"]
             lines += ["#define SAI_FRONTEND_MINIROCKET_INT 1 /* integer kernels: int32 thresholds, Q15 inputs */",
                       "static const int32_t sai_frontend_qa[] = {" + ", ".join(map(str, qa.tolist())) + "};",
                       "static const int32_t sai_frontend_qb[] = {" + ", ".join(map(str, qb.tolist())) + "};",

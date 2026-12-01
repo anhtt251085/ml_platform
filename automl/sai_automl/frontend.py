@@ -56,13 +56,18 @@ def cost(fe: dict) -> dict:
         p = fe.get("params")
         if not p:
             from .adapters.rocket import prune_minirocket
-            p = minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840), int(fe.get("seed", 0)))
+            p = minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840), int(fe.get("seed", 0)),
+                               fe.get("arith") or "float", "unit", int(fe.get("max_dilation") or 0),
+                               int(fe.get("stride") or 1))
             if p["n_features"] > n_feat:          # pruned: features spread over the units
                 p = prune_minirocket(p, np.unique(np.linspace(0, p["n_features"] - 1, n_feat).astype(int)))
         u = p["units"]
         table += sum(14 + 12 * len(x["biases"]) + len(x["channels"]) for x in u)      # + per-feature scaler
         ops = sum(len(x["channels"]) * T + max(0, T + 2 * x["pad"] - 8 * x["dilation"]) * (11 + len(x["biases"]))
                   for x in u)
+        if p.get("arith") == "int" and i16:            # the streaming C front end: its fitted instruction count
+            from .adapters.rocket import stream_cost
+            ops = stream_cost(p, T, C)
     feat = 0 if i16 else 4 * n_feat
     p_ = fe.get("params") or {}
     if fe["type"] == "minirocket" and i16 and (p_.get("arith") or fe.get("arith")) == "int":

@@ -191,7 +191,9 @@ CANDIDATES: list[Candidate] = [
                      C("arith", ["float", "int"], default="float"),
                      C("mix", ["unit", "dilation"], default="unit"),
                      C("max_dilation", [0, 16, 8, 4], default=0),
-                     C("prune", ["unit", "feature"], default="unit", when={"keep": [0.5, 0.25, 0.1, 0.05]})]),
+                     C("stride", [1, 2], default=1, when={"arith": ["int"]}),
+                     C("prune", ["unit", "feature", "cost"], default="unit",
+                       when={"keep": [0.5, 0.25, 0.1, 0.05]})]),
               ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
               notes="MiniRocket: 84 fixed kernels, fitted biases, PPV features + ridge (Dempster et al., 2021); "
                     "on the MCU the kernels run in the C front end (sai_minirocket), SAI Core compiles the dense head"),

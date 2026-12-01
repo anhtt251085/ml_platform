@@ -579,6 +579,7 @@
    "arith": "int",
    "mix": "unit",
    "max_dilation": 8,
+   "stride": 1,
    "prune": "unit"
   },
   "engine_dev_primary": 0.9758493193080456,
@@ -636,7 +637,7 @@
     "headline": "accuracy",
     "value": 1.0
    },
-   "firmware_text": 71988,
+   "firmware_text": 71956,
    "evidence": "emulated firmware (QEMU) of the package's own code, compared with SAI's bit-exact evaluation window by window"
   },
   "frontend": {
@@ -649,18 +650,18 @@
    "input_bytes": 336,
    "ram_bytes": 1470,
    "table_bytes": 4513,
-   "code_bytes": 8354,
-   "flash_bytes": 12867,
-   "ops": 135616,
+   "code_bytes": 2418,
+   "flash_bytes": 6931,
+   "ops": 1672945,
    "streaming": true,
    "evidence": {
     "ram_bytes": "static (buffers of the generated example)",
-    "code_bytes": "riscv gcc -Os text (whole sai_features.c)",
+    "code_bytes": "riscv gcc -O2, linked with --gc-sections: sai_minirocket_stream_init, sai_minirocket_stream_push",
     "ops": "operation count (estimate)",
     "latency_ms": "operation count x cycles/MAC heuristic (no board run of this front end yet)"
    },
    "cycles_per_op": 3.0,
-   "latency_ms": 6.102720061027201,
+   "latency_ms": 75.28252575282526,
    "violations": []
   },
   "deployable": false,
@@ -669,17 +670,245 @@
    "ram": 16,
    "flash": 1654
   },
-  "job": "job_7bf7fac511",
+  "job": "job_76bce90b7c",
   "board_run": {
    "outputs_match": true,
-   "frontend_cycles": 1562833,
+   "frontend_cycles": 1589655,
    "cycles": 11061,
-   "frontend_ratio": 141.2922,
-   "frontend_latency_ms_estimate": 8.2939,
-   "frontend_ms_lower_bound": 23.442,
+   "frontend_ratio": 143.7171,
+   "frontend_latency_ms_estimate": 8.4362,
+   "frontend_ms_lower_bound": 23.845,
    "board": "QEMU-RV32-01",
    "error": null
   },
-  "seconds": 54
+  "seconds": 45
+ },
+ {
+  "scenario": "minirocket_md6605_cost",
+  "title": "MiniRocket 336, streaming, cost-aware pruning (round 14)",
+  "target": "md6605",
+  "config": {
+   "features": 6720,
+   "keep": 0.05,
+   "arith": "int",
+   "mix": "unit",
+   "max_dilation": 8,
+   "stride": 1,
+   "prune": "cost"
+  },
+  "engine_dev_primary": 0.9652514213864235,
+  "exact": {
+   "accuracy": 0.975,
+   "macro_f1": 0.9749,
+   "confusion": [
+    [
+     10,
+     0,
+     0,
+     0
+    ],
+    [
+     1,
+     9,
+     0,
+     0
+    ],
+    [
+     0,
+     0,
+     10,
+     0
+    ],
+    [
+     0,
+     0,
+     0,
+     10
+    ]
+   ],
+   "per_class_recall": [
+    1.0,
+    0.9,
+    1.0,
+    1.0
+   ],
+   "headline": "accuracy",
+   "value": 0.975
+  },
+  "device": {
+   "status": "ok",
+   "port": "qemu-virt-rv32",
+   "target": "md6605",
+   "mode": "raw windows -> C front end -> model",
+   "n": 40,
+   "of_test": 40,
+   "agreement": 1.0,
+   "metric": {
+    "headline": "accuracy",
+    "value": 0.975
+   },
+   "host_exact": {
+    "headline": "accuracy",
+    "value": 0.975
+   },
+   "firmware_text": 71700,
+   "evidence": "emulated firmware (QEMU) of the package's own code, compared with SAI's bit-exact evaluation window by window"
+  },
+  "frontend": {
+   "type": "minirocket",
+   "kind": "minirocket_stream",
+   "input": "int16",
+   "raw_bytes": 54,
+   "work_bytes": 744,
+   "feature_bytes": 0,
+   "input_bytes": 336,
+   "ram_bytes": 1134,
+   "table_bytes": 4238,
+   "code_bytes": 2418,
+   "flash_bytes": 6656,
+   "ops": 662691,
+   "streaming": true,
+   "evidence": {
+    "ram_bytes": "static (buffers of the generated example)",
+    "code_bytes": "riscv gcc -O2, linked with --gc-sections: sai_minirocket_stream_init, sai_minirocket_stream_push",
+    "ops": "operation count (estimate)",
+    "latency_ms": "calibrated: 1 board run(s), emulated instruction counts (lower bound)"
+   },
+   "cycles_per_op": 0.9502135455738234,
+   "latency_ms": 9.445469565402636,
+   "violations": []
+  },
+  "deployable": false,
+  "evaluation_reason": "dataset licence 'synthetic' does not allow commercial use",
+  "model": {
+   "ram": 16,
+   "flash": 1672
+  },
+  "job": "job_78acbb246c",
+  "board_run": {
+   "outputs_match": true,
+   "frontend_cycles": 663552,
+   "cycles": 11073,
+   "frontend_ratio": 59.9252,
+   "frontend_latency_ms_estimate": 3.5416,
+   "frontend_ms_lower_bound": 9.953,
+   "board": "QEMU-RV32-01",
+   "error": null
+  },
+  "seconds": 40
+ },
+ {
+  "scenario": "minirocket_md6605_stride2",
+  "title": "MiniRocket 336, streaming, stride 2 (round 14)",
+  "target": "md6605",
+  "config": {
+   "features": 6720,
+   "keep": 0.05,
+   "arith": "int",
+   "mix": "unit",
+   "max_dilation": 8,
+   "stride": 2,
+   "prune": "unit"
+  },
+  "engine_dev_primary": 0.9732266511203181,
+  "exact": {
+   "accuracy": 0.95,
+   "macro_f1": 0.9499,
+   "confusion": [
+    [
+     10,
+     0,
+     0,
+     0
+    ],
+    [
+     1,
+     9,
+     0,
+     0
+    ],
+    [
+     0,
+     1,
+     9,
+     0
+    ],
+    [
+     0,
+     0,
+     0,
+     10
+    ]
+   ],
+   "per_class_recall": [
+    1.0,
+    0.9,
+    0.9,
+    1.0
+   ],
+   "headline": "accuracy",
+   "value": 0.95
+  },
+  "device": {
+   "status": "ok",
+   "port": "qemu-virt-rv32",
+   "target": "md6605",
+   "mode": "raw windows -> C front end -> model",
+   "n": 40,
+   "of_test": 40,
+   "agreement": 1.0,
+   "metric": {
+    "headline": "accuracy",
+    "value": 0.95
+   },
+   "host_exact": {
+    "headline": "accuracy",
+    "value": 0.95
+   },
+   "firmware_text": 71764,
+   "evidence": "emulated firmware (QEMU) of the package's own code, compared with SAI's bit-exact evaluation window by window"
+  },
+  "frontend": {
+   "type": "minirocket",
+   "kind": "minirocket_stream",
+   "input": "int16",
+   "raw_bytes": 390,
+   "work_bytes": 744,
+   "feature_bytes": 0,
+   "input_bytes": 336,
+   "ram_bytes": 1470,
+   "table_bytes": 4440,
+   "code_bytes": 2418,
+   "flash_bytes": 6858,
+   "ops": 844053,
+   "streaming": true,
+   "evidence": {
+    "ram_bytes": "static (buffers of the generated example)",
+    "code_bytes": "riscv gcc -O2, linked with --gc-sections: sai_minirocket_stream_init, sai_minirocket_stream_push",
+    "ops": "operation count (estimate)",
+    "latency_ms": "calibrated: 2 board run(s), emulated instruction counts (lower bound)"
+   },
+   "cycles_per_op": 0.9757563968198321,
+   "latency_ms": 12.353851833613065,
+   "violations": []
+  },
+  "deployable": false,
+  "evaluation_reason": "dataset licence 'synthetic' does not allow commercial use",
+  "model": {
+   "ram": 16,
+   "flash": 1536
+  },
+  "job": "job_648c3fd1ea",
+  "board_run": {
+   "outputs_match": true,
+   "frontend_cycles": 779116,
+   "cycles": 11063,
+   "frontend_ratio": 70.4254,
+   "frontend_latency_ms_estimate": 3.9509,
+   "frontend_ms_lower_bound": 11.687,
+   "board": "QEMU-RV32-01",
+   "error": null
+  },
+  "seconds": 40
  }
 ]

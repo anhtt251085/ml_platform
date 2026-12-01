@@ -62,6 +62,20 @@ SCENARIOS = {
                                     "front_end": {"input_format": ["int16"]},
                                     "pin": {"minirocket": {"features": 6720, "keep": 0.05, "prune": "unit",
                                                            "arith": "int", "mix": "unit", "max_dilation": 8}}}},
+    "minirocket_md6605_cost": {"title": "MiniRocket 336, streaming, cost-aware pruning (round 14)", "target": "md6605",
+                               "input": "int16",
+                               "study": {"models": ["minirocket"], "quantization": "none",
+                                         "front_end": {"input_format": ["int16"]},
+                                         "pin": {"minirocket": {"features": 6720, "keep": 0.05, "prune": "cost",
+                                                                "arith": "int", "mix": "unit", "max_dilation": 8,
+                                                                "stride": 1}}}},
+    "minirocket_md6605_stride2": {"title": "MiniRocket 336, streaming, stride 2 (round 14)", "target": "md6605",
+                                  "input": "int16",
+                                  "study": {"models": ["minirocket"], "quantization": "none",
+                                            "front_end": {"input_format": ["int16"]},
+                                            "pin": {"minirocket": {"features": 6720, "keep": 0.05, "prune": "unit",
+                                                                   "arith": "int", "mix": "unit", "max_dilation": 8,
+                                                                   "stride": 2}}}},
 }
 
 

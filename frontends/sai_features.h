@@ -132,10 +132,12 @@ sai_feat_status_t sai_minirocket_i16(const int16_t *x, const float *a, const flo
    normalised per channel in Q15, v = (x * qa[c] + qb[c]) >> 15 (saturated to int16), the unit's channels are summed
    in int32, the kernel is 3 * (three taps) - (all nine) in int32, and each feature counts the positions above its
    integer threshold. The engine fits the thresholds on the same integers, so host and MCU agree exactly.
+   stride (1, 2 or 4): each feature counts every stride-th kernel output position only (0, stride, 2 * stride, ...),
+   the proportion over ceil(outs / stride) positions: about stride times less work.
    work: SAI_MINIROCKET_Q15_WORK_BYTES(channels, n) bytes, 4-byte aligned. */
 #define SAI_MINIROCKET_Q15_WORK_BYTES(channels, n) (12 * (n) + 2 * (channels) * (n))
 sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const int32_t *qb, int channels, int n,
-                                     int n_units, const sai_minirocket_unit_t *units, const int32_t *thresholds,
+                                     int stride, int n_units, const sai_minirocket_unit_t *units, const int32_t *thresholds,
                                      const uint8_t *chans, const float *feat_a, const float *feat_b, void *work,
                                      float *out, int8_t *outq, const sai_feat_q8_t *q);
 
@@ -147,7 +149,7 @@ sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const 
    When every unit's thresholds are sorted (the engine emits them so), each kernel output costs one binary search
    and one increment of a per-unit histogram (kept in counts) instead of a compare per feature; else per feature. */
 typedef struct {
-    int channels, n, n_units, ring_len, max_reach;
+    int channels, n, n_units, ring_len, max_reach, stride;
     const sai_minirocket_unit_t *units;
     const int32_t *thresholds, *qa, *qb;
     const uint8_t *chans;
@@ -158,7 +160,7 @@ typedef struct {
     int sorted;         /* 1: thresholds sorted within every unit, counts hold histograms (set by init) */
 } sai_minirocket_stream_t;
 
-sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int n_units,
+sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int stride, int n_units,
                                              const sai_minirocket_unit_t *units, const int32_t *thresholds,
                                              const uint8_t *chans, const int32_t *qa, const int32_t *qb,
                                              const float *feat_a, const float *feat_b, int16_t *ring, int ring_len,

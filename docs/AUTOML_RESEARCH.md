@@ -338,6 +338,54 @@ Status (engine 0.4.0): built as follows.
   - On the MD6605 scenario: 275x -> **141x** the model's count (>= 45.7 ms -> **>= 23.4 ms** per window), accuracy 1.000, outputs still 100 % identical.
   - RAM measured in the generated firmware (`.bss` of main.c, RV32): ring 390 B + counts 672 B + model input 336 B + stream state 64 B + output quantiser 8 B = **1,470 B**. The estimate (1,398 B) missed the last two; both the platform's and the engine's estimates now include them and match the measurement.
 
+### Round 14 (engine 0.15.0): optimisation
+
+Where the device time goes (board runs, docs/REMEASURE.md): for every kernel front end the front end costs 60-560x the
+model's own instructions, so the front end is what to optimise; for the int16 spectrogram CNN on the MD6605 it is the
+other way round (model 2.36 M instructions, front end 0.29 M), and the streaming MiniRocket (1.6 M in total) is now
+cheaper per inference than that CNN.
+
+- **Cost model fitted to instruction counts** (`tools/fit_frontend_cost.py`): the streaming C front end built for RV32
+  with 56 generated configurations (1-6 channels, 64-256 samples, stride 1 / 2 / 4, spread or unit-pruned features,
+  sorted or unsorted thresholds), counted on QEMU, the terms of `STREAM_COST` fitted by non-negative least squares
+  (per group tap evaluation and channel, per unit output and binary-search step, per sample and unit visited, per
+  feature). Median error 2.1 %, max 10.7 %; on held-out Epilepsy front ends -0.4 % and +2.9 %; on the MD6605 board
+  runs below -0.1 % to +8.3 %. The search's latency estimate and the pre-screen use it.
+- **Cost-aware unit pruning** (`prune: cost`, searched): keep the units with the most head weight per instruction of
+  that model (fewer channels, larger dilations). Engine adapter, 336 features from 6,720, 3 seeds, MD6605 instructions
+  per window from the fitted model:
+
+  | Dataset | unit (before) | cost | unit + stride 2 | cost + stride 2 |
+  |---|---|---|---|---|
+  | BasicMotions (6 ch, 100) | 1.000, 1.08 M | 1.000, 0.30 M | 1.000, 0.60 M | 1.000, 0.18 M |
+  | Epilepsy (3 ch, 206) | 0.993, 2.29 M | 0.998, 0.51 M | 0.988, 1.30 M | 0.983, 0.31 M |
+  | ERing (4 ch, 65) | 0.962, 0.77 M | 0.967, 0.20 M | 0.956, 0.46 M | 0.928, 0.13 M |
+  | RacketSports (6 ch, 30) | 0.862, 0.15 M | 0.829, 0.09 M | 0.803, 0.10 M | 0.743, 0.07 M |
+  | NATOPS (24 ch, 51) | 0.891, 0.57 M | 0.844, 0.19 M | 0.883, 0.34 M | 0.819, 0.14 M |
+
+  3.6-4.5x less work at equal or better accuracy on three datasets; on very short series and on many channels it
+  costs accuracy, so it is an option the search weighs against validation, not the default.
+- **Position stride** (`stride: 1 / 2`, integer kernels): each feature counts every stride-th kernel output position.
+  The engine, the batch C and the streaming C agree exactly (tested for stride 1, 2, 4); the streaming C skips a
+  group's taps when none of its units needs the position. About 40-45 % less work; small accuracy loss except on
+  very short series (RacketSports, 30 samples: -6 pt). Shared taps per dilation (`mix: dilation`) were worse than
+  stride at the same cost on all five datasets.
+- **Flash of the code a firmware links**: the estimate was the whole compiled `sai_features.c` (8.5 KB). It is now the
+  code the chosen front end links (a stub keeping only its API, RV32 -O2, `--gc-sections`, the libgcc / libm helpers
+  it pulls in): streaming MiniRocket 2.4 KB, batch integer 1.7 KB, ROCKET 1.5 KB, but spectrogram / band energy /
+  MFCC 11-15 KB (libm's trigonometry, previously not counted). The MD6605 MiniRocket's front-end flash goes from
+  12.9 KB to 6.9 KB.
+- **On the MD6605** (bearing data, board runs, all outputs identical to SAI's bit-exact ones):
+
+  | Configuration | Accuracy (40 test windows) | Front end vs model | Time per window (lower bound) | RAM |
+  |---|---|---|---|---|
+  | unit pruning (round 13) | 1.000 | 144x | 23.8 ms | 1,470 B |
+  | cost-aware pruning | 0.975 | 60x | 10.0 ms | 1,134 B |
+  | stride 2 | 0.950 | 70x | 11.7 ms | 1,470 B |
+
+  On this small test split the faster configurations lose one or two windows; the search picks between them on
+  validation accuracy and the latency budget.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

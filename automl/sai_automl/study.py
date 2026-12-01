@@ -356,7 +356,9 @@ class Study(ReleaseMixin):
                                           **({"kernels": int(cfg.get("kernels", 500))} if cid == "rocket" else
                                              {"n_features": int(cfg.get("features", 840)),
                                               "arith": cfg.get("arith", "float"),
-                                              "max_dilation": int(cfg.get("max_dilation", 0))}),
+                                              "max_dilation": int(cfg.get("max_dilation", 0)),
+                                              "stride": int(cfg.get("stride", 1))
+                                              if cfg.get("arith", "float") == "int" else 1}),
                                           "keep_fraction": float(cfg.get("keep", 1.0)),
                                           "seed": int(self.cfg["protocol"]["seeds"][0]), **inp}}
         key = json.dumps([cid, cfg, spec], sort_keys=True, default=str)
