@@ -314,6 +314,33 @@ def init():
             c.close()
 
 
+@contextmanager
+def exclusive(name: str):
+    """One holder at a time across processes and machines: a PostgreSQL advisory lock, or a file lock next to the
+    SQLite database. For start-up work every API / worker process would otherwise race on (bootstrap)."""
+    import zlib
+    if postgres():
+        raw = _psycopg.connect(config.DB_URL, autocommit=True)
+        key = zlib.crc32(name.encode()) & 0x7FFFFFFF
+        try:
+            raw.execute("SELECT pg_advisory_lock(%s)", (key,))
+            try:
+                yield
+            finally:
+                raw.execute("SELECT pg_advisory_unlock(%s)", (key,))
+        finally:
+            raw.close()
+        return
+    import fcntl
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(config.DATA_DIR / f".lock-{name}", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def get_setting(key: str, default=None):
     with conn() as c:
         r = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()

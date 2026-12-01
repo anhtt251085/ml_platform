@@ -150,3 +150,21 @@ def test_backup_restore_drill_on_sqlite():
     with pytest.raises(SystemExit, match="checksum"):
         backup.restore(work / "bad.tar.gz", work / "r")
     assert not (work / "r" / "datasets").exists() and b["files"] >= 2
+
+
+def test_concurrent_first_starts_create_the_defaults_once(tmp_path):
+    """Several API processes starting at once on an empty install (load-test finding): one bootstrap, no crash."""
+    import subprocess
+    code = ("import sys; sys.path.insert(0, %r)\n"
+            "from backend import auth, db\n"
+            "db.init()\n"
+            "with db.exclusive('bootstrap'):\n"
+            "    auth.bootstrap()\n"
+            "print('ok', len(auth.orgs()))\n") % str(ROOT)
+    env = {**os.environ, "SAI_PLATFORM_DATA": str(tmp_path)}
+    env.pop("SAI_PLATFORM_DB_URL", None)
+    procs = [subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) for _ in range(4)]
+    outs = [p.communicate(timeout=120) for p in procs]
+    assert all(p.returncode == 0 for p in procs), [o[1][-500:] for o in outs]
+    assert all(o[0].strip() == "ok 1" for o in outs)

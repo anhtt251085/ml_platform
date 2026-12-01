@@ -414,6 +414,37 @@ cheaper per inference than that CNN.
   uses to train `archspec.SpecNet` with the engine's training loop. Scope: classification and regression
   (anomaly autoencoders from the library are not candidates yet).
 
+### Round 16 (engine 0.17.0): structure search, INT8 and anomaly for your architectures, a broader benchmark
+
+- **Structure search over your architectures:** besides width, each library / pool / custom architecture searches
+  its depth (x0.5, x0.75, x1, x1.5 feature layers: truncate, or repeat the last one at stride 1), kernel sizes (-2, 0,
+  +2) and dilation (x1, x2). All 888 variants of the 37 library classification / regression entries build with SAI
+  operators; every variant is costed with SAI's plans before it trains; the evolution sampler explores them by
+  mutation (`arch_structure`, on by default; a checkbox on the AutoML page).
+- **INT8 twin for recurrent / attention specs:** LSTM, GRU, RNN and attention specs are ranked on the simulated INT8
+  model like the convolutional ones.
+- **Autoencoders for anomaly detection:** the library's autoencoders (ae-s / m / l) and any spec become anomaly
+  candidates (the head reconstructs the window, up to 4,096 values; the engine calibrates the alarm threshold as for
+  its own autoencoder; INT8 twin; SAI-costed; promotable).
+- **Broader benchmark** (`tools/benchmark_suite.py`, `docs/BENCHMARK.md`): 30 datasets (18 UCR, 8 UEA, 4 platform
+  demos) x 5 MCU-deployable methods x 3 seeds, official test splits, fixed default configurations, SAI-costed MD6605
+  resources:
+
+  | Method | Mean accuracy | Mean rank (95 % CI) | vs cnn1d (W / T / L, p) | Fits MD6605 | Median RAM |
+  |---|---|---|---|---|---|
+  | MiniRocket (integer, 336 features) | 0.947 | 1.72 (1.43-2.02) | 20 / 4 / 6, p = 0.0004 | 28 / 30 | 1,226 B |
+  | MiniRocket, cost-aware | 0.898 | 2.47 (2.02-2.93) | 19 / 3 / 8, p = 0.034 | 29 / 30 | 1,150 B |
+  | cnn1d (built-in) | 0.842 | 3.22 (2.78-3.67) | reference | 30 / 30 | 1,496 B |
+  | CNN-1D S (library) | 0.856 | 3.38 (2.98-3.77) | 13 / 4 / 13, p = 0.60 | 30 / 30 | 756 B |
+  | DS-TCN S (library) | 0.801 | 4.22 (3.90-4.52) | 8 / 3 / 19, p = 0.011 | 30 / 30 | 680 B |
+
+  MiniRocket is the strongest deployable default; it does not fit the MD6605 on the 24-channel / long-window sets
+  (its ring buffer grows with channels x reach). Cost-aware pruning costs 4.9 points on average over 30 datasets
+  (more than the 5-dataset study of round 14 showed): it stays an option the search weighs, not the default. The
+  library's CNN-1D S equals the built-in CNN at half the RAM. Fixed configurations without search; small test sets
+  (Beef, Coffee: 28-30 windows) make some per-dataset numbers coarse.
+- **Production readiness:** PostgreSQL, object storage, backup / restore drill and load test: see docs/OPERATIONS.md.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

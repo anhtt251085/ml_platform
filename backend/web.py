@@ -34,7 +34,8 @@ SINGLE_ORG = "org_customer"
 @app.on_event("startup")
 def _startup():
     db.init()
-    auth.bootstrap()
+    with db.exclusive("bootstrap"):          # several API processes / machines start at once: one creates the defaults
+        auth.bootstrap()
     if config.MODE == "single" and auth.org(SINGLE_ORG) is None:
         auth.create_org(config.SINGLE_ORG_NAME, "professional", SINGLE_ORG)
     if config.SIM_BOARDS and _started["sim"] is None:

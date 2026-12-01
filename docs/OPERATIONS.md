@@ -59,4 +59,27 @@ board runs) runs on the workers and is sized by the job queue, not by this test.
 
 ## Verification (this repository's checks)
 
-RESULTS
+Measured in this repository's 4-core container (API, PostgreSQL 16 and the load generator on the same machine):
+
+- **Test suite on PostgreSQL:** 359 passed, 36 skipped (SQLite-only: the v0.1 migration test), 0 failed, against a
+  fresh UTF8 database; the same suite on SQLite as before.
+- **Backup / restore drill:** passes on SQLite and on PostgreSQL (pg_dump -> new database -> pg_restore -> the
+  platform boots on it, logs in, every dataset loads, row counts equal); a tampered file in the backup is refused
+  before anything is written (`tests/test_production.py`).
+- **Object storage:** a dataset written on one machine loads on another (local copy removed), a finished job's
+  package and build come back on the API machine once (`tests/test_production.py`, S3 API via moto).
+- **Load test, 20 users for 30 s, reads + 1 write per 50 requests:**
+
+  | Layout | Requests | Throughput | Errors | p95 | p99 |
+  |---|---|---|---|---|---|
+  | SQLite, 1 API process | 4,524 | 150 req/s | 0 | 294 ms | 413 ms |
+  | PostgreSQL, 4 API processes | 4,599 | 152 req/s | 0 | 220 ms | 300 ms |
+
+  The machine (shared by server, database and load generator) is the limit at this size; a production API with its
+  own cores and a managed database scales with API replicas. Per-request database connections (no pool yet) are the
+  next thing to profile.
+- **Found and fixed by the load test:** several API processes starting at once on an empty install raced to create
+  the default organisation and one crashed (stopping the whole server); start-up work now runs under
+  `db.exclusive()` (a PostgreSQL advisory lock or a file lock), tested with four processes starting together.
+- **Found and fixed by the PostgreSQL run:** text came back as bytes on a non-UTF8 database (now refused with a clear
+  message); migrations were rolled back by an implicit transaction (now an explicit one on an autocommit connection).
