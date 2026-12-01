@@ -386,6 +386,34 @@ cheaper per inference than that CNN.
   On this small test split the faster configurations lose one or two windows; the search picks between them on
   validation accuracy and the latency budget.
 
+### Round 15 (engine 0.16.0): your architectures as AutoML candidates
+
+- **Sources:** architecture-library entries (built-in, or your organisation's), model-pool template sizes (including
+  the ones SAI researchers publish from Studio) and any inline spec (a JSON list of layers) are searched next to the
+  built-in families in the same study (`architectures`, `templates`, `custom_specs` on `POST /api/automl/studies`;
+  a "Your architectures" picker on the AutoML page, with each library entry's fit checked on the chosen dataset).
+- **What is searched:** each architecture's width (x0.5, x0.75, x1, x1.5, x2 on every conv / pwconv / fc width and
+  recurrent size; the head follows the task; attention widths stay multiples of the heads) and its training settings
+  (learning rate, weight decay, batch). Same split plan, sealed test, early stopping, distillation and seeds as the
+  built-in families; convolutional specs are ranked on the simulated INT8 twin like the built-in networks.
+- **Costed with SAI's plans:** every configuration goes through the SAI profiler (random-weight INT8 graph -> SAI's
+  plan search on the target boards) before it trains, exactly as the built-in networks do, so the RAM / flash /
+  latency limits and objectives, the pre-screen and the Pareto front apply to custom architectures too. The
+  optimisation relies on SAI's plans: AutoML chooses the architecture and its width, SAI decides the memory layout
+  and schedule of each one.
+- **Deployable by construction:** a spec can only use the operators SAI compiles (archspec); one that does not build
+  on the dataset's input (or a library entry made for another input kind or task) is skipped with the reason, and a
+  study whose chosen architectures all fail is refused before it starts. A frozen winner becomes a platform project
+  with that architecture: the normal pipeline retrains it, SAI compiles it, the firmware runs on the emulated MCU
+  over the test split. Checked end to end: the library's CNN-1D S won a bearing study against `cnn1d`, became a
+  project (1,744 B RAM, 5.8 KB flash on MD6605), bit-exact accuracy 0.925, device outputs 100 % identical.
+- **Engine changes (no behaviour change for existing candidates):** custom candidates carry `options` (passed to
+  their adapter) and may opt into the INT8 twin (`deploy.int8_twin`); `models` may list `"auto"` next to custom
+  models; a study re-registers its custom models whenever it is opened (freeze, evaluate, export in another
+  process); `DeepAdapter` builds its network through an overridable `_build`, which the platform's `SpecAdapter`
+  uses to train `archspec.SpecNet` with the engine's training loop. Scope: classification and regression
+  (anomaly autoencoders from the library are not candidates yet).
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

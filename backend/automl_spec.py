@@ -1,0 +1,209 @@
+# Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
+"""Custom architectures as AutoML candidates: architecture-library entries, model-pool (Studio) template sizes and
+any inline spec become engine candidates next to the built-in families.
+
+Each one is a study-config model (sai_automl plugins: adapter `backend.automl_spec:SpecAdapter`, its layers in
+`options`). The engine searches its width multiplier and training settings with the same split, sealed test,
+early stopping, INT8 twin and leaderboard as every other candidate; the SAI profiler costs every configuration
+with SAI's plan search on the target boards (backend/automl_bridge.SaiProfiler -> to_spec), so RAM, flash and
+latency limits and objectives apply as they do to the built-in networks; a frozen winner becomes a platform
+project with that architecture (the normal pipeline retrains, compiles and packages it).
+
+Only SAI-supported operators can appear (archspec.normalize refuses the rest), so whatever the search picks is
+deployable by construction."""
+
+from __future__ import annotations
+
+import math
+import re
+
+
+from . import archspec
+
+PREFIX = "arch__"
+WIDTHS = [0.5, 0.75, 1.0, 1.5, 2.0]
+TASKS = {"classification": ("sequence_classification", "image_classification"),
+         "regression": ("sequence_regression", "image_regression")}
+
+
+def candidate_id(source: str, key: str) -> str:
+    return PREFIX + re.sub(r"[^A-Za-z0-9]+", "_", f"{source}_{key}").strip("_")[:60]
+
+
+def is_spec(candidate_id: str) -> bool:
+    return str(candidate_id).startswith(PREFIX)
+
+
+def _lcm_heads(layers: list) -> int:
+    h = 1
+    for layer in layers:
+        if layer.get("op") == "attention":
+            k = int(layer.get("heads", 2))
+            h = h * k // math.gcd(h, k)
+    return h
+
+
+def scale_layers(layers: list, width: float) -> list:
+    """The layers with every width (conv / pwconv / fc out, recurrent units) times `width` (the head is added by
+    archspec from `outputs` and is not scaled). Widths stay >= 4 and multiples of the attention heads."""
+    if abs(float(width) - 1.0) < 1e-9:
+        return [dict(x) for x in layers]
+    m = _lcm_heads(layers)
+    out = []
+    for layer in layers:
+        x = dict(layer)
+        key = "out" if x.get("op") in ("conv", "pwconv", "fc") else "units" if x.get("op") in archspec.RECURRENT else None
+        if key and key in x:
+            v = max(4, int(round(int(x[key]) * float(width))))
+            x[key] = max(m, int(round(v / m)) * m)
+        out.append(x)
+    return out
+
+
+def spec_for(layers: list, input_spec: dict, n_out: int, width: float = 1.0) -> dict:
+    """The normalized architecture spec of a custom candidate on the study's input (engine input_spec)."""
+    if input_spec.get("kind") == "image":
+        inp = {"channels": int(input_spec["channels"]), "height": int(input_spec["height"]),
+               "width": int(input_spec["width"])}
+    elif input_spec.get("kind") == "tabular":
+        inp = {"channels": 1, "height": 1, "width": len(input_spec["features"])}
+    else:
+        inp = {"channels": int(input_spec["channels"]), "height": 1, "width": int(input_spec["window"])}
+    return archspec.normalize({"input": inp, "layers": scale_layers(layers, width), "outputs": int(n_out)})
+
+
+def sources(p: dict, org_id: str | None) -> list[dict]:
+    """The custom architectures a study asked for: {"name", "layers", "source", "key"} each.
+    p["architectures"]: library ids; p["templates"]: [{"template": id, "size": tiny|small|base}] (model pool,
+    including Studio-published ones); p["custom_specs"]: [{"name", "layers"}] (any spec, e.g. from the Studio
+    editor)."""
+    from . import archlib, store
+    out = []
+    for aid in p.get("architectures") or []:
+        a = archlib.get(str(aid), org_id)
+        if not a:
+            raise ValueError(f"architecture {aid!r} not found in the library")
+        out.append({"name": a["name"], "layers": a["layers"], "source": "library", "key": a["id"],
+                    "tasks": a.get("tasks"), "inputs": a.get("inputs")})
+    for t in p.get("templates") or []:
+        tpl = store.template(str((t or {}).get("template") or ""))
+        size = str((t or {}).get("size") or "small")
+        if not tpl or size not in (tpl.get("variants") or {}):
+            raise ValueError(f"template size {t!r} not found in the model pool")
+        out.append({"name": f"{tpl.get('name', tpl['id'])} ({size})", "layers": tpl["variants"][size],
+                    "source": "pool", "key": f"{tpl['id']}_{size}"})
+    for i, s in enumerate(p.get("custom_specs") or []):
+        if not isinstance(s, dict) or not isinstance(s.get("layers"), list) or not s["layers"]:
+            raise ValueError(f"custom_specs[{i}]: needs a non-empty layers list")
+        name = str(s.get("name") or f"custom {i + 1}")[:60]
+        out.append({"name": name, "layers": s["layers"], "source": "custom", "key": f"{i}_{name}"})
+    return out
+
+
+def models_for(srcs: list[dict], task: str, input_spec: dict, n_out: int) -> tuple[list[dict], list[dict]]:
+    """Study-config models for the custom architectures that build on this input ({"id", "reason"} for the rest).
+    A spec must build at its own width (1.0); the widths it cannot build at are skipped per trial."""
+    models, skipped = [], []
+    base = task.split("_", 1)[-1]
+    for s in srcs:
+        cid = candidate_id(s["source"], s["key"])
+        if base not in TASKS:
+            skipped.append({"id": cid, "name": s["name"], "reason": f"custom architectures support classification "
+                                                                    f"and regression, not {task}"})
+            continue
+        if s.get("tasks") and base not in s["tasks"]:
+            skipped.append({"id": cid, "name": s["name"], "reason": f"made for {', '.join(s['tasks'])}"})
+            continue
+        kind = "2d" if input_spec.get("kind") == "image" else "timeseries"
+        if s.get("inputs") and kind not in s["inputs"]:          # the library entry's declared inputs
+            skipped.append({"id": cid, "name": s["name"],
+                            "reason": f"made for {', '.join(s['inputs'])} input, not {kind}"})
+            continue
+        try:
+            spec = spec_for(s["layers"], input_spec, n_out)
+        except (archspec.SpecError, KeyError, TypeError, ValueError) as e:
+            skipped.append({"id": cid, "name": s["name"], "reason": f"does not build on this input: {e}"})
+            continue
+        image = input_spec.get("kind") == "image"
+        models.append({
+            "id": cid, "family": "spec", "adapter": "backend.automl_spec:SpecAdapter",
+            "tasks": [t for t in TASKS[base] if t.startswith("image") == image],
+            "input_kind": "image_raw" if image else "sequence_raw", "fit_mode": "iterative",
+            "deploy": {"sai": "xmodels" if spec.get("layout") == "sequence" else "core", "onnx": False,
+                       "int8_twin": spec.get("layout") != "sequence"},
+            "space": [{"name": "width", "kind": "categorical", "choices": WIDTHS, "default": 1.0},
+                      {"name": "lr", "kind": "float", "low": 1e-4, "high": 3e-3, "log": True, "default": 1e-3},
+                      {"name": "weight_decay", "kind": "float", "low": 1e-6, "high": 1e-2, "log": True,
+                       "default": 1e-4},
+                      {"name": "batch", "kind": "categorical", "choices": [32, 64, 128], "default": 64}],
+            "options": {"layers": s["layers"], "name": s["name"], "source": s["source"], "key": s["key"]},
+            "license": "customer / platform architecture", "notes": f"{s['source']} architecture: {s['name']}"})
+    return models, skipped
+
+
+def to_spec(candidate_id: str, cfg: dict, input_spec: dict) -> dict:
+    """The spec of a custom candidate at a configuration (its registered layers, scaled by `width`)."""
+    from .automl_bridge import engine
+    engine()
+    from sai_automl import registry
+    try:
+        c = registry.get(candidate_id)
+    except KeyError:
+        raise ValueError(f"unsupported: custom architecture {candidate_id} is not registered in this study") from None
+    layers = (c.options or {}).get("layers")
+    if not layers:
+        raise ValueError(f"unsupported: {candidate_id} has no architecture spec")
+    n_out = int(input_spec.get("n_out") or 1)
+    return spec_for(layers, input_spec, n_out, float(cfg.get("width", 1.0)))
+
+
+# ---- the engine adapter -----------------------------------------------------------------------------------------
+def _torch_module(spec: dict):
+    import torch
+
+    class SpecModule(torch.nn.Module):
+        """archspec.SpecNet on the engine's inputs: [N, C, T] windows or [N, C, H, W] frames."""
+
+        def __init__(self):
+            super().__init__()
+            self.spec = spec
+            self.net = archspec.SpecNet(spec)
+
+        def forward(self, x):
+            if x.dim() == 3:
+                x = x.unsqueeze(2)                       # [N, C, T] -> [N, C, 1, T]
+            if self.net.sequence:                      # archspec.to_sequence in torch
+                n, c, h, w = x.shape
+                x = x[:, :, 0, :].transpose(1, 2) if h == 1 else x.permute(0, 2, 1, 3).reshape(n, h, c * w)
+            return self.net(x)
+    return SpecModule()
+
+
+def _deep_adapter():
+    from .automl_bridge import engine
+    engine()                                   # the engine package on the path (trial workers already have it)
+    from sai_automl.adapters.deep import DeepAdapter
+    return DeepAdapter
+
+
+class SpecAdapter(_deep_adapter()):
+    """Engine ModelAdapter for a custom architecture: the engine's deep training loop (early stopping, pruning
+    callbacks, distillation, QAT, freeze-thaw, INT8 twin) around archspec.SpecNet. Constructed by the engine with
+    task / n_classes / classification / causal and options={"layers": ...}."""
+
+    def __init__(self, task=None, n_classes=0, classification=True, causal=True, options=None):
+        super().__init__("spec", classification, n_classes, causal)
+        self.task, self.options = task, dict(options or {})
+
+    def _dims(self, X):
+        if X.ndim == 4:
+            return X.shape[0], X.shape[1], [int(X.shape[2]), int(X.shape[3])]
+        if X.ndim != 3:
+            from sai_automl.adapters.base import Unsupported
+            raise Unsupported("custom architectures read [N, C, T] windows or [N, C, H, W] frames")
+        return X.shape
+
+    def _build(self, c_in, T, n_out, config):
+        ispec = ({"kind": "image", "channels": int(c_in), "height": int(T[0]), "width": int(T[1])}
+                 if isinstance(T, list) else {"kind": "sequence", "channels": int(c_in), "window": int(T)})
+        return _torch_module(spec_for(self.options["layers"], ispec, n_out, float(config.get("width", 1.0))))

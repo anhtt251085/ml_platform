@@ -54,6 +54,7 @@ class Candidate:
     foundation: bool = False              # pretrained foundation model (weights downloaded, licence recorded)
     check: object = None                  # optional callable() -> None | "blocked: reason" (licences, tokens)
     origin: str = "builtin"               # builtin | plugin:<name> | config
+    options: dict = field(default_factory=dict)   # passed to a custom adapter (e.g. an architecture spec)
     opt_in: bool = False                  # not part of models: auto (architecture search, research baselines)
 
     def entrypoint(self) -> str:

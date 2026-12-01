@@ -100,7 +100,8 @@ def view_of(cand, kind: str | None = None) -> str:
 
 def quantizable(cand) -> bool:
     """Deep models get a simulated INT8 twin (N3); classical, custom and foundation models are evaluated in float."""
-    return cand is not None and cand.adapter in ("deep", "anomaly_ae")
+    return cand is not None and (cand.adapter in ("deep", "anomaly_ae")
+                                 or (cand.adapter == "custom" and bool(cand.deploy.get("int8_twin"))))
 
 
 def augmenting(cfg: dict, trial_cfg: dict | None) -> bool:
