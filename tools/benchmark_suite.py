@@ -185,14 +185,20 @@ def table(rows: list, res: dict, st: dict, sources: dict) -> str:
             f"{time.strftime('%Y-%m-%d')}. Official UCR / UEA TRAIN / TEST splits and the platform's demo tasks; "
             f"fixed default configurations, seeds {', '.join(map(str, SEEDS))}; accuracy on the test split (mean "
             "± std over seeds). Every method deploys on the MD6605 (SAI Core, or the C front end + a SAI head).\n\n")
-    lines = ["## Summary", "", "| Method | Mean accuracy | Mean rank (95 % CI) | vs cnn1d: W / T / L (Wilcoxon p) |",
-             "|---|---|---|---|"]
+    lines = ["## Summary", "", "| Method | Mean accuracy | Mean rank (95 % CI) | vs cnn1d: W / T / L (Wilcoxon p) | "
+             "Fits the MD6605 | Median RAM |", "|---|---|---|---|---|---|"]
     for m in METHODS:
         pm = st["per_method"][m]
         vs = pm.get("vs_cnn1d")
+        rs = [res.get(f"{d}|{m}") or {} for d in st["datasets"]]
+        fits = sum(1 for x in rs if x.get("fits"))
+        rams = sorted(x["ram"] for x in rs if x.get("ram"))
+        fit_s = f"{fits} / {len(rs)}" if res else "–"
+        ram_s = f"{rams[len(rams) // 2]:,} B" if rams else "–"
         lines.append(f"| {m} | {pm['mean_accuracy']:.3f} | {pm['mean_rank']:.2f} ({pm['rank_ci95'][0]:.2f}–"
                      f"{pm['rank_ci95'][1]:.2f}) | " + (f"{vs['wins']} / {vs['ties']} / {vs['losses']} "
-                                                        f"(p = {vs['wilcoxon_p']:.3g})" if vs else "reference") + " |")
+                                                        f"(p = {vs['wilcoxon_p']:.3g})" if vs else "reference")
+                     + f" | {fit_s} | {ram_s} |")
     lines += ["", f"{len(st['datasets'])} datasets with every method and seed. Rank 1 is best; the interval resamples "
               "datasets (bootstrap, 2,000 draws).", "", "## Per dataset", "",
               "| Dataset | C × T, classes | " + " | ".join(METHODS) + " |", "|---|---|" + "---|" * len(METHODS)]
@@ -235,6 +241,7 @@ def main():
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--no-sai", action="store_true")
     ap.add_argument("--out", default=str(ROOT / "docs" / "BENCHMARK.md"))
+    ap.add_argument("--recost", action="store_true", help="re-run SAI for resources (default: reuse the last ones)")
     a = ap.parse_args()
     datasets = a.only or (UCR + UEA + [f"demo:{d}" for d in DEMO])
     sources = {}
@@ -262,7 +269,11 @@ def main():
     res = {}
     from backend import db
     db.init()
-    if not a.no_sai:
+    prev = Path(a.out).with_suffix(".json")
+    if not a.recost and prev.exists():               # SAI resources of the last run (they do not depend on seeds)
+        res = {k: v for k, v in json.loads(prev.read_text()).get("resources", {}).items()
+               if k.split("|")[0] in datasets}
+    if not a.no_sai and not res:
         from backend import sai_engine
         if sai_engine.available():
             for d in datasets:

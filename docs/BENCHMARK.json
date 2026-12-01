@@ -1,0 +1,6857 @@
+{
+ "stats": {
+  "datasets": [
+   "GunPoint",
+   "ECG200",
+   "Coffee",
+   "ItalyPowerDemand",
+   "TwoLeadECG",
+   "MoteStrain",
+   "SonyAIBORobotSurface1",
+   "SonyAIBORobotSurface2",
+   "ECGFiveDays",
+   "Plane",
+   "Trace",
+   "CBF",
+   "SyntheticControl",
+   "FaceFour",
+   "Beef",
+   "ArrowHead",
+   "ToeSegmentation1",
+   "Meat",
+   "BasicMotions",
+   "Epilepsy",
+   "ERing",
+   "RacketSports",
+   "NATOPS",
+   "ArticularyWordRecognition",
+   "Libras",
+   "UWaveGestureLibrary",
+   "demo:bearing",
+   "demo:motor_current",
+   "demo:har",
+   "demo:ecg"
+  ],
+  "per_method": {
+   "cnn1d": {
+    "mean_accuracy": 0.8422776050885961,
+    "mean_rank": 3.216666666666667,
+    "rank_ci95": [
+     2.783333333333333,
+     3.6666666666666665
+    ]
+   },
+   "lib:cnn-1d-s": {
+    "mean_accuracy": 0.8559839810087474,
+    "mean_rank": 3.3833333333333333,
+    "rank_ci95": [
+     2.9833333333333334,
+     3.7666666666666666
+    ],
+    "vs_cnn1d": {
+     "wins": 13,
+     "ties": 4,
+     "losses": 13,
+     "wilcoxon_p": 0.5971176684141064
+    }
+   },
+   "lib:ds-tcn-s": {
+    "mean_accuracy": 0.8010141460079097,
+    "mean_rank": 4.216666666666667,
+    "rank_ci95": [
+     3.9,
+     4.516666666666667
+    ],
+    "vs_cnn1d": {
+     "wins": 8,
+     "ties": 3,
+     "losses": 19,
+     "wilcoxon_p": 0.011113932260696723
+    }
+   },
+   "minirocket": {
+    "mean_accuracy": 0.9467207368004814,
+    "mean_rank": 1.7166666666666666,
+    "rank_ci95": [
+     1.4333333333333333,
+     2.0166666666666666
+    ],
+    "vs_cnn1d": {
+     "wins": 20,
+     "ties": 4,
+     "losses": 6,
+     "wilcoxon_p": 0.000359146225124863
+    }
+   },
+   "minirocket_cost": {
+    "mean_accuracy": 0.8980487219422219,
+    "mean_rank": 2.466666666666667,
+    "rank_ci95": [
+     2.0166666666666666,
+     2.933333333333333
+    ],
+    "vs_cnn1d": {
+     "wins": 19,
+     "ties": 3,
+     "losses": 8,
+     "wilcoxon_p": 0.03419689190108084
+    }
+   }
+  },
+  "pairwise": {}
+ },
+ "resources": {
+  "GunPoint|cnn1d": {
+   "ram": 1232,
+   "flash": 9100,
+   "model_latency_ms": 24.9383,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "GunPoint|lib:cnn-1d-s": {
+   "ram": 696,
+   "flash": 5474,
+   "model_latency_ms": 2.398,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "GunPoint|lib:ds-tcn-s": {
+   "ram": 664,
+   "flash": 5276,
+   "model_latency_ms": 1.3394,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "GunPoint|minirocket": {
+   "ram": 1226,
+   "flash": 8490,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.967,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "GunPoint|minirocket_cost": {
+   "ram": 1130,
+   "flash": 7800,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.339,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECG200|cnn1d": {
+   "ram": 1040,
+   "flash": 9136,
+   "model_latency_ms": 15.97,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECG200|lib:cnn-1d-s": {
+   "ram": 608,
+   "flash": 5546,
+   "model_latency_ms": 1.5863,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECG200|lib:ds-tcn-s": {
+   "ram": 576,
+   "flash": 4906,
+   "model_latency_ms": 0.8711,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECG200|minirocket": {
+   "ram": 1226,
+   "flash": 8415,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.583,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECG200|minirocket_cost": {
+   "ram": 1114,
+   "flash": 7770,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.199,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Coffee|cnn1d": {
+   "ram": 1616,
+   "flash": 9136,
+   "model_latency_ms": 47.5252,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Coffee|lib:cnn-1d-s": {
+   "ram": 848,
+   "flash": 5606,
+   "model_latency_ms": 4.6094,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Coffee|lib:ds-tcn-s": {
+   "ram": 752,
+   "flash": 5396,
+   "model_latency_ms": 2.5389,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Coffee|minirocket": {
+   "ram": 1226,
+   "flash": 8295,
+   "model_latency_ms": 0.029800000000001603,
+   "frontend_minstr": 1.605,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Coffee|minirocket_cost": {
+   "ram": 1130,
+   "flash": 7785,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.574,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ItalyPowerDemand|cnn1d": {
+   "ram": 848,
+   "flash": 8936,
+   "model_latency_ms": 4.0123,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ItalyPowerDemand|lib:cnn-1d-s": {
+   "ram": 376,
+   "flash": 5632,
+   "model_latency_ms": 0.3173,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ItalyPowerDemand|lib:ds-tcn-s": {
+   "ram": 488,
+   "flash": 4516,
+   "model_latency_ms": 0.2361,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ItalyPowerDemand|minirocket": {
+   "ram": 1130,
+   "flash": 7710,
+   "model_latency_ms": 0.02980000000000005,
+   "frontend_minstr": 0.065,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ItalyPowerDemand|minirocket_cost": {
+   "ram": 1130,
+   "flash": 7710,
+   "model_latency_ms": 0.02980000000000005,
+   "frontend_minstr": 0.062,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "TwoLeadECG|cnn1d": {
+   "ram": 1040,
+   "flash": 9064,
+   "model_latency_ms": 13.6449,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "TwoLeadECG|lib:cnn-1d-s": {
+   "ram": 596,
+   "flash": 5444,
+   "model_latency_ms": 1.3286,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "TwoLeadECG|lib:ds-tcn-s": {
+   "ram": 536,
+   "flash": 4966,
+   "model_latency_ms": 0.7396,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "TwoLeadECG|minirocket": {
+   "ram": 1226,
+   "flash": 8325,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.462,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "TwoLeadECG|minirocket_cost": {
+   "ram": 1114,
+   "flash": 7770,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.175,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "MoteStrain|cnn1d": {
+   "ram": 1040,
+   "flash": 9064,
+   "model_latency_ms": 13.9771,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "MoteStrain|lib:cnn-1d-s": {
+   "ram": 596,
+   "flash": 5444,
+   "model_latency_ms": 1.355,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "MoteStrain|lib:ds-tcn-s": {
+   "ram": 536,
+   "flash": 4966,
+   "model_latency_ms": 0.7653,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "MoteStrain|minirocket": {
+   "ram": 1226,
+   "flash": 8100,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.366,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "MoteStrain|minirocket_cost": {
+   "ram": 1114,
+   "flash": 7770,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.178,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface1|cnn1d": {
+   "ram": 1040,
+   "flash": 8984,
+   "model_latency_ms": 11.6519,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface1|lib:cnn-1d-s": {
+   "ram": 584,
+   "flash": 5360,
+   "model_latency_ms": 1.0972,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface1|lib:ds-tcn-s": {
+   "ram": 520,
+   "flash": 5522,
+   "model_latency_ms": 0.6338,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface1|minirocket": {
+   "ram": 1226,
+   "flash": 8415,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.401,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface1|minirocket_cost": {
+   "ram": 1226,
+   "flash": 7800,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.157,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface2|cnn1d": {
+   "ram": 944,
+   "flash": 9132,
+   "model_latency_ms": 10.6651,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface2|lib:cnn-1d-s": {
+   "ram": 580,
+   "flash": 5362,
+   "model_latency_ms": 1.0684,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface2|lib:ds-tcn-s": {
+   "ram": 520,
+   "flash": 5458,
+   "model_latency_ms": 0.5985,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface2|minirocket": {
+   "ram": 1226,
+   "flash": 8235,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.243,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SonyAIBORobotSurface2|minirocket_cost": {
+   "ram": 1226,
+   "flash": 8115,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.163,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECGFiveDays|cnn1d": {
+   "ram": 1232,
+   "flash": 9064,
+   "model_latency_ms": 22.6132,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECGFiveDays|lib:cnn-1d-s": {
+   "ram": 680,
+   "flash": 5442,
+   "model_latency_ms": 2.2367,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECGFiveDays|lib:ds-tcn-s": {
+   "ram": 648,
+   "flash": 5216,
+   "model_latency_ms": 1.2239,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECGFiveDays|minirocket": {
+   "ram": 1226,
+   "flash": 8880,
+   "model_latency_ms": 0.029800000000001603,
+   "frontend_minstr": 1.07,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ECGFiveDays|minirocket_cost": {
+   "ram": 1114,
+   "flash": 7770,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.267,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Plane|cnn1d": {
+   "ram": 1208,
+   "flash": 9322,
+   "model_latency_ms": 23.9515,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Plane|lib:cnn-1d-s": {
+   "ram": 664,
+   "flash": 5672,
+   "model_latency_ms": 2.374,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Plane|lib:ds-tcn-s": {
+   "ram": 632,
+   "flash": 5392,
+   "model_latency_ms": 1.2993,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Plane|minirocket": {
+   "ram": 1226,
+   "flash": 9988,
+   "model_latency_ms": 0.08610000000000007,
+   "frontend_minstr": 0.931,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Plane|minirocket_cost": {
+   "ram": 1114,
+   "flash": 9208,
+   "model_latency_ms": 0.08610000000000007,
+   "frontend_minstr": 0.278,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Trace|cnn1d": {
+   "ram": 1592,
+   "flash": 9234,
+   "model_latency_ms": 45.5457,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Trace|lib:cnn-1d-s": {
+   "ram": 812,
+   "flash": 5658,
+   "model_latency_ms": 4.4798,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Trace|lib:ds-tcn-s": {
+   "ram": 828,
+   "flash": 5458,
+   "model_latency_ms": 2.4607,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Trace|minirocket": {
+   "ram": 1226,
+   "flash": 9254,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 2.334,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Trace|minirocket_cost": {
+   "ram": 1114,
+   "flash": 8174,
+   "model_latency_ms": 0.05609999999999982,
+   "frontend_minstr": 0.501,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "CBF|cnn1d": {
+   "ram": 1112,
+   "flash": 9184,
+   "model_latency_ms": 21.2865,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "CBF|lib:cnn-1d-s": {
+   "ram": 648,
+   "flash": 5482,
+   "model_latency_ms": 2.1081,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "CBF|lib:ds-tcn-s": {
+   "ram": 584,
+   "flash": 5540,
+   "model_latency_ms": 1.1543,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "CBF|minirocket": {
+   "ram": 1226,
+   "flash": 9115,
+   "model_latency_ms": 0.03449999999999953,
+   "frontend_minstr": 0.899,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "CBF|minirocket_cost": {
+   "ram": 1114,
+   "flash": 8320,
+   "model_latency_ms": 0.034499999999999975,
+   "frontend_minstr": 0.254,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SyntheticControl|cnn1d": {
+   "ram": 920,
+   "flash": 9272,
+   "model_latency_ms": 9.9988,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SyntheticControl|lib:cnn-1d-s": {
+   "ram": 584,
+   "flash": 6126,
+   "model_latency_ms": 0.7335,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SyntheticControl|lib:ds-tcn-s": {
+   "ram": 444,
+   "flash": 5494,
+   "model_latency_ms": 0.5575,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SyntheticControl|minirocket": {
+   "ram": 1210,
+   "flash": 9522,
+   "model_latency_ms": 0.07599999999999962,
+   "frontend_minstr": 0.323,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "SyntheticControl|minirocket_cost": {
+   "ram": 1210,
+   "flash": 9177,
+   "model_latency_ms": 0.07600000000000007,
+   "frontend_minstr": 0.149,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "FaceFour|cnn1d": {
+   "ram": 1784,
+   "flash": 9234,
+   "model_latency_ms": 58.1582,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "FaceFour|lib:cnn-1d-s": {
+   "ram": 888,
+   "flash": 5822,
+   "model_latency_ms": 5.6529,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "FaceFour|lib:ds-tcn-s": {
+   "ram": 808,
+   "flash": 5528,
+   "model_latency_ms": 3.1053,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "FaceFour|minirocket": {
+   "ram": 1226,
+   "flash": 9329,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 3.128,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "FaceFour|minirocket_cost": {
+   "ram": 1114,
+   "flash": 8174,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 0.624,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Beef|cnn1d": {
+   "ram": 2168,
+   "flash": 9260,
+   "model_latency_ms": 78.0897,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Beef|lib:cnn-1d-s": {
+   "ram": 1040,
+   "flash": 5914,
+   "model_latency_ms": 7.6055,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Beef|lib:ds-tcn-s": {
+   "ram": 960,
+   "flash": 5544,
+   "model_latency_ms": 4.1647,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Beef|minirocket": {
+   "ram": 1226,
+   "flash": 9628,
+   "model_latency_ms": 0.0660000000000025,
+   "frontend_minstr": 4.135,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Beef|minirocket_cost": {
+   "ram": 1114,
+   "flash": 8518,
+   "model_latency_ms": 0.06600000000000072,
+   "frontend_minstr": 0.824,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ArrowHead|cnn1d": {
+   "ram": 1496,
+   "flash": 9192,
+   "model_latency_ms": 41.5579,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ArrowHead|lib:cnn-1d-s": {
+   "ram": 756,
+   "flash": 5846,
+   "model_latency_ms": 4.0881,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ArrowHead|lib:ds-tcn-s": {
+   "ram": 676,
+   "flash": 5552,
+   "model_latency_ms": 2.248,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ArrowHead|minirocket": {
+   "ram": 1226,
+   "flash": 9295,
+   "model_latency_ms": 0.03450000000000131,
+   "frontend_minstr": 2.026,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ArrowHead|minirocket_cost": {
+   "ram": 1130,
+   "flash": 8335,
+   "model_latency_ms": 0.03450000000000042,
+   "frontend_minstr": 0.508,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ToeSegmentation1|cnn1d": {
+   "ram": 1616,
+   "flash": 9136,
+   "model_latency_ms": 45.874,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ToeSegmentation1|lib:cnn-1d-s": {
+   "ram": 840,
+   "flash": 5568,
+   "model_latency_ms": 4.4793,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ToeSegmentation1|lib:ds-tcn-s": {
+   "ram": 744,
+   "flash": 5394,
+   "model_latency_ms": 2.4683,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ToeSegmentation1|minirocket": {
+   "ram": 1226,
+   "flash": 8910,
+   "model_latency_ms": 0.029800000000001603,
+   "frontend_minstr": 2.432,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ToeSegmentation1|minirocket_cost": {
+   "ram": 1194,
+   "flash": 7830,
+   "model_latency_ms": 0.029799999999999827,
+   "frontend_minstr": 0.678,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Meat|cnn1d": {
+   "ram": 2072,
+   "flash": 9190,
+   "model_latency_ms": 74.4321,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Meat|lib:cnn-1d-s": {
+   "ram": 1016,
+   "flash": 5778,
+   "model_latency_ms": 7.3113,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Meat|lib:ds-tcn-s": {
+   "ram": 920,
+   "flash": 5552,
+   "model_latency_ms": 3.9767,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Meat|minirocket": {
+   "ram": 1226,
+   "flash": 9055,
+   "model_latency_ms": 0.03450000000000131,
+   "frontend_minstr": 3.093,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Meat|minirocket_cost": {
+   "ram": 1114,
+   "flash": 8320,
+   "model_latency_ms": 0.03449999999999953,
+   "frontend_minstr": 0.787,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "BasicMotions|cnn1d": {
+   "ram": 1460,
+   "flash": 10108,
+   "model_latency_ms": 21.4382,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "BasicMotions|lib:cnn-1d-s": {
+   "ram": 808,
+   "flash": 5920,
+   "model_latency_ms": 1.6691,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "BasicMotions|lib:ds-tcn-s": {
+   "ram": 996,
+   "flash": 5788,
+   "model_latency_ms": 1.5083,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "BasicMotions|minirocket": {
+   "ram": 1876,
+   "flash": 8813,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 1.098,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "BasicMotions|minirocket_cost": {
+   "ram": 1300,
+   "flash": 8229,
+   "model_latency_ms": 0.05609999999999982,
+   "frontend_minstr": 0.295,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Epilepsy|cnn1d": {
+   "ram": 1672,
+   "flash": 9692,
+   "model_latency_ms": 38.1979,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Epilepsy|lib:cnn-1d-s": {
+   "ram": 1128,
+   "flash": 6102,
+   "model_latency_ms": 3.8059,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Epilepsy|lib:ds-tcn-s": {
+   "ram": 1048,
+   "flash": 5734,
+   "model_latency_ms": 2.3296,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Epilepsy|minirocket": {
+   "ram": 1486,
+   "flash": 8929,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 2.423,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Epilepsy|minirocket_cost": {
+   "ram": 1198,
+   "flash": 8206,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 0.564,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ERing|cnn1d": {
+   "ram": 992,
+   "flash": 9970,
+   "model_latency_ms": 12.5447,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ERing|lib:cnn-1d-s": {
+   "ram": 600,
+   "flash": 5938,
+   "model_latency_ms": 0.9895,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ERing|lib:ds-tcn-s": {
+   "ram": 640,
+   "flash": 5932,
+   "model_latency_ms": 0.8399,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ERing|minirocket": {
+   "ram": 1616,
+   "flash": 10005,
+   "model_latency_ms": 0.07600000000000051,
+   "frontend_minstr": 0.747,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ERing|minirocket_cost": {
+   "ram": 1616,
+   "flash": 9500,
+   "model_latency_ms": 0.07600000000000007,
+   "frontend_minstr": 0.198,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "RacketSports|cnn1d": {
+   "ram": 848,
+   "flash": 10130,
+   "model_latency_ms": 6.4526,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "RacketSports|lib:cnn-1d-s": {
+   "ram": 384,
+   "flash": 5610,
+   "model_latency_ms": 0.4779,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "RacketSports|lib:ds-tcn-s": {
+   "ram": 560,
+   "flash": 5418,
+   "model_latency_ms": 0.4629,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "RacketSports|minirocket": {
+   "ram": 1396,
+   "flash": 8339,
+   "model_latency_ms": 0.05609999999999982,
+   "frontend_minstr": 0.16,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "RacketSports|minirocket_cost": {
+   "ram": 1396,
+   "flash": 8244,
+   "model_latency_ms": 0.05610000000000004,
+   "frontend_minstr": 0.088,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "NATOPS|cnn1d": {
+   "ram": 1956,
+   "flash": 13040,
+   "model_latency_ms": 19.6084,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "NATOPS|lib:cnn-1d-s": {
+   "ram": 552,
+   "flash": 6738,
+   "model_latency_ms": 1.7123,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "NATOPS|lib:ds-tcn-s": {
+   "ram": 848,
+   "flash": 5308,
+   "model_latency_ms": 2.8719,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "NATOPS|minirocket": {
+   "ram": 3448,
+   "flash": 9484,
+   "model_latency_ms": 0.07600000000000051,
+   "frontend_minstr": 0.635,
+   "fits": false,
+   "status": null,
+   "reason": null
+  },
+  "NATOPS|minirocket_cost": {
+   "ram": 3448,
+   "flash": 9155,
+   "model_latency_ms": 0.07600000000000007,
+   "frontend_minstr": 0.201,
+   "fits": false,
+   "status": null,
+   "reason": null
+  },
+  "ArticularyWordRecognition|cnn1d": {
+   "ram": 2220,
+   "flash": 11574,
+   "model_latency_ms": 35.0452,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ArticularyWordRecognition|lib:cnn-1d-s": {
+   "ram": 1072,
+   "flash": 6800,
+   "model_latency_ms": 2.8424,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ArticularyWordRecognition|lib:ds-tcn-s": {
+   "ram": 1708,
+   "flash": 6500,
+   "model_latency_ms": 2.699,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "ArticularyWordRecognition|minirocket": {
+   "ram": 2250,
+   "flash": 16701,
+   "model_latency_ms": 0.27009999999999934,
+   "frontend_minstr": 3.335,
+   "fits": false,
+   "status": null,
+   "reason": null
+  },
+  "ArticularyWordRecognition|minirocket_cost": {
+   "ram": 1242,
+   "flash": 15449,
+   "model_latency_ms": 0.27010000000000023,
+   "frontend_minstr": 0.443,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Libras|cnn1d": {
+   "ram": 924,
+   "flash": 9856,
+   "model_latency_ms": 7.8004,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Libras|lib:cnn-1d-s": {
+   "ram": 480,
+   "flash": 6172,
+   "model_latency_ms": 0.5913,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Libras|lib:ds-tcn-s": {
+   "ram": 516,
+   "flash": 5424,
+   "model_latency_ms": 0.4898,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Libras|minirocket": {
+   "ram": 1244,
+   "flash": 12507,
+   "model_latency_ms": 0.1673,
+   "frontend_minstr": 0.329,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "Libras|minirocket_cost": {
+   "ram": 1244,
+   "flash": 12422,
+   "model_latency_ms": 0.1673,
+   "frontend_minstr": 0.135,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "UWaveGestureLibrary|cnn1d": {
+   "ram": 2192,
+   "flash": 9924,
+   "model_latency_ms": 58.2446,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "UWaveGestureLibrary|lib:cnn-1d-s": {
+   "ram": 1488,
+   "flash": 6324,
+   "model_latency_ms": 5.8943,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "UWaveGestureLibrary|lib:ds-tcn-s": {
+   "ram": 1392,
+   "flash": 6036,
+   "model_latency_ms": 3.5757,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "UWaveGestureLibrary|minirocket": {
+   "ram": 1486,
+   "flash": 11110,
+   "model_latency_ms": 0.09619999999999607,
+   "frontend_minstr": 7.173,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "UWaveGestureLibrary|minirocket_cost": {
+   "ram": 1150,
+   "flash": 9569,
+   "model_latency_ms": 0.09619999999999962,
+   "frontend_minstr": 0.838,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:bearing|cnn1d": {
+   "ram": 1884,
+   "flash": 9730,
+   "model_latency_ms": 47.4619,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:bearing|lib:cnn-1d-s": {
+   "ram": 1276,
+   "flash": 6312,
+   "model_latency_ms": 4.8052,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:bearing|lib:ds-tcn-s": {
+   "ram": 1196,
+   "flash": 5918,
+   "model_latency_ms": 2.8987,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:bearing|minirocket": {
+   "ram": 1486,
+   "flash": 8530,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 2.105,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:bearing|minirocket_cost": {
+   "ram": 1150,
+   "flash": 8192,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 0.733,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:motor_current|cnn1d": {
+   "ram": 1884,
+   "flash": 9730,
+   "model_latency_ms": 47.4619,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:motor_current|lib:cnn-1d-s": {
+   "ram": 1276,
+   "flash": 6312,
+   "model_latency_ms": 4.8052,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:motor_current|lib:ds-tcn-s": {
+   "ram": 1196,
+   "flash": 5918,
+   "model_latency_ms": 2.8987,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:motor_current|minirocket": {
+   "ram": 1486,
+   "flash": 9096,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 3.96,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:motor_current|minirocket_cost": {
+   "ram": 1150,
+   "flash": 8190,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 0.617,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:har|cnn1d": {
+   "ram": 1612,
+   "flash": 10292,
+   "model_latency_ms": 27.4363,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:har|lib:cnn-1d-s": {
+   "ram": 976,
+   "flash": 5996,
+   "model_latency_ms": 2.1659,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:har|lib:ds-tcn-s": {
+   "ram": 1164,
+   "flash": 6086,
+   "model_latency_ms": 1.9252,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:har|minirocket": {
+   "ram": 1876,
+   "flash": 9847,
+   "model_latency_ms": 0.07600000000000051,
+   "frontend_minstr": 3.053,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:har|minirocket_cost": {
+   "ram": 1684,
+   "flash": 8963,
+   "model_latency_ms": 0.07599999999999962,
+   "frontend_minstr": 0.461,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:ecg|cnn1d": {
+   "ram": 1496,
+   "flash": 9228,
+   "model_latency_ms": 42.5467,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:ecg|lib:cnn-1d-s": {
+   "ram": 760,
+   "flash": 5926,
+   "model_latency_ms": 4.1908,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:ecg|lib:ds-tcn-s": {
+   "ram": 680,
+   "flash": 5574,
+   "model_latency_ms": 2.2843,
+   "frontend_minstr": null,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:ecg|minirocket": {
+   "ram": 1226,
+   "flash": 8804,
+   "model_latency_ms": 0.056100000000000705,
+   "frontend_minstr": 1.592,
+   "fits": true,
+   "status": null,
+   "reason": null
+  },
+  "demo:ecg|minirocket_cost": {
+   "ram": 1114,
+   "flash": 8174,
+   "model_latency_ms": 0.05609999999999982,
+   "frontend_minstr": 0.468,
+   "fits": true,
+   "status": null,
+   "reason": null
+  }
+ },
+ "runs": [
+  {
+   "dataset": "GunPoint",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9533333333333334,
+   "seconds": 2.7,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.9333333333333333,
+   "seconds": 2.7,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.6866666666666666,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.98,
+   "seconds": 2.0,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.94,
+   "seconds": 1.5,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.9733333333333334,
+   "seconds": 1.4,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.9866666666666667,
+   "seconds": 1.7,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.9466666666666667,
+   "seconds": 1.9,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.7666666666666667,
+   "seconds": 0.6,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9933333333333333,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.9933333333333333,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9933333333333333,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.9866666666666667,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "GunPoint",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    150
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.7857142857142857,
+   "seconds": 1.7,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.8928571428571429,
+   "seconds": 0.8,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.8928571428571429,
+   "seconds": 1.5,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.9642857142857143,
+   "seconds": 1.4,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.9642857142857143,
+   "seconds": 1.0,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.9642857142857143,
+   "seconds": 0.9,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.9642857142857143,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.9642857142857143,
+   "seconds": 1.4,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Coffee",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9642857142857143,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    286
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.78,
+   "seconds": 2.8,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.78,
+   "seconds": 2.9,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.75,
+   "seconds": 2.6,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.84,
+   "seconds": 2.7,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.8,
+   "seconds": 1.0,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.8,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.78,
+   "seconds": 1.8,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.78,
+   "seconds": 1.4,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.78,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.93,
+   "seconds": 2.1,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.89,
+   "seconds": 2.4,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.89,
+   "seconds": 2.6,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.82,
+   "seconds": 2.1,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.82,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECG200",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.79,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    96
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9601554907677357,
+   "seconds": 1.3,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.9523809523809523,
+   "seconds": 1.3,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.9436345966958212,
+   "seconds": 0.7,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.9271137026239067,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.9387755102040817,
+   "seconds": 0.7,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.9416909620991254,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.9115646258503401,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.9271137026239067,
+   "seconds": 1.7,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.9620991253644315,
+   "seconds": 0.8,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9514091350826045,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.9494655004859086,
+   "seconds": 0.1,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9533527696793003,
+   "seconds": 0.1,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.9523809523809523,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.9494655004859086,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ItalyPowerDemand",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9630709426627794,
+   "seconds": 0.1,
+   "shape": [
+    1,
+    24
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9192273924495171,
+   "seconds": 1.3,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.9956101843722563,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.9578577699736611,
+   "seconds": 0.6,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.887620719929763,
+   "seconds": 0.9,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.8981562774363476,
+   "seconds": 1.0,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.9192273924495171,
+   "seconds": 0.6,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.9754170324846356,
+   "seconds": 0.9,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.4995610184372256,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.9833187006145742,
+   "seconds": 0.6,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9973661106233538,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.9973661106233538,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9982440737489026,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.9964881474978051,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.9964881474978051,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "TwoLeadECG",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9973661106233538,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    82
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.46086261980830673,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.46086261980830673,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.9049520766773163,
+   "seconds": 1.0,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.8442492012779552,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.46086261980830673,
+   "seconds": 0.1,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.8354632587859425,
+   "seconds": 0.7,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.46086261980830673,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.5391373801916933,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.46086261980830673,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9225239616613419,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.9361022364217252,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9281150159744409,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.8809904153354633,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.8865814696485623,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "MoteStrain",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.8777955271565495,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    84
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.8752079866888519,
+   "seconds": 0.9,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.8968386023294509,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.8452579034941764,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.826955074875208,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.7371048252911814,
+   "seconds": 1.0,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.8169717138103162,
+   "seconds": 1.0,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.8202995008319468,
+   "seconds": 1.3,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.7554076539101497,
+   "seconds": 1.3,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.7953410981697171,
+   "seconds": 0.7,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.8785357737104825,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.8369384359400999,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.8818635607321131,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.848585690515807,
+   "seconds": 0.1,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.826955074875208,
+   "seconds": 0.1,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface1",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.8585690515806988,
+   "seconds": 0.1,
+   "shape": [
+    1,
+    70
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9632738719832109,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.9328436516264428,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.9286463798530955,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.8625393494228751,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.8352570828961176,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.8950682056663168,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.8478488982161595,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.8457502623294858,
+   "seconds": 0.8,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.9003147953830011,
+   "seconds": 0.8,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9003147953830011,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.8856243441762854,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.8803777544596013,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.8950682056663168,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.9076600209863589,
+   "seconds": 0.1,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "SonyAIBORobotSurface2",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9076600209863589,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    65
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.5168408826945412,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.9291521486643438,
+   "seconds": 1.4,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.49709639953542395,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.6736353077816493,
+   "seconds": 0.4,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.6596980255516841,
+   "seconds": 0.8,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.49709639953542395,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.6399535423925667,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.8408826945412311,
+   "seconds": 1.5,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.6504065040650406,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.8943089430894309,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.9152148664343787,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ECGFiveDays",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.959349593495935,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    136
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Plane",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 2.5,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 2.3,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 2.5,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 1.6,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 1.7,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.9904761904761905,
+   "seconds": 1.6,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.9809523809523809,
+   "seconds": 2.3,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.9619047619047619,
+   "seconds": 2.6,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.9904761904761905,
+   "seconds": 2.9,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 0.4,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.4,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 0.4,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Plane",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 0.4,
+   "shape": [
+    1,
+    144
+   ],
+   "classes": 7
+  },
+  {
+   "dataset": "Trace",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.89,
+   "seconds": 3.5,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 3.8,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.94,
+   "seconds": 3.7,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 1.9,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 2.0,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 1.8,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.99,
+   "seconds": 2.7,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.8,
+   "seconds": 3.0,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.99,
+   "seconds": 3.4,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 0.7,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.6,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 1.0,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 0.9,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Trace",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 1.0,
+   "shape": [
+    1,
+    275
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "CBF",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9233333333333333,
+   "seconds": 1.6,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.9266666666666666,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.9077777777777778,
+   "seconds": 1.5,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.9111111111111111,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.9244444444444444,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.8822222222222222,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.7644444444444445,
+   "seconds": 0.9,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.6855555555555556,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.6966666666666667,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9988888888888889,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9988888888888889,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.95,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.9577777777777777,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "CBF",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9433333333333334,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    128
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9666666666666667,
+   "seconds": 1.5,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.9766666666666667,
+   "seconds": 1.7,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.9666666666666667,
+   "seconds": 1.5,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.9733333333333334,
+   "seconds": 1.4,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.9766666666666667,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.9666666666666667,
+   "seconds": 1.3,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.95,
+   "seconds": 1.8,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.9766666666666667,
+   "seconds": 2.0,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.9633333333333334,
+   "seconds": 3.3,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.98,
+   "seconds": 4.8,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.9933333333333333,
+   "seconds": 5.6,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9733333333333334,
+   "seconds": 5.6,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.9766666666666667,
+   "seconds": 5.9,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.99,
+   "seconds": 5.2,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "SyntheticControl",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9833333333333333,
+   "seconds": 3.2,
+   "shape": [
+    1,
+    60
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.4318181818181818,
+   "seconds": 2.2,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.6477272727272727,
+   "seconds": 3.0,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.5681818181818182,
+   "seconds": 2.6,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.45454545454545453,
+   "seconds": 1.1,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.5795454545454546,
+   "seconds": 0.9,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.6022727272727273,
+   "seconds": 1.5,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.4659090909090909,
+   "seconds": 1.7,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.5795454545454546,
+   "seconds": 1.9,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.6022727272727273,
+   "seconds": 1.9,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9886363636363636,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.7045454545454546,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.7272727272727273,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "FaceFour",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.7840909090909091,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    350
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Beef",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.5,
+   "seconds": 2.2,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.4,
+   "seconds": 1.3,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.2,
+   "seconds": 0.6,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.4,
+   "seconds": 0.8,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.4,
+   "seconds": 0.9,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.4666666666666667,
+   "seconds": 0.9,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.2,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.4,
+   "seconds": 1.6,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.26666666666666666,
+   "seconds": 1.4,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.8333333333333334,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.8,
+   "seconds": 0.4,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.7666666666666667,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.7666666666666667,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.6666666666666666,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "Beef",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.6666666666666666,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    470
+   ],
+   "classes": 5
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.49142857142857144,
+   "seconds": 0.7,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.42857142857142855,
+   "seconds": 1.5,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.5314285714285715,
+   "seconds": 1.3,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.6171428571428571,
+   "seconds": 0.4,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.5771428571428572,
+   "seconds": 0.7,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.5885714285714285,
+   "seconds": 0.6,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.5657142857142857,
+   "seconds": 0.8,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.5314285714285715,
+   "seconds": 1.3,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.4342857142857143,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.8228571428571428,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.7942857142857143,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.8285714285714286,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.7371428571428571,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.7771428571428571,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ArrowHead",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.8057142857142857,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    251
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9122807017543859,
+   "seconds": 1.5,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.8859649122807017,
+   "seconds": 3.2,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.8464912280701754,
+   "seconds": 1.4,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.9166666666666666,
+   "seconds": 1.7,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.9166666666666666,
+   "seconds": 1.8,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.9342105263157895,
+   "seconds": 0.7,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.793859649122807,
+   "seconds": 1.8,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.8947368421052632,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.7631578947368421,
+   "seconds": 1.2,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9517543859649122,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.9473684210526315,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.956140350877193,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.9473684210526315,
+   "seconds": 0.3,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.9342105263157895,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "ToeSegmentation1",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9122807017543859,
+   "seconds": 0.2,
+   "shape": [
+    1,
+    277
+   ],
+   "classes": 2
+  },
+  {
+   "dataset": "Meat",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.65,
+   "seconds": 4.9,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.5666666666666667,
+   "seconds": 4.9,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.6166666666666667,
+   "seconds": 4.7,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.9,
+   "seconds": 2.1,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.8166666666666667,
+   "seconds": 2.5,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.6666666666666666,
+   "seconds": 1.4,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.7666666666666667,
+   "seconds": 3.3,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.7,
+   "seconds": 3.2,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.7333333333333333,
+   "seconds": 3.4,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9666666666666667,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.95,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9833333333333333,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.95,
+   "seconds": 0.6,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.9833333333333333,
+   "seconds": 0.5,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "Meat",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9666666666666667,
+   "seconds": 0.7,
+   "shape": [
+    1,
+    448
+   ],
+   "classes": 3
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 1.8,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 1.6,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 1.6,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.975,
+   "seconds": 1.3,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 1.3,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.975,
+   "seconds": 1.1,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 1.7,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 1.5,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 2.0,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.4,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 0.2,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 0.4,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 0.3,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "BasicMotions",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 0.5,
+   "shape": [
+    6,
+    100
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9710144927536232,
+   "seconds": 2.3,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.9855072463768116,
+   "seconds": 3.4,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.9710144927536232,
+   "seconds": 2.6,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.9782608695652174,
+   "seconds": 1.6,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.9927536231884058,
+   "seconds": 1.6,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.9565217391304348,
+   "seconds": 2.2,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.9782608695652174,
+   "seconds": 2.1,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.9782608695652174,
+   "seconds": 3.4,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.9782608695652174,
+   "seconds": 3.0,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9927536231884058,
+   "seconds": 1.2,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.9927536231884058,
+   "seconds": 1.2,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9927536231884058,
+   "seconds": 0.9,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.9927536231884058,
+   "seconds": 1.0,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 1.1,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "Epilepsy",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 1.3,
+   "shape": [
+    3,
+    206
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "ERing",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.8111111111111111,
+   "seconds": 2.1,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.7925925925925926,
+   "seconds": 1.6,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.8185185185185185,
+   "seconds": 1.8,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.7925925925925926,
+   "seconds": 0.8,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.7777777777777778,
+   "seconds": 1.4,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.7888888888888889,
+   "seconds": 0.7,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.7481481481481481,
+   "seconds": 2.0,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.6111111111111112,
+   "seconds": 1.8,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.7148148148148148,
+   "seconds": 2.2,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9555555555555556,
+   "seconds": 0.2,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.9703703703703703,
+   "seconds": 0.2,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9592592592592593,
+   "seconds": 0.2,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.9703703703703703,
+   "seconds": 0.2,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.9703703703703703,
+   "seconds": 0.4,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ERing",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9592592592592593,
+   "seconds": 0.2,
+   "shape": [
+    4,
+    65
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.8157894736842105,
+   "seconds": 1.0,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.8355263157894737,
+   "seconds": 0.7,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.8355263157894737,
+   "seconds": 1.6,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.756578947368421,
+   "seconds": 0.4,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.7763157894736842,
+   "seconds": 0.8,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.7697368421052632,
+   "seconds": 0.6,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.7697368421052632,
+   "seconds": 2.6,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.7763157894736842,
+   "seconds": 1.1,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.7763157894736842,
+   "seconds": 2.1,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.881578947368421,
+   "seconds": 0.6,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.8618421052631579,
+   "seconds": 0.7,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.8421052631578947,
+   "seconds": 0.7,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.8421052631578947,
+   "seconds": 0.6,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.8421052631578947,
+   "seconds": 0.5,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "RacketSports",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.8026315789473685,
+   "seconds": 0.6,
+   "shape": [
+    6,
+    30
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9555555555555556,
+   "seconds": 1.8,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.95,
+   "seconds": 1.9,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.95,
+   "seconds": 1.9,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.9555555555555556,
+   "seconds": 1.1,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.9555555555555556,
+   "seconds": 1.1,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.95,
+   "seconds": 1.5,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.8722222222222222,
+   "seconds": 2.2,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.95,
+   "seconds": 2.3,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.8388888888888889,
+   "seconds": 2.8,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9,
+   "seconds": 0.5,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.8777777777777778,
+   "seconds": 0.8,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9111111111111111,
+   "seconds": 1.3,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.8166666666666667,
+   "seconds": 1.3,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.8555555555555555,
+   "seconds": 1.3,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "NATOPS",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.8611111111111112,
+   "seconds": 0.7,
+   "shape": [
+    24,
+    51
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.9533333333333334,
+   "seconds": 2.7,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.9266666666666666,
+   "seconds": 3.3,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.9366666666666666,
+   "seconds": 3.0,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.9233333333333333,
+   "seconds": 1.4,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.8766666666666667,
+   "seconds": 1.5,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.9,
+   "seconds": 2.1,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.7066666666666667,
+   "seconds": 3.1,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.6666666666666666,
+   "seconds": 3.3,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.62,
+   "seconds": 1.9,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9866666666666667,
+   "seconds": 3.4,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.99,
+   "seconds": 3.8,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.9933333333333333,
+   "seconds": 3.4,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.9433333333333334,
+   "seconds": 7.7,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.9533333333333334,
+   "seconds": 7.2,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "ArticularyWordRecognition",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9566666666666667,
+   "seconds": 6.7,
+   "shape": [
+    9,
+    144
+   ],
+   "classes": 25
+  },
+  {
+   "dataset": "Libras",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.8555555555555555,
+   "seconds": 6.1,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.85,
+   "seconds": 2.5,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.8388888888888889,
+   "seconds": 2.1,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.8555555555555555,
+   "seconds": 2.0,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.8388888888888889,
+   "seconds": 1.4,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.85,
+   "seconds": 1.7,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.7388888888888889,
+   "seconds": 1.9,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.7777777777777778,
+   "seconds": 2.6,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.6611111111111111,
+   "seconds": 2.2,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.8777777777777778,
+   "seconds": 0.7,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.8555555555555555,
+   "seconds": 1.4,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.8888888888888888,
+   "seconds": 0.9,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.8555555555555555,
+   "seconds": 1.3,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.8611111111111112,
+   "seconds": 1.4,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "Libras",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.85,
+   "seconds": 1.4,
+   "shape": [
+    2,
+    45
+   ],
+   "classes": 15
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.778125,
+   "seconds": 4.8,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.7875,
+   "seconds": 5.0,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.821875,
+   "seconds": 4.9,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.79375,
+   "seconds": 2.4,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.81875,
+   "seconds": 2.4,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.80625,
+   "seconds": 2.2,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.59375,
+   "seconds": 3.1,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.70625,
+   "seconds": 3.3,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.66875,
+   "seconds": 3.6,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.884375,
+   "seconds": 1.0,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.86875,
+   "seconds": 1.2,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.88125,
+   "seconds": 1.1,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.7125,
+   "seconds": 1.1,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.728125,
+   "seconds": 1.3,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "UWaveGestureLibrary",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.71875,
+   "seconds": 1.6,
+   "shape": [
+    3,
+    315
+   ],
+   "classes": 8
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.99375,
+   "seconds": 4.5,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.99375,
+   "seconds": 3.9,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.9875,
+   "seconds": 4.3,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.99375,
+   "seconds": 2.1,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.99375,
+   "seconds": 2.1,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.975,
+   "seconds": 2.3,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.98125,
+   "seconds": 2.5,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.975,
+   "seconds": 3.9,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.9875,
+   "seconds": 3.6,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.98125,
+   "seconds": 0.9,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.99375,
+   "seconds": 1.8,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.99375,
+   "seconds": 1.5,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.95625,
+   "seconds": 3.7,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.975,
+   "seconds": 3.2,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:bearing",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.9875,
+   "seconds": 3.5,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 5.6,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 4.0,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 4.2,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 2.1,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 2.3,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 2.0,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 5.0,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 5.8,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.9875,
+   "seconds": 4.7,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 2.2,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 3.3,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 5.5,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.675,
+   "seconds": 6.5,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.66875,
+   "seconds": 6.1,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:motor_current",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.5375,
+   "seconds": 5.8,
+   "shape": [
+    3,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:har",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 5.8,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 4.8,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 4.7,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 2.7,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 3.4,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 2.9,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 3.3,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 3.2,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 5.5,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 1.7,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 1.0,
+   "seconds": 14.4,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 14.0,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 1.0,
+   "seconds": 15.0,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.975,
+   "seconds": 14.1,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:har",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 1.0,
+   "seconds": 5.7,
+   "shape": [
+    6,
+    128
+   ],
+   "classes": 6
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "cnn1d",
+   "seed": 17,
+   "accuracy": 0.94375,
+   "seconds": 8.7,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "cnn1d",
+   "seed": 18,
+   "accuracy": 0.93125,
+   "seconds": 8.0,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "cnn1d",
+   "seed": 19,
+   "accuracy": 0.94375,
+   "seconds": 6.9,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "lib:cnn-1d-s",
+   "seed": 17,
+   "accuracy": 0.94375,
+   "seconds": 3.0,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "lib:cnn-1d-s",
+   "seed": 18,
+   "accuracy": 0.94375,
+   "seconds": 2.8,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "lib:cnn-1d-s",
+   "seed": 19,
+   "accuracy": 0.94375,
+   "seconds": 2.8,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "lib:ds-tcn-s",
+   "seed": 17,
+   "accuracy": 0.94375,
+   "seconds": 4.5,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "lib:ds-tcn-s",
+   "seed": 18,
+   "accuracy": 0.94375,
+   "seconds": 4.6,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "lib:ds-tcn-s",
+   "seed": 19,
+   "accuracy": 0.94375,
+   "seconds": 4.0,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "minirocket",
+   "seed": 17,
+   "accuracy": 0.9125,
+   "seconds": 2.2,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "minirocket",
+   "seed": 18,
+   "accuracy": 0.93125,
+   "seconds": 2.4,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "minirocket",
+   "seed": 19,
+   "accuracy": 0.90625,
+   "seconds": 6.8,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "minirocket_cost",
+   "seed": 17,
+   "accuracy": 0.85625,
+   "seconds": 6.4,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "minirocket_cost",
+   "seed": 18,
+   "accuracy": 0.80625,
+   "seconds": 7.3,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  },
+  {
+   "dataset": "demo:ecg",
+   "method": "minirocket_cost",
+   "seed": 19,
+   "accuracy": 0.86875,
+   "seconds": 6.3,
+   "shape": [
+    1,
+    256
+   ],
+   "classes": 4
+  }
+ ]
+}
