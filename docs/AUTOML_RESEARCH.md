@@ -332,7 +332,11 @@ Status (engine 0.4.0): built as follows.
 - **Forecasters on boards, behind approvals:**
   - The exported C forecaster is now a package of record (`jobs/<id>/package.zip`): its download needs a manager's approval like every compiled package.
   - It runs on the (emulated) board farm: MD6605 bit-exact, ~3.6 k instructions per sample, 87 B stack; Cortex-M7 bit-exact, 100 SysTick ticks per sample.
-- **Codebase split** (no behaviour change): `backend/app.py` into `backend/web.py` + `backend/api/<domain>.py` (route table verified identical), firmware generation into `backend/firmware.py`, the release half of a study into `sai_automl/study_release.py`.
+- **Codebase split** (no behaviour change): `backend/app.py` into `backend/web.py` + `backend/api/<domain>.py` (route table verified identical), firmware generation into `backend/firmware.py`, the job queue into `backend/jobqueue.py`, the release half of a study into `sai_automl/study_release.py`.
+- **Follow-ups (after the round-13 merge):**
+  - Faster streaming MiniRocket. The engine now emits each unit's integer thresholds sorted (the same features, permuted within the unit), so the C counts one kernel output with a binary search and one histogram increment instead of a compare per feature; suffix sums at the window end give the counts (equal thresholds share one). Taps that lie inside the window are read without a modulo or bounds checks, and the 2- and 3-channel sums are unrolled. Older models with unsorted thresholds take the per-feature path; all three cases are tested equal to the batch front end.
+  - On the MD6605 scenario: 275x -> **141x** the model's count (>= 45.7 ms -> **>= 23.4 ms** per window), accuracy 1.000, outputs still 100 % identical.
+  - RAM measured in the generated firmware (`.bss` of main.c, RV32): ring 390 B + counts 672 B + model input 336 B + stream state 64 B + output quantiser 8 B = **1,470 B**. The estimate (1,398 B) missed the last two; both the platform's and the engine's estimates now include them and match the measurement.
 
 ## 3. What this means for the product
 
