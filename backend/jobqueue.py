@@ -88,8 +88,8 @@ class Ctx:
                         c.execute("UPDATE jobs SET updated=? WHERE id=?", (now, self.id))
                         self._beat = now
                 return
-            except Exception as e:                  # noqa: BLE001 - (job_id, seq) is unique (migration 13)
-                if attempt or "IntegrityError" not in type(e).__name__:
+            except db.IntegrityError:               # (job_id, seq) is unique (migration 13), SQLite or PostgreSQL
+                if attempt:
                     raise
                 with db.conn() as c:                # another writer took this seq: continue after its lines
                     self.seq = c.execute("SELECT COALESCE(MAX(seq), 0) FROM job_logs WHERE job_id=?",
