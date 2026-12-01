@@ -180,6 +180,11 @@ class AEAnomaly:
     def __init__(self):
         self.net, self.meta = None, {}
 
+    def _build(self, c_in, T, config: dict):
+        """The autoencoder (a subclass may build another one, e.g. from an architecture spec); its output has
+        the input's shape."""
+        return build_ae(c_in, T, config)
+
     def fit(self, train, valid, config: dict, budget: dict, callbacks=None) -> dict:
         import torch
         torch.manual_seed(int(budget.get("seed", 0)))
@@ -191,7 +196,7 @@ class AEAnomaly:
         size = c_in * (T[0] * T[1] if isinstance(T, list) else (T or 1))
         if T and size > 4096:
             raise Unsupported(f"input of {size} values too large for the dense decoder (max 4096)")
-        self.net = build_ae(c_in, T, config)
+        self.net = self._build(c_in, T, config)
         self.meta = {"config": config, "c_in": c_in, "T": T}
         opt = torch.optim.AdamW(self.net.parameters(), lr=float(config.get("lr", 1e-3)),
                                 weight_decay=float(config.get("weight_decay", 1e-5)))
@@ -256,7 +261,7 @@ class AEAnomaly:
         if file_hash(Path(path) / "weights.pt") != meta["sha256"]:
             raise RuntimeError("checkpoint hash mismatch; refusing to load it")
         self.meta = {k: meta[k] for k in ("config", "c_in", "T")}
-        self.net = build_ae(meta["c_in"], meta["T"], meta["config"])
+        self.net = self._build(meta["c_in"], meta["T"], meta["config"])
         self.net.load_state_dict(torch.load(Path(path) / "weights.pt", weights_only=True))
         self.net.eval()
 

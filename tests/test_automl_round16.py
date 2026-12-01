@@ -91,3 +91,65 @@ def test_evolution_explores_structures_of_a_custom_architecture(tmp_path):
     structures = {(t["config"].get("depth"), t["config"].get("kernel"), t["config"].get("dilation"),
                    t["config"].get("width")) for t in trials}
     assert len(structures) >= 3                                        # different variants were trained
+
+
+# ---- INT8 twin for recurrent / attention specs, autoencoder specs for anomaly detection -----------------------------
+def test_recurrent_and_attention_specs_are_ranked_on_the_int8_twin(tmp_path):
+    from backend import automl_spec as A
+    from sai_automl import AutoML
+    rng = np.random.default_rng(1)
+    y = rng.integers(0, 2, 80)
+    X = rng.normal(0, 0.5, (80, 2, 32)).astype(np.float32)
+    X[:, 1] += (y[:, None] * 1.5) * np.sin(np.arange(32)[None] / 3)
+    srcs = [{"name": "lstm", "layers": [{"op": "lstm", "units": 16}], "source": "custom", "key": "l"},
+            {"name": "att", "layers": [{"op": "fc", "out": 16}, {"op": "attention", "heads": 2}, {"op": "gap"}],
+             "source": "custom", "key": "a"}]
+    models, sk = A.models_for(srcs, "sequence_classification", {"kind": "sequence", "channels": 2, "window": 32}, 2,
+                              structure=False)
+    assert not sk and all(m["deploy"]["int8_twin"] and m["deploy"]["sai"] == "xmodels" for m in models)
+    aml = AutoML("sequence_classification", study="q", root=str(tmp_path), models=models,
+                 search={"max_trials": 2, "sampler": "defaults"}, execution={"backend": "inline"},
+                 quantization={"mode": "ptq"}, protocol={"split": "stratified_kfold", "inner_folds": 2})
+    aml.fit(X=X, y=y)
+    rows = aml.study.leaderboard()
+    assert {r["candidate"] for r in rows} == {m["id"] for m in models}
+    assert all(r["metric_basis"].startswith("int8") for r in rows)
+
+
+def _anomalies(n=120, C=2, T=32, seed=3):
+    rng = np.random.default_rng(seed)
+    t = np.arange(T)
+    X = (np.sin(2 * np.pi * t / 8)[None, None] + rng.normal(0, 0.1, (n, C, T))).astype(np.float32)
+    y = np.zeros(n, int)
+    bad = rng.choice(n, n // 6, replace=False)
+    y[bad] = 1
+    X[bad] += rng.normal(0, 1.0, (len(bad), C, T)).astype(np.float32)
+    return X, y
+
+
+def test_library_autoencoders_are_anomaly_candidates(tmp_path):
+    from backend import archlib
+    from backend import automl_spec as A
+    from sai_automl import AutoML
+    ae = archlib.get("ae-s")
+    srcs = [{"name": ae["name"], "layers": ae["layers"], "source": "library", "key": ae["id"],
+             "inputs": ae["inputs"], "tasks": ae["tasks"]},
+            {"name": "classifier", "layers": CNN, "source": "library", "key": "c", "inputs": ["timeseries"],
+             "tasks": ["classification"]}]
+    ispec = {"kind": "sequence", "channels": 2, "window": 32}
+    models, sk = A.models_for(srcs, "anomaly_detection", ispec, 1, structure=False)
+    assert [m["options"]["name"] for m in models] == [ae["name"]] and "made for classification" in sk[0]["reason"]
+    assert models[0]["adapter"].endswith("SpecAEAdapter") and models[0]["options"]["anomaly"]
+    big, sk2 = A.models_for(srcs[:1], "anomaly_detection", {"kind": "sequence", "channels": 64, "window": 128}, 1)
+    assert not big and "at most" in sk2[0]["reason"]
+    X, y = _anomalies()
+    an = AutoML("anomaly_detection", study="ae", root=str(tmp_path), models=["reconstruction_ae"] + models,
+                search={"max_trials": 2, "sampler": "defaults"}, execution={"backend": "inline"},
+                quantization={"mode": "ptq"})
+    an.fit(X, y, classes=["normal", "anomaly"], groups=np.arange(len(y)) % 24)
+    row = next(r for r in an.leaderboard() if A.is_spec(r["candidate"]))
+    assert row["primary"] is not None and row["metric_basis"].startswith("int8")
+    man = an.freeze(row["trial"])
+    assert np.isfinite(man["calibration"]["threshold"])
+    spec = A.to_spec(row["candidate"], man["config"], ispec)
+    assert spec["outputs"] == 2 * 32                                      # reconstructs the whole window

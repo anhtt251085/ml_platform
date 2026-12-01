@@ -1617,9 +1617,10 @@ route(/^\/automl$/, async (el) => {
     if (!ds) { $("#aarch").innerHTML = ""; return; }
     const kind = (ds.shape || [])[1] === 1 ? "timeseries" : "2d";
     const lib = await api(`/api/architectures?dataset_id=${encodeURIComponent(ds.id)}`).catch(() => ({ architectures: [] }));
-    const rows = lib.architectures.filter((a) => a.inputs.includes(kind) && a.tasks.some((t) => t === "classification" || t === "regression"));
+    const want = ds.task === "anomaly" ? ["anomaly"] : ["classification", "regression"];   // anomaly: autoencoders
+    const rows = lib.architectures.filter((a) => (a.inputs.includes(kind) || (ds.task === "anomaly" && a.inputs.includes("features"))) && a.tasks.some((t) => want.includes(t)));
     $("#aarch").innerHTML = rows.map((a) => { const ok = !a.fit || a.fit.ok; return `<label class="small" style="opacity:${ok ? 1 : .45}" title="${esc(ok ? `${fmt(a.fit && a.fit.params)} parameters · ${a.summary || ""}` : a.fit.reason)}"><input type="checkbox" data-aa="${esc(a.id)}" ${ok ? "" : "disabled"}> ${esc(a.name)}${a.source === "custom" ? ` <span class="badge b-info">yours</span>` : ""}</label>`; }).join("") || `<span class="small muted">no library architecture for ${esc(kind)} input</span>`;
-    const tpls = catalog.filter((t) => ((t.input || {}).height === 1) === (kind === "timeseries") && ["classification", "regression"].includes(t.task));
+    const tpls = catalog.filter((t) => ((t.input || {}).height === 1) === (kind === "timeseries") && want.includes(t.task));
     $("#atpl").innerHTML = tpls.flatMap((t) => Object.keys(t.variants || {}).map((sz) => `<label class="small"><input type="checkbox" data-atp="${esc(t.id)}|${esc(sz)}"> ${esc(t.name)} · ${esc(sz)}</label>`)).join("") || `<span class="small muted">none for this input</span>`;
   };
   $("#ad").onchange = () => drawArch(); drawArch();

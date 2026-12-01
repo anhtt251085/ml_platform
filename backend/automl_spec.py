@@ -23,7 +23,9 @@ from . import archspec
 PREFIX = "arch__"
 WIDTHS = [0.5, 0.75, 1.0, 1.5, 2.0]
 TASKS = {"classification": ("sequence_classification", "image_classification"),
-         "regression": ("sequence_regression", "image_regression")}
+         "regression": ("sequence_regression", "image_regression"),
+         "detection": ("anomaly_detection",)}
+MAX_AE_VALUES = 4096                  # reconstruction head size the engine's autoencoders allow
 
 
 def candidate_id(source: str, key: str) -> str:
@@ -135,7 +137,7 @@ def sources(p: dict, org_id: str | None) -> list[dict]:
         if not tpl or size not in (tpl.get("variants") or {}):
             raise ValueError(f"template size {t!r} not found in the model pool")
         out.append({"name": f"{tpl.get('name', tpl['id'])} ({size})", "layers": tpl["variants"][size],
-                    "source": "pool", "key": f"{tpl['id']}_{size}"})
+                    "source": "pool", "key": f"{tpl['id']}_{size}", "tasks": [tpl.get("task") or "classification"]})
     for i, s in enumerate(p.get("custom_specs") or []):
         if not isinstance(s, dict) or not isinstance(s.get("layers"), list) or not s["layers"]:
             raise ValueError(f"custom_specs[{i}]: needs a non-empty layers list")
@@ -153,37 +155,47 @@ def models_for(srcs: list[dict], task: str, input_spec: dict, n_out: int,
     base = task.split("_", 1)[-1]
     for s in srcs:
         cid = candidate_id(s["source"], s["key"])
+        anomaly = task == "anomaly_detection"
         if base not in TASKS:
-            skipped.append({"id": cid, "name": s["name"], "reason": f"custom architectures support classification "
-                                                                    f"and regression, not {task}"})
+            skipped.append({"id": cid, "name": s["name"], "reason": f"custom architectures support classification, "
+                                                                    f"regression and anomaly detection, not {task}"})
             continue
-        if s.get("tasks") and base not in s["tasks"]:
+        want = "anomaly" if anomaly else base
+        if s.get("tasks") and want not in s["tasks"]:
             skipped.append({"id": cid, "name": s["name"], "reason": f"made for {', '.join(s['tasks'])}"})
             continue
         kind = "2d" if input_spec.get("kind") == "image" else "timeseries"
-        if s.get("inputs") and kind not in s["inputs"]:          # the library entry's declared inputs
-            skipped.append({"id": cid, "name": s["name"],
+        dense = all(x.get("op") in ("fc", "dropout") for x in s["layers"])
+        if s.get("inputs") and kind not in s["inputs"] and not ("features" in s["inputs"] and dense):
+            skipped.append({"id": cid, "name": s["name"],            # (dense networks read any flat vector)
                             "reason": f"made for {', '.join(s['inputs'])} input, not {kind}"})
             continue
+        size = ae_size(input_spec)
+        if anomaly and size > MAX_AE_VALUES:
+            skipped.append({"id": cid, "name": s["name"], "reason": f"an autoencoder reconstructs {size} input "
+                                                                    f"values (at most {MAX_AE_VALUES})"})
+            continue
         try:
-            spec = spec_for(s["layers"], input_spec, n_out)
+            spec = spec_for(s["layers"], input_spec, size if anomaly else n_out)
         except (archspec.SpecError, KeyError, TypeError, ValueError) as e:
             skipped.append({"id": cid, "name": s["name"], "reason": f"does not build on this input: {e}"})
             continue
         image = input_spec.get("kind") == "image"
         models.append({
-            "id": cid, "family": "spec", "adapter": "backend.automl_spec:SpecAdapter",
-            "tasks": [t for t in TASKS[base] if t.startswith("image") == image],
+            "id": cid, "family": "spec_ae" if anomaly else "spec",
+            "adapter": "backend.automl_spec:SpecAEAdapter" if anomaly else "backend.automl_spec:SpecAdapter",
+            "tasks": list(TASKS["detection"]) if anomaly else [t for t in TASKS[base] if t.startswith("image") == image],
             "input_kind": "image_raw" if image else "sequence_raw", "fit_mode": "iterative",
             "deploy": {"sai": "xmodels" if spec.get("layout") == "sequence" else "core", "onnx": False,
-                       "int8_twin": spec.get("layout") != "sequence"},
+                       "int8_twin": True},
             "space": [{"name": "width", "kind": "categorical", "choices": WIDTHS, "default": 1.0},
                       *(_structure_space(s["layers"]) if structure else []),
                       {"name": "lr", "kind": "float", "low": 1e-4, "high": 3e-3, "log": True, "default": 1e-3},
                       {"name": "weight_decay", "kind": "float", "low": 1e-6, "high": 1e-2, "log": True,
                        "default": 1e-4},
                       {"name": "batch", "kind": "categorical", "choices": [32, 64, 128], "default": 64}],
-            "options": {"layers": s["layers"], "name": s["name"], "source": s["source"], "key": s["key"]},
+            "options": {"layers": s["layers"], "name": s["name"], "source": s["source"], "key": s["key"],
+                        "anomaly": anomaly},
             "license": "customer / platform architecture", "notes": f"{s['source']} architecture: {s['name']}"})
     return models, skipped
 
@@ -212,8 +224,17 @@ def to_spec(candidate_id: str, cfg: dict, input_spec: dict) -> dict:
     layers = (c.options or {}).get("layers")
     if not layers:
         raise ValueError(f"unsupported: {candidate_id} has no architecture spec")
-    n_out = int(input_spec.get("n_out") or 1)
+    n_out = ae_size(input_spec) if (c.options or {}).get("anomaly") else int(input_spec.get("n_out") or 1)
     return spec_for(layers, input_spec, n_out, float(cfg.get("width", 1.0)), cfg)
+
+
+def ae_size(input_spec: dict) -> int:
+    """Values an autoencoder reconstructs: the whole window (C * T) or frame (C * H * W)."""
+    if input_spec.get("kind") == "image":
+        return int(input_spec["channels"]) * int(input_spec["height"]) * int(input_spec["width"])
+    if input_spec.get("kind") == "tabular":
+        return len(input_spec["features"])
+    return int(input_spec["channels"]) * int(input_spec["window"])
 
 
 # ---- the engine adapter -----------------------------------------------------------------------------------------
@@ -266,3 +287,37 @@ class SpecAdapter(_deep_adapter()):
         ispec = ({"kind": "image", "channels": int(c_in), "height": int(T[0]), "width": int(T[1])}
                  if isinstance(T, list) else {"kind": "sequence", "channels": int(c_in), "window": int(T)})
         return _torch_module(spec_for(self.options["layers"], ispec, n_out, float(config.get("width", 1.0)), config))
+
+
+def _ae_base():
+    from .automl_bridge import engine
+    engine()
+    from sai_automl.adapters.anomaly import AEAnomaly
+    return AEAnomaly
+
+
+class SpecAEAdapter(_ae_base()):
+    """Engine anomaly adapter for an autoencoder architecture (library ae-*, or any spec): trained on normal
+    windows to reconstruct them (the spec's head outputs C * T values), scored by reconstruction error; the
+    engine calibrates the alarm threshold as for its own autoencoder."""
+    family = "spec_ae"
+
+    def __init__(self, task=None, n_classes=0, classification=False, causal=True, options=None):
+        super().__init__()
+        self.task, self.options = task, dict(options or {})
+
+    def _build(self, c_in, T, config):
+        import torch
+        ispec = ({"kind": "image", "channels": int(c_in), "height": int(T[0]), "width": int(T[1])}
+                 if isinstance(T, list) else {"kind": "sequence", "channels": int(c_in), "window": int(T)})
+        inner = _torch_module(spec_for(self.options["layers"], ispec, ae_size(ispec),
+                                       float(config.get("width", 1.0)), config))
+
+        class Recon(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, x):
+                return self.inner(x).reshape(x.shape)
+        return Recon()
