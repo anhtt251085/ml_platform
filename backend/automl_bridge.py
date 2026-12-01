@@ -340,7 +340,8 @@ def custom_models(p: dict, task: str) -> tuple[list, list]:
     ispec = ({"kind": "image", "channels": C, "height": H, "width": W} if H != 1 else
              {"kind": "sequence", "channels": C, "window": W})
     n_out = len(meta.get("labels") or []) if task.endswith("classification") else 1
-    return automl_spec.models_for(automl_spec.sources(p, p.get("_org")), task, ispec, max(1, n_out))
+    return automl_spec.models_for(automl_spec.sources(p, p.get("_org")), task, ispec, max(1, n_out),
+                                  structure=bool(p.get("arch_structure", True)))
 
 
 def run_job(ctx, p: dict):
@@ -582,6 +583,10 @@ def add_frontend(rep: dict, fe: dict, target: str) -> dict:
         fr["evidence"]["latency_ms"] = (f"calibrated: {cal['runs']} board run(s), "
                                         + ("measured cycles" if cal["evidence"] == "measured"
                                            else "emulated instruction counts (lower bound)"))
+    elif fr["kind"] == "minirocket_stream":
+        cyc = 1.0           # its operation count is already a fitted instruction count (RV32, QEMU)
+        fr["evidence"]["latency_ms"] = ("fitted instruction count x 1 cycle per instruction: a lower bound (no board "
+                                        "run of this front end yet)")
     else:
         cyc = sai_engine.CYCLES_PER_MAC.get((target, "fast"), 3.0)
         fr["evidence"]["latency_ms"] = "operation count x cycles/MAC heuristic (no board run of this front end yet)"

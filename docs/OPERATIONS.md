@@ -1,0 +1,85 @@
+# Operations: running the platform in production
+
+## Layouts
+
+| Layout | Database | Files | When |
+|---|---|---|---|
+| One machine (default) | SQLite (WAL) in the data directory | the data directory | evaluation, on-prem single team |
+| One host, several containers | SQLite on the shared `platform-data` volume | the shared volume | `docker compose up` (API + worker) |
+| Several machines | PostgreSQL (`SAI_PLATFORM_DB_URL`) | S3-compatible object storage (`SAI_PLATFORM_S3_*`); each machine's data directory is a cache | SaaS: API replicas behind a load balancer, worker pools that scale with the queue |
+
+`docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --scale worker=3` runs the third layout on one
+host with PostgreSQL 16 and MinIO; in the cloud, point the same variables at the managed services (RDS / Cloud SQL,
+S3 / GCS) and run the `api` and `worker` containers anywhere.
+
+## PostgreSQL (`backend/db.py`)
+
+- `SAI_PLATFORM_DB_URL=postgresql://user:password@host:5432/db`. The database must use UTF8 (the platform refuses
+  others); migrations run at start under an advisory lock, so several machines can start at once.
+- Modules keep writing SQLite-flavoured SQL; the connection wrapper translates placeholders, `INSERT OR REPLACE`
+  (upsert on the key in `db.UPSERT_KEYS`; a test fails when a new table uses it without one) and booleans; the
+  migrations run with PostgreSQL types (`DOUBLE PRECISION` timestamps, `BIGINT` counters, `BIGSERIAL` ids).
+- The whole test suite runs on PostgreSQL as well as on SQLite (see Verification below).
+
+## Object storage (`backend/blobstore.py`)
+
+- `SAI_PLATFORM_S3_BUCKET` (and `SAI_PLATFORM_S3_ENDPOINT` for MinIO / GCS interoperability,
+  `SAI_PLATFORM_S3_PREFIX`, the standard `AWS_*` credentials or an instance role). The bucket is created on first use
+  if it is missing.
+- Datasets are uploaded when they are written and fetched by any machine that reads one it does not have; a job's
+  folders (`jobs/<id>`, `automl/<id>`: packages, reports, builds, studies) are uploaded when the job ends (and when a
+  forecaster package is built) and fetched by the API the first time a finished job is opened there.
+- Deleting a dataset deletes its objects. Turn on the bucket's versioning and replication: it is the durable copy.
+
+## Backups (`tools/backup.py`)
+
+    python tools/backup.py backup --out /backups/sai-$(date +%F).tar.gz
+    python tools/backup.py restore --from backup.tar.gz --data /new/data [--db-url postgresql://.../new_db]
+    python tools/backup.py drill
+
+- A backup is a consistent database copy (SQLite online backup while the platform runs, or `pg_dump`), the data
+  folders customers and reproducibility need (datasets, jobs and their packages, AutoML studies, the model pool,
+  recordings, Studio files) and a manifest with row counts and a SHA-256 for every file. Caches rebuilt on demand
+  are left out.
+- `restore` verifies every checksum before writing anything and refuses a non-empty target.
+- `drill` proves a backup restores: backup -> restore into a scratch install (a new PostgreSQL database when one is
+  configured) -> boot the platform on it -> log in -> compare row counts, datasets (each one loaded) and packages with
+  the source. Run it after every schema change and on a schedule (monthly); keep its output.
+- Suggested schedule: nightly backup kept 14 days, weekly kept 3 months; PostgreSQL point-in-time recovery from the
+  managed service in addition; object-store versioning on.
+
+## Load test (`tools/load_test.py`)
+
+    python tools/load_test.py --url https://staging.example --users 50 --seconds 300 --email ... --password ...
+
+Virtual users log in and cycle through the pages a team keeps open (datasets, jobs, packages, AutoML studies,
+architecture library, model pool, board farm) with occasional dataset writes; the report gives requests per second,
+p50 / p95 / p99 and errors per endpoint and fails above a p95 or error-rate limit. Long work (training, SAI builds,
+board runs) runs on the workers and is sized by the job queue, not by this test.
+
+## Verification (this repository's checks)
+
+Measured in this repository's 4-core container (API, PostgreSQL 16 and the load generator on the same machine):
+
+- **Test suite on PostgreSQL:** 359 passed, 36 skipped (SQLite-only: the v0.1 migration test), 0 failed, against a
+  fresh UTF8 database; the same suite on SQLite as before.
+- **Backup / restore drill:** passes on SQLite and on PostgreSQL (pg_dump -> new database -> pg_restore -> the
+  platform boots on it, logs in, every dataset loads, row counts equal); a tampered file in the backup is refused
+  before anything is written (`tests/test_production.py`).
+- **Object storage:** a dataset written on one machine loads on another (local copy removed), a finished job's
+  package and build come back on the API machine once (`tests/test_production.py`, S3 API via moto).
+- **Load test, 20 users for 30 s, reads + 1 write per 50 requests:**
+
+  | Layout | Requests | Throughput | Errors | p95 | p99 |
+  |---|---|---|---|---|---|
+  | SQLite, 1 API process | 4,524 | 150 req/s | 0 | 294 ms | 413 ms |
+  | PostgreSQL, 4 API processes | 4,599 | 152 req/s | 0 | 220 ms | 300 ms |
+
+  The machine (shared by server, database and load generator) is the limit at this size; a production API with its
+  own cores and a managed database scales with API replicas. Per-request database connections (no pool yet) are the
+  next thing to profile.
+- **Found and fixed by the load test:** several API processes starting at once on an empty install raced to create
+  the default organisation and one crashed (stopping the whole server); start-up work now runs under
+  `db.exclusive()` (a PostgreSQL advisory lock or a file lock), tested with four processes starting together.
+- **Found and fixed by the PostgreSQL run:** text came back as bytes on a non-UTF8 database (now refused with a clear
+  message); migrations were rolled back by an implicit transaction (now an explicit one on an autocommit connection).

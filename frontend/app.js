@@ -1568,7 +1568,8 @@ route(/^\/automl$/, async (el) => {
         <div><span class="small muted">Architecture library (fit checked on the chosen dataset)</span><div id="aarch" class="row" style="flex-wrap:wrap;gap:8px;margin-top:4px"><span class="small muted">loading…</span></div></div>
         <div><span class="small muted">Model pool / Studio templates</span><div id="atpl" class="row" style="flex-wrap:wrap;gap:8px;margin-top:4px"></div></div>
         <label class="f">Custom spec (JSON list of layers, SAI operators only; e.g. <span class="mono">[{"op":"conv","out":16,"k":5},{"op":"maxpool","k":2},{"op":"gap"}]</span>)<textarea id="aspec" rows="3" class="mono" placeholder="optional"></textarea></label>
-        <p class="small muted">The search tunes each architecture's width (×0.5 to ×2) and training settings; every configuration is costed with SAI's plan search on the boards above, so the RAM / flash / latency limits and objectives apply. Classification and regression.</p>
+        <label class="small"><input type="checkbox" id="astruct" checked> also search their structure: depth (×0.5 to ×1.5 feature layers), kernel sizes (±2) and dilation (×2), not only width</label>
+        <p class="small muted">The search tunes each architecture's width (×0.5 to ×2), structure and training settings (pick "evolution" under Search options to explore structures by mutation); every variant uses SAI operators only and is costed with SAI's plan search on the boards above before it trains, so the RAM / flash / latency limits and objectives apply.</p>
       </div></details>
       <div><b class="small">Profile with SAI on</b> ${sys.targets.filter((t) => ["md6605", "cortex-m7"].includes(t.id)).map((t) => `<label class="small"><input type="checkbox" data-at="${t.id}" checked> ${esc(t.name)}</label>`).join(" ")} ${cap.sai ? "" : `<span class="badge b-warn">SAI not available: resources unknown</span>`}</div>
       <div class="grid g3"><label class="f">Max RAM (B)<input id="acr" type="number"></label><label class="f">Max flash (B)<input id="acf" type="number"></label><label class="f">Max latency (ms)<input id="acl" type="number" step="any"></label></div>
@@ -1616,9 +1617,10 @@ route(/^\/automl$/, async (el) => {
     if (!ds) { $("#aarch").innerHTML = ""; return; }
     const kind = (ds.shape || [])[1] === 1 ? "timeseries" : "2d";
     const lib = await api(`/api/architectures?dataset_id=${encodeURIComponent(ds.id)}`).catch(() => ({ architectures: [] }));
-    const rows = lib.architectures.filter((a) => a.inputs.includes(kind) && a.tasks.some((t) => t === "classification" || t === "regression"));
+    const want = ds.task === "anomaly" ? ["anomaly"] : ["classification", "regression"];   // anomaly: autoencoders
+    const rows = lib.architectures.filter((a) => (a.inputs.includes(kind) || (ds.task === "anomaly" && a.inputs.includes("features"))) && a.tasks.some((t) => want.includes(t)));
     $("#aarch").innerHTML = rows.map((a) => { const ok = !a.fit || a.fit.ok; return `<label class="small" style="opacity:${ok ? 1 : .45}" title="${esc(ok ? `${fmt(a.fit && a.fit.params)} parameters · ${a.summary || ""}` : a.fit.reason)}"><input type="checkbox" data-aa="${esc(a.id)}" ${ok ? "" : "disabled"}> ${esc(a.name)}${a.source === "custom" ? ` <span class="badge b-info">yours</span>` : ""}</label>`; }).join("") || `<span class="small muted">no library architecture for ${esc(kind)} input</span>`;
-    const tpls = catalog.filter((t) => ((t.input || {}).height === 1) === (kind === "timeseries") && ["classification", "regression"].includes(t.task));
+    const tpls = catalog.filter((t) => ((t.input || {}).height === 1) === (kind === "timeseries") && want.includes(t.task));
     $("#atpl").innerHTML = tpls.flatMap((t) => Object.keys(t.variants || {}).map((sz) => `<label class="small"><input type="checkbox" data-atp="${esc(t.id)}|${esc(sz)}"> ${esc(t.name)} · ${esc(sz)}</label>`)).join("") || `<span class="small muted">none for this input</span>`;
   };
   $("#ad").onchange = () => drawArch(); drawArch();
@@ -1657,7 +1659,7 @@ route(/^\/automl$/, async (el) => {
       scheduler: $("#asch").value || null, anomaly_far: +$("#afar").value || 0.01,
       architectures: $$("[data-aa]").filter((x) => x.checked).map((x) => x.dataset.aa),
       templates: $$("[data-atp]").filter((x) => x.checked).map((x) => { const [t, sz] = x.dataset.atp.split("|"); return { template: t, size: sz }; }),
-      custom_specs: customSpecs,
+      custom_specs: customSpecs, arch_structure: $("#astruct").checked,
       ensemble: $("#aens").checked, distill: $("#adst").checked, warm_start: +$("#aws").value || 0,
       sampler: $("#asmp").value, advisor: $("#aadv").checked, int4: $("#ai4").checked, augment: $("#aaug").checked, robust_select: $("#arob").checked,
       front_end: { window: ints($("#awin").value), decimate: ints($("#adec").value), stft_nfft: ints($("#astft").value), stft_bands: ints($("#aband").value),

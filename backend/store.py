@@ -130,6 +130,8 @@ def delete_dataset(did: str):
     from . import config
     if not re.fullmatch(r"ds_[0-9a-f]{10}", did):
         raise ValueError("bad dataset id")
+    from . import blobstore
+    blobstore.delete_dir(config.DATA_DIR / "datasets" / did)
     with db.conn() as c:
         c.execute("DELETE FROM datasets WHERE id=?", (did,))
     shutil.rmtree(config.DATA_DIR / "datasets" / did, ignore_errors=True)

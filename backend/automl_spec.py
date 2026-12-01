@@ -23,7 +23,9 @@ from . import archspec
 PREFIX = "arch__"
 WIDTHS = [0.5, 0.75, 1.0, 1.5, 2.0]
 TASKS = {"classification": ("sequence_classification", "image_classification"),
-         "regression": ("sequence_regression", "image_regression")}
+         "regression": ("sequence_regression", "image_regression"),
+         "detection": ("anomaly_detection",)}
+MAX_AE_VALUES = 4096                  # reconstruction head size the engine's autoencoders allow
 
 
 def candidate_id(source: str, key: str) -> str:
@@ -60,8 +62,52 @@ def scale_layers(layers: list, width: float) -> list:
     return out
 
 
-def spec_for(layers: list, input_spec: dict, n_out: int, width: float = 1.0) -> dict:
-    """The normalized architecture spec of a custom candidate on the study's input (engine input_spec)."""
+FEATURE_OPS = ("conv", "dwconv", "pwconv", "residual", "lstm", "gru", "rnn", "attention")
+DEPTHS = [0.5, 0.75, 1.0, 1.5]
+KERNEL_DELTAS = [-2, 0, 2]
+DILATIONS = [1, 2]
+
+
+def restructure(layers: list, depth: float = 1.0, kernel: int = 0, dilation: int = 1) -> list:
+    """Structural variants of an architecture, all from SAI operators (archspec decides whether they build):
+    depth < 1 keeps the first feature layers (conv, dwconv, pwconv, residual, recurrent, attention) and the tail
+    after the last one (gap / fc / dropout); depth > 1 repeats the last feature layer (stride 1, same width);
+    kernel adds an even delta to every kernel > 1 (parity kept); dilation multiplies the dilation of every
+    convolution with a kernel > 1."""
+    out = [dict(x) for x in layers]
+    fi = [i for i, x in enumerate(out) if x.get("op") in FEATURE_OPS]
+    if fi and abs(float(depth) - 1.0) > 1e-9:
+        last = out[fi[-1]]
+        if depth < 1:
+            n = max(1, math.ceil(float(depth) * len(fi)))
+            keep = out[:fi[n - 1] + 1]
+            if keep[-1].get("op") in archspec.RECURRENT and last.get("op") in archspec.RECURRENT:
+                keep[-1]["sequences"] = last.get("sequences", False)      # ends the sequence part like the original
+            out = keep + out[fi[-1] + 1:]
+        else:
+            extra = max(1, int(round((float(depth) - 1.0) * len(fi))))
+            copy = {**last, **({"stride": 1} if last.get("op") in ("conv", "dwconv") else {})}
+            if last.get("op") in archspec.RECURRENT:          # the copies run before it and pass the sequence on
+                copies = [{**last, "sequences": True} for _ in range(extra)]
+                out = out[:fi[-1]] + copies + out[fi[-1]:]
+            else:
+                out = out[:fi[-1] + 1] + [dict(copy) for _ in range(extra)] + out[fi[-1] + 1:]
+    for x in out:
+        if x.get("op") in ("conv", "dwconv", "residual") and int(x.get("k", 3)) > 1:
+            if kernel:
+                x["k"] = min(31, max(1, int(x.get("k", 3)) + int(kernel)))
+            if int(dilation) > 1 and x["op"] != "residual" and int(x.get("k", 3)) > 1:
+                x["dilation"] = int(x.get("dilation", 1)) * int(dilation)
+    return out
+
+
+def spec_for(layers: list, input_spec: dict, n_out: int, width: float = 1.0, structure: dict | None = None) -> dict:
+    """The normalized architecture spec of a custom candidate on the study's input (engine input_spec), at a
+    width multiplier and, with `structure` ({"depth", "kernel", "dilation"}), a structural variant."""
+    st = structure or {}
+    if st:
+        layers = restructure(layers, float(st.get("depth", 1.0)), int(st.get("kernel", 0)),
+                             int(st.get("dilation", 1)))
     if input_spec.get("kind") == "image":
         inp = {"channels": int(input_spec["channels"]), "height": int(input_spec["height"]),
                "width": int(input_spec["width"])}
@@ -91,7 +137,7 @@ def sources(p: dict, org_id: str | None) -> list[dict]:
         if not tpl or size not in (tpl.get("variants") or {}):
             raise ValueError(f"template size {t!r} not found in the model pool")
         out.append({"name": f"{tpl.get('name', tpl['id'])} ({size})", "layers": tpl["variants"][size],
-                    "source": "pool", "key": f"{tpl['id']}_{size}"})
+                    "source": "pool", "key": f"{tpl['id']}_{size}", "tasks": [tpl.get("task") or "classification"]})
     for i, s in enumerate(p.get("custom_specs") or []):
         if not isinstance(s, dict) or not isinstance(s.get("layers"), list) or not s["layers"]:
             raise ValueError(f"custom_specs[{i}]: needs a non-empty layers list")
@@ -100,45 +146,70 @@ def sources(p: dict, org_id: str | None) -> list[dict]:
     return out
 
 
-def models_for(srcs: list[dict], task: str, input_spec: dict, n_out: int) -> tuple[list[dict], list[dict]]:
+def models_for(srcs: list[dict], task: str, input_spec: dict, n_out: int,
+               structure: bool = True) -> tuple[list[dict], list[dict]]:
     """Study-config models for the custom architectures that build on this input ({"id", "reason"} for the rest).
-    A spec must build at its own width (1.0); the widths it cannot build at are skipped per trial."""
+    A spec must build as given; variants (width, and with `structure` depth / kernel / dilation) that do not build
+    are skipped per trial with the reason. Every variant is costed with SAI's plans before it trains."""
     models, skipped = [], []
     base = task.split("_", 1)[-1]
     for s in srcs:
         cid = candidate_id(s["source"], s["key"])
+        anomaly = task == "anomaly_detection"
         if base not in TASKS:
-            skipped.append({"id": cid, "name": s["name"], "reason": f"custom architectures support classification "
-                                                                    f"and regression, not {task}"})
+            skipped.append({"id": cid, "name": s["name"], "reason": f"custom architectures support classification, "
+                                                                    f"regression and anomaly detection, not {task}"})
             continue
-        if s.get("tasks") and base not in s["tasks"]:
+        want = "anomaly" if anomaly else base
+        if s.get("tasks") and want not in s["tasks"]:
             skipped.append({"id": cid, "name": s["name"], "reason": f"made for {', '.join(s['tasks'])}"})
             continue
         kind = "2d" if input_spec.get("kind") == "image" else "timeseries"
-        if s.get("inputs") and kind not in s["inputs"]:          # the library entry's declared inputs
-            skipped.append({"id": cid, "name": s["name"],
+        dense = all(x.get("op") in ("fc", "dropout") for x in s["layers"])
+        if s.get("inputs") and kind not in s["inputs"] and not ("features" in s["inputs"] and dense):
+            skipped.append({"id": cid, "name": s["name"],            # (dense networks read any flat vector)
                             "reason": f"made for {', '.join(s['inputs'])} input, not {kind}"})
             continue
+        size = ae_size(input_spec)
+        if anomaly and size > MAX_AE_VALUES:
+            skipped.append({"id": cid, "name": s["name"], "reason": f"an autoencoder reconstructs {size} input "
+                                                                    f"values (at most {MAX_AE_VALUES})"})
+            continue
         try:
-            spec = spec_for(s["layers"], input_spec, n_out)
+            spec = spec_for(s["layers"], input_spec, size if anomaly else n_out)
         except (archspec.SpecError, KeyError, TypeError, ValueError) as e:
             skipped.append({"id": cid, "name": s["name"], "reason": f"does not build on this input: {e}"})
             continue
         image = input_spec.get("kind") == "image"
         models.append({
-            "id": cid, "family": "spec", "adapter": "backend.automl_spec:SpecAdapter",
-            "tasks": [t for t in TASKS[base] if t.startswith("image") == image],
+            "id": cid, "family": "spec_ae" if anomaly else "spec",
+            "adapter": "backend.automl_spec:SpecAEAdapter" if anomaly else "backend.automl_spec:SpecAdapter",
+            "tasks": list(TASKS["detection"]) if anomaly else [t for t in TASKS[base] if t.startswith("image") == image],
             "input_kind": "image_raw" if image else "sequence_raw", "fit_mode": "iterative",
             "deploy": {"sai": "xmodels" if spec.get("layout") == "sequence" else "core", "onnx": False,
-                       "int8_twin": spec.get("layout") != "sequence"},
+                       "int8_twin": True},
             "space": [{"name": "width", "kind": "categorical", "choices": WIDTHS, "default": 1.0},
+                      *(_structure_space(s["layers"]) if structure else []),
                       {"name": "lr", "kind": "float", "low": 1e-4, "high": 3e-3, "log": True, "default": 1e-3},
                       {"name": "weight_decay", "kind": "float", "low": 1e-6, "high": 1e-2, "log": True,
                        "default": 1e-4},
                       {"name": "batch", "kind": "categorical", "choices": [32, 64, 128], "default": 64}],
-            "options": {"layers": s["layers"], "name": s["name"], "source": s["source"], "key": s["key"]},
+            "options": {"layers": s["layers"], "name": s["name"], "source": s["source"], "key": s["key"],
+                        "anomaly": anomaly},
             "license": "customer / platform architecture", "notes": f"{s['source']} architecture: {s['name']}"})
     return models, skipped
+
+
+def _structure_space(layers: list) -> list:
+    """The structural parameters that change something in this architecture."""
+    sp = []
+    if any(x.get("op") in FEATURE_OPS for x in layers):
+        sp.append({"name": "depth", "kind": "categorical", "choices": DEPTHS, "default": 1.0})
+    if any(x.get("op") in ("conv", "dwconv", "residual") and int(x.get("k", 3)) > 1 for x in layers):
+        sp.append({"name": "kernel", "kind": "categorical", "choices": KERNEL_DELTAS, "default": 0})
+    if any(x.get("op") in ("conv", "dwconv") and int(x.get("k", 3)) > 1 for x in layers):
+        sp.append({"name": "dilation", "kind": "categorical", "choices": DILATIONS, "default": 1})
+    return sp
 
 
 def to_spec(candidate_id: str, cfg: dict, input_spec: dict) -> dict:
@@ -153,8 +224,17 @@ def to_spec(candidate_id: str, cfg: dict, input_spec: dict) -> dict:
     layers = (c.options or {}).get("layers")
     if not layers:
         raise ValueError(f"unsupported: {candidate_id} has no architecture spec")
-    n_out = int(input_spec.get("n_out") or 1)
-    return spec_for(layers, input_spec, n_out, float(cfg.get("width", 1.0)))
+    n_out = ae_size(input_spec) if (c.options or {}).get("anomaly") else int(input_spec.get("n_out") or 1)
+    return spec_for(layers, input_spec, n_out, float(cfg.get("width", 1.0)), cfg)
+
+
+def ae_size(input_spec: dict) -> int:
+    """Values an autoencoder reconstructs: the whole window (C * T) or frame (C * H * W)."""
+    if input_spec.get("kind") == "image":
+        return int(input_spec["channels"]) * int(input_spec["height"]) * int(input_spec["width"])
+    if input_spec.get("kind") == "tabular":
+        return len(input_spec["features"])
+    return int(input_spec["channels"]) * int(input_spec["window"])
 
 
 # ---- the engine adapter -----------------------------------------------------------------------------------------
@@ -206,4 +286,38 @@ class SpecAdapter(_deep_adapter()):
     def _build(self, c_in, T, n_out, config):
         ispec = ({"kind": "image", "channels": int(c_in), "height": int(T[0]), "width": int(T[1])}
                  if isinstance(T, list) else {"kind": "sequence", "channels": int(c_in), "window": int(T)})
-        return _torch_module(spec_for(self.options["layers"], ispec, n_out, float(config.get("width", 1.0))))
+        return _torch_module(spec_for(self.options["layers"], ispec, n_out, float(config.get("width", 1.0)), config))
+
+
+def _ae_base():
+    from .automl_bridge import engine
+    engine()
+    from sai_automl.adapters.anomaly import AEAnomaly
+    return AEAnomaly
+
+
+class SpecAEAdapter(_ae_base()):
+    """Engine anomaly adapter for an autoencoder architecture (library ae-*, or any spec): trained on normal
+    windows to reconstruct them (the spec's head outputs C * T values), scored by reconstruction error; the
+    engine calibrates the alarm threshold as for its own autoencoder."""
+    family = "spec_ae"
+
+    def __init__(self, task=None, n_classes=0, classification=False, causal=True, options=None):
+        super().__init__()
+        self.task, self.options = task, dict(options or {})
+
+    def _build(self, c_in, T, config):
+        import torch
+        ispec = ({"kind": "image", "channels": int(c_in), "height": int(T[0]), "width": int(T[1])}
+                 if isinstance(T, list) else {"kind": "sequence", "channels": int(c_in), "window": int(T)})
+        inner = _torch_module(spec_for(self.options["layers"], ispec, ae_size(ispec),
+                                       float(config.get("width", 1.0)), config))
+
+        class Recon(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, x):
+                return self.inner(x).reshape(x.shape)
+        return Recon()

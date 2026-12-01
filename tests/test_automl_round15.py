@@ -59,7 +59,7 @@ def test_sources_are_checked_on_the_real_input_with_reasons():
     assert "2d" in why["lib 2d"] and "regression" in why["regression only"]
     assert "does not build" in why["too deep"] and "does not build" in why["bad op"]
     _, sk = automl_spec.models_for(srcs[:1], "anomaly_detection", {"kind": "sequence", "channels": 3, "window": 64}, 4)
-    assert "classification and regression" in sk[0]["reason"]
+    assert "made for classification" in sk[0]["reason"]                  # anomaly needs an autoencoder (round 16)
 
 
 def _windows(n=90, C=2, T=64, seed=0):

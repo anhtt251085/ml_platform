@@ -14,3 +14,6 @@ flatbuffers>=23
 PyYAML>=6,<7          # multi-model workload manifests (backend/multimodel.py)
 scikit-learn>=1.4    # AutoML engine (automl/sai_automl): classical candidates
 optuna>=3.6          # AutoML engine: TPE search
+psycopg[binary]>=3.1  # PostgreSQL (SAI_PLATFORM_DB_URL): API and workers on several machines (backend/db.py)
+boto3>=1.34           # S3-compatible object storage (SAI_PLATFORM_S3_BUCKET) for datasets and job files
+moto>=5               # tests: an in-process S3 for backend/blobstore.py

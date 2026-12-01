@@ -34,7 +34,8 @@ SINGLE_ORG = "org_customer"
 @app.on_event("startup")
 def _startup():
     db.init()
-    auth.bootstrap()
+    with db.exclusive("bootstrap"):          # several API processes / machines start at once: one creates the defaults
+        auth.bootstrap()
     if config.MODE == "single" and auth.org(SINGLE_ORG) is None:
         auth.create_org(config.SINGLE_ORG_NAME, "professional", SINGLE_ORG)
     if config.SIM_BOARDS and _started["sim"] is None:
@@ -66,6 +67,9 @@ def _job(jid: str, u: dict, log_after: int = 0, metrics_after: int | None = None
     if not j:
         raise HTTPException(404, "unknown job")
     _own(u, j.get("org_id"), "job")
+    if j.get("status") in ("succeeded", "failed", "cancelled"):   # files written by a worker on another machine
+        from . import blobstore
+        blobstore.ensure_job(jid, finished=True)
     return j
 
 def _model_io(d: dict, pcfg: dict):

@@ -254,6 +254,7 @@ def test_queue_claim_is_exclusive_and_cancellable():
         pipeline.pause_workers(False)
 
 
+@pytest.mark.skipif(bool(os.environ.get("SAI_PLATFORM_DB_URL")), reason="builds a v0.1 SQLite file by hand")
 def test_migration_from_v01_database(tmp_path, monkeypatch):
     import sqlite3
     from backend import config, db
