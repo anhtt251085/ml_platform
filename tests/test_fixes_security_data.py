@@ -500,10 +500,11 @@ def test_approval_decisions_are_atomic_and_history_is_indexed(monkeypatch):
         hist = c.get(f"/api/packages/{jid}", headers=hs["engineer"]).json()["history"]
         assert [h["action"] for h in hist] == ["package_revoked", "package_approved", "package_requested"]
         assert all(h["target"] == jid for h in hist)
-        with db.conn() as cx:
-            plan = " ".join(str(tuple(r)) for r in cx.execute(
-                "EXPLAIN QUERY PLAN SELECT * FROM audit WHERE target=? ORDER BY ts DESC", (jid,)))
-        assert "audit_target_i" in plan
+        if not db.postgres():                     # the query plan uses the index (SQLite's EXPLAIN syntax)
+            with db.conn() as cx:
+                plan = " ".join(str(tuple(r)) for r in cx.execute(
+                    "EXPLAIN QUERY PLAN SELECT * FROM audit WHERE target=? ORDER BY ts DESC", (jid,)))
+            assert "audit_target_i" in plan
 
 
 # ---- AutoML plan quotas -------------------------------------------------------------------------------------------

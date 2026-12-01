@@ -119,6 +119,7 @@ def test_finished_job_files_reach_the_api_machine(s3):
 
 
 # ---- backup / restore drill -----------------------------------------------------------------------------------------
+@pytest.mark.skipif(bool(os.environ.get("SAI_PLATFORM_DB_URL")), reason="the SQLite drill (PostgreSQL: the drill test above)")
 def test_backup_restore_drill_on_sqlite():
     from fastapi.testclient import TestClient
 

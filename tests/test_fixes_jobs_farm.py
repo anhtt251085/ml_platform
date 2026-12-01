@@ -147,10 +147,17 @@ def test_claim_skips_a_run_taken_by_another_agent_meanwhile(monkeypatch, quiet_l
             if not state["raced"] and sql.startswith("SELECT * FROM hil_runs WHERE status='queued'"):
                 rows = cur.fetchall()
                 state["raced"] = True               # another agent's claim of the oldest run lands right now
-                other = sqlite3.connect(config.DB_PATH, timeout=30)
-                other.execute("UPDATE hil_runs SET status='running', board_id='OTHER-BOARD' WHERE id=?", (first["id"],))
-                other.commit()
-                other.close()
+                if db.postgres():                   # another connection: a separate PostgreSQL session
+                    import psycopg
+                    with psycopg.connect(config.DB_URL, autocommit=True) as other:
+                        other.execute("UPDATE hil_runs SET status='running', board_id='OTHER-BOARD' WHERE id=%s",
+                                      (first["id"],))
+                else:
+                    other = sqlite3.connect(config.DB_PATH, timeout=30)
+                    other.execute("UPDATE hil_runs SET status='running', board_id='OTHER-BOARD' WHERE id=?",
+                                  (first["id"],))
+                    other.commit()
+                    other.close()
 
                 class _Rows:
                     def fetchall(self_inner):
@@ -283,7 +290,7 @@ def test_job_logs_are_unique_per_seq_and_log_recovers():
     jid = _insert_job()
     with db.conn() as c:
         c.execute("INSERT INTO job_logs VALUES (?,?,?,?)", (jid, 1, db.now(), "a"))
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(db.IntegrityError):
         with db.conn() as c:
             c.execute("INSERT INTO job_logs VALUES (?,?,?,?)", (jid, 1, db.now(), "b"))
     ctx = jobqueue.Ctx(jid, "devboard", "w-test")
@@ -304,7 +311,7 @@ def test_job_logs_migration_dedupes_existing_rows(tmp_path):
         con.execute(stmt)
     rows = sorted(con.execute("SELECT job_id, seq FROM job_logs").fetchall())
     assert rows == [("j1", 1), ("j1", 2), ("j2", 1)]
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(db.IntegrityError):
         con.execute("INSERT INTO job_logs VALUES ('j1', 2, 0, 'dup')")
     assert not con.execute("SELECT name FROM sqlite_master WHERE name='job_logs_dedup'").fetchall()
 
