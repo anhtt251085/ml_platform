@@ -131,7 +131,9 @@ def test_board_runs_calibrate_the_front_end_time_estimate():
           "input_scale": 0.01}
     before = automl_bridge.add_frontend({"ram_bytes": 1000, "latency_ms": 1.0}, fe, "md6605")["frontend"]
     assert "heuristic" in before["evidence"]["latency_ms"]
-    run = boards.request_run("job_cal", "md6605", None, {"frontend": True, "frontend_estimate": {
+    # the board's kind (emulated) comes from its registration, not from the result's flags
+    boards.register("lab-cal", [{"id": "EMU-CAL-01", "target": "md6605", "emulated": True}])
+    run = boards.request_run("job_cal", "md6605", "EMU-CAL-01", {"frontend": True, "frontend_estimate": {
         "kind": "logband_stft_stream", "ops": before["ops"]}})
     boards.complete(run["id"], {"ok": True, "emulated": True, "outputs": [], "frontend_cycles": 30 * before["ops"],
                                 "cycles": 1000, "config": {"counts": "instructions"}})

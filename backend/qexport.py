@@ -74,7 +74,9 @@ class _Builder:
         self.nodes.append(helper.make_node("DequantizeLinear", [self.const(wq, "w"), self.const(ws, "ws"),
                                                                self.const(np.zeros(cout, np.int8), "wz")], [wf], axis=axis_w))
         bs = (np.float32(self.q[x][0]) * ws).astype(np.float32)
-        bq = np.clip(np.round(b / bs), -2**31, 2**31 - 1).astype(np.int32)
+        # float64: in float32, 2**31 - 1 rounds up to 2**31 and the cast wraps it to INT32_MIN
+        i32 = np.iinfo(np.int32)
+        bq = np.clip(np.round(np.asarray(b, np.float64) / bs.astype(np.float64)), i32.min, i32.max).astype(np.int32)
         bf = f"{y}__bf"
         self.nodes.append(helper.make_node("DequantizeLinear", [self.const(bq, "b"), self.const(bs, "bs"),
                                                                self.const(np.zeros(cout, np.int32), "bz")], [bf], axis=0))

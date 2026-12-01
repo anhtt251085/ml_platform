@@ -55,9 +55,10 @@ def _app_header(pre: dict, tpl: dict, deployable: bool = True) -> str:
             "   (approximate: use sai_app_prepare() from sai_app_prepare.h for the exact training preprocessing). */",
             "static const int32_t sai_app_a_q16[] = { " + ", ".join(str(q16(v)) for v in a) + " };",
             "static const int32_t sai_app_b_q16[] = { " + ", ".join(str(q16(v)) for v in b) + " };", "",
+            "#define SAI_APP_HAS_Q16 1",
             "static inline int8_t sai_app_quantize(int32_t raw, int c) {",
             "    int64_t v = (int64_t)raw * sai_app_a_q16[c] + sai_app_b_q16[c];",
-            "    int32_t q = (int32_t)((v + (v >= 0 ? 32768 : -32768)) / 65536);",
+            "    int64_t q = (v + (v >= 0 ? 32768 : -32768)) / 65536;     /* clamped in 64 bits: no wrap */",
             "    return (int8_t)(q < -128 ? -128 : q > 127 ? 127 : q);", "}", ""] if int_ok else
           ["/* No Q16 integer path: this input scaling does not fit Q16.16. Use sai_app_prepare() (float). */", ""]),
         "/* Floating-point version for float sensor units (MCUs with an FPU). */",
@@ -93,6 +94,7 @@ def _example_main(pre: dict, tpl: dict) -> str:
         return _example_main_frontend(pre, tpl, fe)
     return f"""/* Minimal integration of the generated model ({tpl['name']}). Link lib/libsai_model.a (or the sources
    in model/) and call sai_infer() once per window. No heap; the workspace is a static array. */
+#include <stddef.h>
 #include <stdint.h>
 #include "model/sai_model.h"
 #include "sai_app.h"
@@ -109,9 +111,14 @@ int sai_setup(void) {{
 
 /* raw[c * T + t]: one window, channel-major, in sensor units. */
 int sai_infer(const int32_t *raw, int T) {{
+    if (T <= 0 || (size_t)SAI_APP_CHANNELS * (size_t)T > sizeof input) return -1;
     for (int c = 0; c < SAI_APP_CHANNELS; c++)
         for (int t = 0; t < T; t++)
+#ifdef SAI_APP_HAS_Q16
             input[c * T + t] = sai_app_quantize(raw[c * T + t], c);
+#else       /* no Q16.16 integer path for this scaling: the float quantizer */
+            input[c * T + t] = sai_app_quantize_f((float)raw[c * T + t], c);
+#endif
     size_t ni, no;
     const int64_t *si = sai_model_input_shape(0, &ni), *so = sai_model_output_shape(0, &no);
     sai_tensor_view_t in = {{ input, sizeof input, si, ni, SAI_MODEL_INPUT0_DTYPE }};

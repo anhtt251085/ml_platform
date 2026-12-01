@@ -70,16 +70,30 @@ def _raw_windows(job: dict, m: inference.ProjectModel, inputs: dict) -> tuple[np
     raise ValueError("source must be dataset, recording or values")
 
 
+def hil_build_for(jobdir, target: str, objective: str, plan: str | None = None,
+                  candidate: str | None = None) -> "Path":
+    """The job's model compiled for another target, cached per (target, objective, plan, candidate): the fast
+    devboard build and a plan-specific board run never share a directory, so a board run's measurement is stored
+    under the plan digest of the program it actually ran (read from the build's manifest)."""
+    import hashlib
+    import json
+    from pathlib import Path
+    key = hashlib.sha256(json.dumps([objective, plan, candidate]).encode()).hexdigest()[:12]
+    d = Path(jobdir) / f"hil_build_{target}_{key}"
+    if not (d / "manifest.json").exists():
+        if d.exists():                        # a half-written earlier attempt
+            shutil.rmtree(d, ignore_errors=True)
+        sai_engine.compile_build(Path(jobdir) / "model.onnx", target, objective, d, plan, candidate)
+    return d
+
+
 def build_dir_for(job: dict, target: str) -> "Path":
     from pathlib import Path
     jobdir = config.DATA_DIR / "jobs" / job["id"]
     sel = job["result"]["selected"]
     if target == sel["target"]:
         return jobdir / "build"
-    d = jobdir / f"hil_build_{target}"
-    if not (d / "manifest.json").exists():
-        sai_engine.compile_build(jobdir / "model.onnx", target, "fast", d)
-    return Path(d)
+    return Path(hil_build_for(jobdir, target, "fast"))
 
 
 def run(ctx, p: dict):

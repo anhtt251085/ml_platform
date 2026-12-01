@@ -22,6 +22,7 @@ def main():
     db.init()
     kinds = [k for k in a.kinds.split(",") if k] or None
     pipeline.requeue_stale()
+    pipeline.requeue_own_host()          # jobs a crashed or restarted worker on this host left 'running'
     threads = [threading.Thread(target=pipeline.work_forever,
                                 args=(f"{socket.gethostname()}:{os.getpid()}:w{i}", kinds), daemon=True)
                for i in range(a.threads)]

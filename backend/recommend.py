@@ -232,7 +232,7 @@ def cost(cands: list[dict], prof: dict, n_outputs: int, targets: list[str], goal
     plan_goal = goal if goal in ("fastest", "min-ram", "min-flash") else "balanced"
     for i, c in enumerate(cands):
         if cancelled():
-            raise RuntimeError("cancelled")
+            raise InterruptedError("cancelled")      # the job shows as cancelled, not failed
         spec = archspec.normalize({"input": inp, "layers": c["layers"], "outputs": n_outputs})
         torch.manual_seed(0)
         net = archspec.SpecNet(spec)
