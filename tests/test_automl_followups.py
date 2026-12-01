@@ -59,7 +59,8 @@ def test_training_with_field_variation_and_robust_selection(tmp_path):
     assert all(t["result"]["metric_basis"].startswith("robust") and t["result"]["primary_robust"] is not None for t in tr)
     m = [json.loads(line) for line in (aml.study.dir / "trials" / str(tr[0]["id"]) / "metrics.jsonl").read_text().splitlines()]
     folds = json.loads((aml.study.dir / "data" / "folds.json").read_text())
-    assert m[0]["n_train"] == 2 * len(folds[0][0])                         # training part doubled, validation not
+    # training part (minus its inner early-stopping split, M14) doubled, validation not
+    assert m[0]["n_train"] == 2 * (len(folds[0][0]) - m[0]["n_early_stop"]) and m[0]["n_early_stop"] > 0
     lb = aml.leaderboard()
     assert lb[0]["metric_basis"].startswith("robust") and lb[0]["augmented"]
     man = aml.freeze()

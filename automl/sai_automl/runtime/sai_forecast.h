@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE. */
 /* SAI AutoML on-device forecasting runtime: online exponential smoothing (ets_online) and the Theta method
-   (theta_online). The state is updated once per sample (O(1) time, 48 bytes + 4 bytes per season step) and a
+   (theta_online). The state is updated once per sample (O(1) time, 72 bytes + 4 bytes per season step) and a
    forecast of the next H steps can be read at any moment. Parameters are global, fitted by the AutoML engine and
    generated as a header (sai_forecast_model.h). Same recursion as sai_automl/online.py, in float32.
    No heap, no libc, no math library. */
@@ -27,9 +27,10 @@ typedef struct {
 typedef struct {
     const sai_fc_params_t *p;
     float *s;          /* season[m], the caller's */
-    uint32_t t;        /* samples seen */
-    float l, b, last;
-    float mt, my, cty, vt, decay;   /* Theta: running slope (Welford) and (1 - alpha)^updates */
+    uint32_t t;        /* samples seen, saturating at UINT32_MAX (never wraps back into the initialisation) */
+    uint32_t ph;       /* season phase: samples seen mod m (wraps on its own, independent of t) */
+    float l, b, last, decay;        /* level, trend, last sample; Theta: (1 - alpha)^updates */
+    double wn, mt, my, cty, vt;     /* Theta: running slope of y on t (Welford in double: no float32 drift) */
 } sai_fc_state_t;
 
 /* 0 on success, -1 on bad parameters. season: p->season floats. */

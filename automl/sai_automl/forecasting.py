@@ -538,7 +538,14 @@ def run_trial(spec: dict, ds: Dataset, cand, tdir, t0, cost_fn) -> dict:
 def conformal(abs_resid: np.ndarray, alpha: float) -> dict:
     from .calibration import conformal_quantile
     q = [conformal_quantile(abs_resid[:, h], 1 - alpha) for h in range(abs_resid.shape[1])]
-    return {"method": "split_conformal_per_horizon", "alpha": alpha, "q_by_horizon": q, "n": int(len(abs_resid))}
+    bad = [h + 1 for h, v in enumerate(q) if not np.isfinite(v)]
+    out = {"method": "split_conformal_per_horizon", "alpha": alpha, "q_by_horizon": q, "n": int(len(abs_resid)),
+           "calibrated": not bad}
+    if bad:                     # ceil((n + 1)(1 - alpha)) > n: no finite bound reaches the level with n backtests
+        out["uncalibrated_horizons"] = bad
+        out["note"] = (f"{len(abs_resid)} development backtests are too few for {100 * (1 - alpha):g} % coverage: "
+                       f"the interval is unbounded (uncalibrated) at horizon(s) {bad}")
+    return out
 
 
 def evaluate(ds_dev: Dataset, ds_test: Dataset, cfg: dict, ad, trial_cfg: dict, cal: dict | None,
@@ -567,9 +574,16 @@ def evaluate(ds_dev: Dataset, ds_test: Dataset, cfg: dict, ad, trial_cfg: dict, 
     Q = np.concatenate(quants) if all(q is not None for q in quants) else None
     m = metrics(b, P, Q, fs["quantiles"], fs["season"])
     if Q is None and cal and cal.get("q_by_horizon"):
-        qh = np.asarray(cal["q_by_horizon"])
-        m["conformal_coverage"] = float(np.mean(np.abs(P - b.y_out) <= qh[None, :]))
+        qh = np.asarray(cal["q_by_horizon"], np.float64)
+        fin = np.isfinite(qh)
         m["conformal_target"] = 1 - cal["alpha"]
+        m["conformal_calibrated"] = bool(fin.all())
+        if fin.any():           # coverage over the calibrated horizons only: an infinite bound covers by construction
+            m["conformal_coverage"] = float(np.mean(np.abs(P - b.y_out)[:, fin] <= qh[None, fin]))
+        else:
+            m["conformal_coverage"] = None
+        if not fin.all():
+            m["conformal_uncalibrated_horizons"] = [int(h) + 1 for h in np.flatnonzero(~fin)]
     per = {}
     for s in sorted(set(b.series), key=str):
         k = np.array([x == s for x in b.series])

@@ -147,7 +147,8 @@ def test_image_classification_with_a_2d_cnn(tmp_path):
     st = aml.study
     assert st.input_spec()["height"] == 12 and st.input_spec()["width"] == 16
     cnn = [t for t in st.store.trials() if t["candidate"] == "cnn2d" and t["status"] == "COMPLETED"]
-    assert cnn and cnn[0]["result"]["metric_basis"].startswith("int8") and cnn[0]["result"]["primary"] > 0.8
+    # > 0.75 (was 0.8): early stopping now on an inner split, not on the scored fold (M14)
+    assert cnn and cnn[0]["result"]["metric_basis"].startswith("int8") and cnn[0]["result"]["primary"] > 0.75
     rows = [r for r in st.leaderboard() if r["candidate"] == "cnn2d"]
     assert rows and rows[0]["resources"]["host"]["params"] > 0           # profiled at the shortlist
     aml.freeze(rows[0]["trial"])

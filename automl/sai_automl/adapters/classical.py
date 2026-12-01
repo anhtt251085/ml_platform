@@ -27,7 +27,7 @@ def _make(family: str, classification: bool, cfg: dict, seed: int, threads: int)
         from sklearn.linear_model import ElasticNet, LogisticRegression
         if classification:
             return LogisticRegression(penalty="elasticnet", solver="saga", C=cfg.get("C", 1.0),
-                                      l1_ratio=cfg.get("l1_ratio", 0.5), max_iter=3000)
+                                      l1_ratio=cfg.get("l1_ratio", 0.5), max_iter=3000, random_state=seed)
         return ElasticNet(alpha=cfg.get("alpha", 0.01), l1_ratio=cfg.get("l1_ratio", 0.5), max_iter=5000)
     if family in ("random_forest", "extra_trees"):
         from sklearn import ensemble as E
@@ -82,10 +82,26 @@ class ClassicalAdapter:
         self.model = _make(self.family, self.classification, config, seed, int(budget.get("threads", 1)))
         if X.shape[0] == 0:
             raise ValueError("empty training partition")
-        self.model.fit(X, y)
+        w = budget.get("sample_weight")
+        if w is not None and self.accepts_sample_weight():
+            self.model.fit(X, y, sample_weight=np.asarray(w, np.float64))
+        else:
+            self.model.fit(X, y)
         if callbacks:
             callbacks(step=1, fidelity=1.0)
-        return {"params": self._n_params()}
+        out = {"params": self._n_params()}
+        if w is not None:
+            out["sample_weight"] = "used" if self.accepts_sample_weight() else "ignored (the estimator takes none)"
+        return out
+
+    def accepts_sample_weight(self) -> bool:
+        """The estimator's fit() takes sample_weight (data.weight is then used; otherwise ignored with a note)."""
+        import inspect
+        try:
+            m = self.model if self.model is not None else _make(self.family, self.classification, {}, 0, 1)
+            return "sample_weight" in inspect.signature(m.fit).parameters
+        except Exception:                        # noqa: BLE001 - unknown / unavailable family: no weights
+            return False
 
     def _n_params(self):
         m = self.model

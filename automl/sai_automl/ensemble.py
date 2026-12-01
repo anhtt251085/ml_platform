@@ -73,6 +73,36 @@ def caruana(preds: dict, y, score, better, size: int, max_members: int, feasible
     return {"weights": best[1], "primary": best[0], "history": hist}
 
 
+def cross_fitted(preds: dict, y, cells: np.ndarray, metric, better, size: int, max_members: int,
+                 feasible=None) -> dict | None:
+    """Honest score of the greedy ensemble: the (seed, fold) cells are split in two halves by fold (alternate
+    folds); the weights are fitted (caruana) on one half and the blend is scored on the other, and vice versa.
+    metric(pred, idx, y) -> primary on y[idx]. Returns {primary: mean over all scored cells, cells: [per-cell
+    values], weights: [weights of each half]} or None when there are not two folds to cross-fit on."""
+    y = np.asarray(y)
+    folds = sorted(set(cells[:, 1].tolist()), key=lambda f: (len(f), f))
+    if len(folds) < 2:
+        return None
+    a = np.isin(cells[:, 1], folds[0::2])
+    vals, wts = [], []
+    for fit_m, sc_m in ((a, ~a), (~a, a)):
+        fi, si = np.flatnonzero(fit_m), np.flatnonzero(sc_m)
+        yf, ys = y[fi], y[si]
+        sc_fit, _ = cell_score(lambda p, i, yy=yf: metric(p, i, yy), cells[fi])
+        out = caruana({k: np.asarray(v)[fi] for k, v in preds.items()}, yf, sc_fit, better, size, max_members, feasible)
+        if not out["weights"]:
+            return None
+        w = out["weights"]
+        wts.append(w)
+        blend = sum(np.asarray(preds[m], np.float64)[si] * c for m, c in w.items()) / sum(w.values())
+        _, idx = cell_score(lambda p, i: None, cells[si])
+        vals += [v for v in (metric(blend[i], i, ys) for i in idx) if v is not None]
+    if not vals:
+        return None
+    return {"primary": float(np.mean(vals)), "cells": vals, "weights": wts,
+            "rule": "weights fitted on alternate folds, scored on the others (2-way cross-fit)"}
+
+
 class Passthrough:
     """The ensemble's 'pipeline': every member transforms the examples with its own fold-local pipeline."""
     view, bands, state = "ensemble", None, {}
