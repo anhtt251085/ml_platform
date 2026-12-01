@@ -55,6 +55,7 @@ class AutoMLIn(BaseModel):
     architectures: list[str] = []
     templates: list[dict] = []
     custom_specs: list[dict] = []
+    arch_structure: bool = True               # also search their depth / kernel sizes / dilation (not only width)
 
 
 @app.post("/api/automl/studies")

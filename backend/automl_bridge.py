@@ -340,7 +340,8 @@ def custom_models(p: dict, task: str) -> tuple[list, list]:
     ispec = ({"kind": "image", "channels": C, "height": H, "width": W} if H != 1 else
              {"kind": "sequence", "channels": C, "window": W})
     n_out = len(meta.get("labels") or []) if task.endswith("classification") else 1
-    return automl_spec.models_for(automl_spec.sources(p, p.get("_org")), task, ispec, max(1, n_out))
+    return automl_spec.models_for(automl_spec.sources(p, p.get("_org")), task, ispec, max(1, n_out),
+                                  structure=bool(p.get("arch_structure", True)))
 
 
 def run_job(ctx, p: dict):
