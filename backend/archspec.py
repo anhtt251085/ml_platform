@@ -299,6 +299,8 @@ class _Conv(nn.Module):
     """Conv2d with explicit SAME padding (asymmetric where needed, as TFLite/ONNX export it) and a BatchNorm that
     is folded into the weights before quantization (fold_bn), so the exported graph is a plain Conv."""
 
+    fq_output = True        # simulated INT8 (AutoML's twin) quantizes this module's output: its conv runs functionally
+
     def __init__(self, cin, cout, k, stride, dilation, groups, one_d):
         super().__init__()
         self.one_d = one_d

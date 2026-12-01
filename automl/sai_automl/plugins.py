@@ -8,9 +8,12 @@ Three ways to add a model family, a deployment profiler or anything registered:
                callable taking this module (the plugin API) and registering what it provides. Loaded once per
                process (coordinator and every trial worker).
 3. Study file: `models: [{id: my_net, adapter: "my_pkg.models:MyAdapter", tasks: [...], input_kind: ...,
-               space: [{name: width, kind: int, low: 8, high: 64}, ...]}]` - the adapter class implements the
-               ModelAdapter protocol (fit / predict / save / load) and is constructed with keyword arguments
-               task, n_classes, classification, causal.
+               space: [{name: width, kind: int, low: 8, high: 64}, ...], options: {...}}]` - the adapter class
+               implements the ModelAdapter protocol (fit / predict / save / load) and is constructed with keyword
+               arguments task, n_classes, classification, causal (and options=..., when given). `"auto"` in the
+               list stands for the default candidates, so custom models can be searched next to them.
+               deploy: {"int8_twin": true} asks for the simulated INT8 evaluation (the adapter exposes a torch
+               `net`, as DeepAdapter does).
 
 A plugin cannot weaken the engine's guarantees: its candidates go through the same split plan, fold-local
 pipeline, sealed test, contract checks and reporting as the built-in ones."""
@@ -81,7 +84,8 @@ def candidate_from_config(d: dict):
         space=Space([_param(x) for x in d.get("space") or []]), requires=tuple(d.get("requires") or ()),
         fit_mode=d.get("fit_mode", "one_shot"), license_status=d.get("license", "declared by the study"),
         deploy={"onnx": bool(d.get("onnx", False)), **(d.get("deploy") or {})}, adapter_path=d["adapter"],
-        notes=d.get("notes", "custom model from the study config"), origin="config")
+        notes=d.get("notes", "custom model from the study config"), origin="config",
+        options=dict(d.get("options") or {}))
 
 
 def register_config_models(cfg: dict):
@@ -101,4 +105,4 @@ def make_custom(cand, **kw):
     for need in ("fit", "predict", "save", "load"):
         if not callable(getattr(klass, need, None)):
             raise TypeError(f"{cand.adapter_path} does not implement {need}() (ModelAdapter protocol)")
-    return klass(**kw)
+    return klass(**kw, **({"options": cand.options} if cand.options else {}))

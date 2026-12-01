@@ -50,6 +50,11 @@ class AutoMLIn(BaseModel):
     season: int | None = None                 # forecasting: season length in steps (12 for monthly data)
     context: int | None = None                # forecasting: history the global models read
     pin: dict = {}                            # fixed values per candidate: {"minirocket": {"features": 840}}
+    # custom architectures searched next to the built-in families (backend/automl_spec): library ids, model-pool
+    # template sizes [{"template": id, "size": "small"}] (Studio-published ones too), inline [{"name", "layers"}]
+    architectures: list[str] = []
+    templates: list[dict] = []
+    custom_specs: list[dict] = []
 
 
 @app.post("/api/automl/studies")
@@ -67,13 +72,19 @@ def automl_start(body: AutoMLIn, u: dict = Depends(auth.require("research"))):
     p["targets"] = targets
     try:
         automl_bridge.engine().validate(automl_bridge.study_config("job_validation", {**p, "_org": u["org_id"], "_template": store.template(d.get("template") or "") or {}}, task))
+        customs, skipped = automl_bridge.custom_models({**p, "_org": u["org_id"]}, task)
     except Exception as e:                    # noqa: BLE001 - ConfigError lists every problem
         _bad(e)
+    if (body.architectures or body.templates or body.custom_specs) and not customs:
+        raise HTTPException(400, "none of the chosen architectures builds on this dataset: "
+                                 + "; ".join(f"{s['name']}: {s['reason']}" for s in skipped)[:600])
     _busy(pipeline.active_jobs("automl", lambda q: q.get("dataset_id") == body.dataset_id, u["org_id"]),
           "an AutoML study on this dataset")
     j = pipeline.create("automl", {**p, "template_id": d.get("template")}, org_id=u["org_id"], user_id=u["id"])
-    auth.audit(u, "automl_started", j["id"], {"dataset": body.dataset_id, "preset": body.preset})
-    return j
+    auth.audit(u, "automl_started", j["id"], {"dataset": body.dataset_id, "preset": body.preset,
+                                               "architectures": [m["options"]["name"] for m in customs]})
+    return {**j, "architectures": [{"id": m["id"], "name": m["options"]["name"]} for m in customs],
+            "architectures_skipped": skipped}
 
 
 def _automl_job(jid: str, u: dict) -> dict:
@@ -106,6 +117,9 @@ def automl_get(jid: str, u: dict = Depends(auth.require("research"))):
                dataset=_json.loads((st.dir / "dataset_manifest.json").read_text()),
                environment=_json.loads((st.dir / "environment.json").read_text()))
     out["packages"] = automl_bridge.packages(jid)
+    # display names of the study's custom architectures (library / pool / custom specs)
+    out["candidate_names"] = {m["id"]: (m.get("options") or {}).get("name") for m in st.cfg.get("models") or []
+                              if isinstance(m, dict) and (m.get("options") or {}).get("name")}
     if (st.dir / "advisor.json").exists():
         a = _json.loads((st.dir / "advisor.json").read_text())
         out["advisor"] = {k: a.get(k) for k in ("advisor", "accepted", "rejected", "notes")}
@@ -359,6 +373,9 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
     if st.cfg["task"] == "forecasting":
         raise HTTPException(400, "forecasters are not SAI networks: download the C forecaster package instead "
                                  "(POST /api/automl/studies/{id}/c-package)")
+    automl_bridge.engine()
+    from sai_automl import plugins as _plugins
+    _plugins.register_config_models(st.cfg)       # the custom architectures of this study (backend/automl_spec)
     ispec = st.input_spec(man["config"])
     params = j["params"]
     dataset_id = params["dataset_id"]
@@ -426,7 +443,10 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
                                  "package is ongoing)")
     pre = {"decimate": ispec["decimate"]} if ispec.get("decimate", 1) > 1 else {}
     targets = (body or {}).get("targets") or params.get("targets") or ["md6605"]
-    pin = ProjectIn(name=f"AutoML {man['candidate']} ({jid})", template_id=params["template_id"],
+    shown = man["candidate"]
+    if automl_bridge.automl_spec_name(shown):
+        shown = automl_bridge.automl_spec_name(shown)
+    pin = ProjectIn(name=f"AutoML {shown} ({jid})", template_id=params["template_id"],
                     dataset_id=dataset_id, targets=targets, sizes=["small"], goal="balanced",
                     custom_variants={"small": spec["layers"]}, preprocess=pre,
                     training={"lr": man["config"].get("lr", 1e-3), "batch_size": man["config"].get("batch", 64),

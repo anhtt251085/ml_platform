@@ -64,6 +64,9 @@ ROOT = lambda: config.DATA_DIR / "automl"           # noqa: E731
 # ---- mapping engine candidates -> platform architecture spec --------------------------------------------------
 def to_spec(candidate: str, cfg: dict, input_spec: dict) -> dict:
     """Architecture spec (backend/archspec) of an engine candidate, or raise ValueError('unsupported: ...')."""
+    from . import automl_spec
+    if automl_spec.is_spec(candidate):            # a library / pool / custom architecture (backend/automl_spec)
+        return automl_spec.to_spec(candidate, cfg, input_spec)
     n_out = int(input_spec.get("n_out") or 1)
     kind = input_spec["kind"]
     if candidate in ("rocket", "minirocket"):      # C kernel front end -> dense head (ridge-like) on its features
@@ -303,11 +306,41 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
         cfg["constraints"] = {}
         # on-device forecasters (C runtime) are the deployable ones; SAI profiles neural networks, not these
         cfg["deployment"] = {"profiler": None, "targets": [], "deployable_only": bool(p.get("deployable_only", True))}
+    customs = custom_models(p, task)
+    if customs[0]:                               # library / pool / custom architectures next to the families
+        cfg["models"] = list(p.get("models") or ["auto"]) + customs[0]
     if p.get("max_trials"):
         cfg["search"]["max_trials"] = int(p["max_trials"])
     if p.get("max_minutes"):
         cfg["search"]["max_wall_seconds"] = int(float(p["max_minutes"]) * 60)
     return cfg
+
+
+def automl_spec_name(candidate_id: str) -> str | None:
+    """The display name of a custom-architecture candidate (None for the built-in families)."""
+    from . import automl_spec
+    if not automl_spec.is_spec(candidate_id):
+        return None
+    engine()
+    from sai_automl import registry
+    try:
+        return registry.get(candidate_id).options.get("name")
+    except KeyError:
+        return None
+
+
+def custom_models(p: dict, task: str) -> tuple[list, list]:
+    """The study-config models for the architectures a study asked for (p: architectures / templates /
+    custom_specs), and the ones skipped on this dataset with why."""
+    from . import automl_spec
+    if not (p.get("architectures") or p.get("templates") or p.get("custom_specs")) or not p.get("dataset_id"):
+        return [], []
+    meta = data.load_meta(p["dataset_id"])
+    C, H, W = (int(v) for v in meta["shape"])
+    ispec = ({"kind": "image", "channels": C, "height": H, "width": W} if H != 1 else
+             {"kind": "sequence", "channels": C, "window": W})
+    n_out = len(meta.get("labels") or []) if task.endswith("classification") else 1
+    return automl_spec.models_for(automl_spec.sources(p, p.get("_org")), task, ispec, max(1, n_out))
 
 
 def run_job(ctx, p: dict):
@@ -321,6 +354,8 @@ def run_job(ctx, p: dict):
     from . import store
     org = pipeline_org(ctx.id)
     cfg = study_config(ctx.id, {**p, "_org": org, "_template": store.template(p.get("template_id") or "") or {}}, task)
+    for s in custom_models({**p, "_org": org}, task)[1]:
+        ctx.log(f"architecture {s['name']}: skipped ({s['reason']})")
     eng_profiler.register("sai", SaiProfiler(ROOT() / ctx.id / "_profile"))
     st = Study.create(cfg, ROOT(), handle=h)
     sp = (st.dir / "splits.json").read_text()

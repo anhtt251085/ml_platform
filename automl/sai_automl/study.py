@@ -198,6 +198,8 @@ class Study(ReleaseMixin):
         import yaml
         self.cfg = yaml.safe_load((self.dir / "study.yaml").read_text())
         self.store = Store(self.dir / "study.sqlite")
+        from . import plugins                  # the study's custom models, for every process that opens it
+        plugins.register_config_models(self.cfg)
 
     # -- creation ----------------------------------------------------------------------------------------------
     @classmethod
@@ -276,9 +278,15 @@ class Study(ReleaseMixin):
         kind = meta["kind"] if meta["kind"] in ("tabular", "series", "image") else "sequence"
         from . import plugins
         plugins.register_config_models(self.cfg)
-        ids = [c.id for c in registry.CANDIDATES if not c.foundation and not c.opt_in] \
-            if self.cfg["models"] == "auto" else \
-            [m["id"] if isinstance(m, dict) else m for m in self.cfg["models"]]
+        auto = [c.id for c in registry.CANDIDATES if not c.foundation and not c.opt_in and c.origin != "config"]
+        if self.cfg["models"] == "auto":
+            ids = auto
+        else:                               # "auto" in a list: the default candidates next to the listed ones
+            ids = []
+            for m in self.cfg["models"]:
+                for cid in (auto if m == "auto" else [m["id"] if isinstance(m, dict) else m]):
+                    if cid not in ids:
+                        ids.append(cid)
         prof_name = self.cfg["deployment"].get("profiler")
         prof = profiler.get(prof_name) if prof_name else None
         run, skip = [], []

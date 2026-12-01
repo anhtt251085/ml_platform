@@ -103,7 +103,8 @@ def attach(net, qat: bool = False, weight_bits: int = 8):
                 if name.startswith("weight"):
                     parametrize.register_parametrization(mod, name, _WeightFQ(False, weight_bits).module())
         if isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Linear, nn.GRU, nn.LSTM, nn.RNN, nn.MultiheadAttention,
-                            nn.LayerNorm, nn.BatchNorm1d)):
+                            nn.LayerNorm, nn.BatchNorm1d)) or getattr(mod, "fq_output", False):
+            # (fq_output: a wrapper whose inner layer is applied functionally, e.g. a SAME-padded convolution)
             fq = _ActFQ()
             acts.append(fq)
             hooks.append(mod.register_forward_hook(_fq_output(fq)))

@@ -139,6 +139,20 @@ class DeepAdapter:
         self.net = None
         self.meta: dict = {}
 
+    def _dims(self, X) -> tuple:
+        """(N, channels, T) of the training input; T is [H, W] for 2-D frames."""
+        if self.family == "cnn2d":
+            if X.ndim != 4:
+                raise Unsupported("cnn2d needs [N, C, H, W] frames")
+            return X.shape[0], X.shape[1], [int(X.shape[2]), int(X.shape[3])]
+        if X.ndim != 3:
+            raise Unsupported("deep sequence models need [N, C, T] windows")
+        return X.shape
+
+    def _build(self, c_in, T, n_out: int, config: dict):
+        """The network (a subclass may build another one, e.g. from an architecture spec)."""
+        return build_net(self.family, c_in, T, n_out, config, self.causal)
+
     def fit(self, train, valid, config: dict, budget: dict, callbacks=None) -> dict:
         torch = _torch()
         torch.manual_seed(int(budget.get("seed", 0)))
@@ -146,17 +160,9 @@ class DeepAdapter:
         dev = torch.device("cuda" if budget.get("device") == "cuda" and torch.cuda.is_available() else "cpu")
         X, y = train
         Xv, yv = valid if valid is not None else (X[:0], y[:0])
-        if self.family == "cnn2d":
-            if X.ndim != 4:
-                raise Unsupported("cnn2d needs [N, C, H, W] frames")
-            N, C = X.shape[:2]
-            T = [int(X.shape[2]), int(X.shape[3])]
-        elif X.ndim != 3:
-            raise Unsupported("deep sequence models need [N, C, T] windows")
-        else:
-            N, C, T = X.shape
+        N, C, T = self._dims(X)
         n_out = self.n_classes if self.classification else 1
-        self.net = build_net(self.family, C, T, n_out, config, self.causal).to(dev)
+        self.net = self._build(C, T, n_out, config).to(dev)
         y_mu, y_sd = (0.0, 1.0) if self.classification else (float(np.mean(y)), float(np.std(y) + 1e-8))
         self.meta = {"family": self.family, "config": config, "c_in": C, "T": T, "n_out": n_out, "causal": self.causal,
                      "classification": self.classification, "n_classes": self.n_classes, "y_mu": y_mu, "y_sd": y_sd}
@@ -298,7 +304,7 @@ class DeepAdapter:
         self.meta = {k: v for k, v in meta.items() if k not in ("adapter", "sha256")}
         self.family, self.classification = meta["family"], meta["classification"]
         self.n_classes, self.causal = meta["n_classes"], meta["causal"]
-        self.net = build_net(self.family, meta["c_in"], meta["T"], meta["n_out"], meta["config"], self.causal)
+        self.net = self._build(meta["c_in"], meta["T"], meta["n_out"], meta["config"])
         self.net.load_state_dict(torch.load(Path(path) / "weights.pt", weights_only=True))
         self.net.eval()
 
