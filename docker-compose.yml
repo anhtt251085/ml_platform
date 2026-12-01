@@ -34,6 +34,13 @@ services:
     environment:
       <<: *env
       SAI_PLATFORM_SIM_BOARDS: "0"               # the simulated lab agent lives in the API process
+    # The image's HEALTHCHECK probes the API's HTTP port, which a worker never opens (it would always be unhealthy):
+    # a worker is healthy while its process is PID 1 and the job queue (the database) answers.
+    healthcheck:
+      test: ["CMD", "python", "-c", "assert b'backend.worker' in open('/proc/1/cmdline', 'rb').read(); from backend import db; cm = db.conn(); cm.__enter__().execute('SELECT 1'); cm.__exit__(None, None, None)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     depends_on:
       - api
 
