@@ -28,6 +28,29 @@ class StudyError(RuntimeError):
 class ReleaseMixin:
     # -- freeze & refit -----------------------------------------------------------------------------------------
     def freeze(self, trial_id: int | None = None) -> dict:
+        lk = self._lock()                          # one writer: no other coordinator / freeze / evaluation meanwhile
+        try:
+            return self._freeze(trial_id)
+        finally:
+            self._unlock(lk)
+
+    def _dev_scale(self, ds, config: dict) -> float | None:
+        """The int16 input scale of a configuration, fitted on all development rows (None: float input)."""
+        if preprocess.front_end(self.cfg, config)["input_format"] != "int16":
+            return None
+        return preprocess.input_scale(self.cfg, ds)
+
+    def _frozen_scale(self, man: dict) -> float | None:
+        """The int16 input scale frozen with the selection (sealed test, predict, exports never recompute it from
+        the data they score). Manifests from before the scale was frozen: recomputed on the development data."""
+        if preprocess.front_end(self.cfg, man["config"])["input_format"] != "int16":
+            return None
+        s = man.get("input_scale") or ((man.get("refit") or {}).get("front_end") or {}).get("input_scale")
+        if s:
+            return float(s)
+        return preprocess.input_scale(self.cfg, load_subset(self.dir / "data" / "dev.npz"))
+
+    def _freeze(self, trial_id: int | None = None) -> dict:
         if (self.dir / "selection_manifest.json").exists():
             return json.loads((self.dir / "selection_manifest.json").read_text())
         lb = self.leaderboard()
@@ -46,10 +69,11 @@ class ReleaseMixin:
         cand = registry.get(pick["candidate"])
         if self.cfg["task"] == "forecasting":
             return self._freeze_forecast(pick, t, cand, ds)
-        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, pick["config"])
+        sc16 = self._dev_scale(ds, pick["config"])  # int16: fitted on all development rows, frozen below
+        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, pick["config"], scale=sc16)
         fe = preprocess.front_end(self.cfg, pick["config"])
         if fe["input_format"] == "int16":         # the device's int16 scale ships with the model
-            fe["input_scale"] = preprocess.input_scale(self.cfg, ds)
+            fe["input_scale"] = sc16
         anom = self.cfg["task"] == "anomaly_detection"
         cal_part = None
         if anom:                                   # fit on normal development data; hold normal data out for the threshold
@@ -84,7 +108,8 @@ class ReleaseMixin:
                "calibration": calib, "ensemble": None, "deploy": self._deploy(cand.id), "distilled_from": teacher,
                "dataset_sha256": json.loads((self.dir / "dataset_manifest.json").read_text())["source"]["sha256"],
                "split_hash": json.loads((self.dir / "splits.json").read_text())["hash"],
-               "config_digest": self.store.get("config_digest"), "resources": pick.get("resources")}
+               "config_digest": self.store.get("config_digest"), "resources": pick.get("resources"),
+               "input_scale": sc16}
         (self.dir / "selection_manifest.json").write_text(json.dumps(man, indent=1, default=float))
         return man
     def _refit(self, cand, config, t, ds, ex, fe, fdir: Path, teacher=None):
@@ -105,6 +130,8 @@ class ReleaseMixin:
         Xf = pipe.transform(ex)
         budget = {"seed": seed, "epochs": epochs, "patience": 10 ** 6, "threads": threads,
                   "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" and quantizable(cand) else 0}
+        if ex.weight is not None:                  # data.weight: used by adapters that take sample weights
+            budget["sample_weight"] = np.asarray(ex.weight, np.float64)
         y = ex.y
         if teacher:
             tc = registry.get(teacher["candidate"])
@@ -137,13 +164,17 @@ class ReleaseMixin:
         fdir = self.dir / "final"
         if fdir.exists():
             shutil.rmtree(fdir)
-        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, members[0]["config"])
+        sc16 = self._dev_scale(ds, members[0]["config"])
+        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, members[0]["config"], scale=sc16)
         trials = {x["id"]: x for x in self.store.trials()}
         out = []
         for i, m in enumerate(members):
             mt = trials[m["trial"]]
             cand = registry.get(m["candidate"])
-            _, _, info, meta, recipe = self._refit(cand, m["config"], mt, ds, ex, preprocess.front_end(self.cfg, m["config"]),
+            fe_m = preprocess.front_end(self.cfg, m["config"])
+            if fe_m["input_format"] == "int16":
+                fe_m["input_scale"] = sc16
+            _, _, info, meta, recipe = self._refit(cand, m["config"], mt, ds, ex, fe_m,
                                                    fdir / "members" / str(i), mt["result"].get("teacher"))
             out.append({**m, "dir": f"members/{i}", "sha256": meta["sha256"], "refit": recipe})
         (fdir / "pipeline.json").write_text(json.dumps({"view": "ensemble", "state": {}}))
@@ -158,7 +189,9 @@ class ReleaseMixin:
                "pick_rule": self.cfg["selection"].get("pick"), "objectives": self.objectives, "pareto": pick.get("pareto"),
                "calibration": calib, "deploy": self._deploy("ensemble", t["config"]),
                "ensemble": {"rule": "greedy forward selection with replacement on out-of-fold predictions (Caruana 2004)",
-                            "members": out, "history": t["result"].get("history")},
+                            "members": out, "history": t["result"].get("history"),
+                            "int8_members": [i for i, m in enumerate(out) if m.get("int8")]},
+               "input_scale": sc16,
                "dataset_sha256": json.loads((self.dir / "dataset_manifest.json").read_text())["source"]["sha256"],
                "split_hash": json.loads((self.dir / "splits.json").read_text())["hash"],
                "config_digest": self.store.get("config_digest"), "resources": pick.get("resources")}
@@ -308,6 +341,13 @@ class ReleaseMixin:
         return ad
     # -- sealed test ----------------------------------------------------------------------------------------------
     def evaluate_sealed(self) -> dict:
+        lk = self._lock()                          # check-then-write of the one-time test under the study lock
+        try:
+            return self._evaluate_sealed()
+        finally:
+            self._unlock(lk)
+
+    def _evaluate_sealed(self) -> dict:
         if not (self.dir / "selection_manifest.json").exists():
             raise StudyError("freeze the selection first; the test set opens only for a frozen selection")
         out = self.dir / "final_test_metrics.json"
@@ -333,21 +373,32 @@ class ReleaseMixin:
             (self.dir / "predictions_test.json").write_text(json.dumps({"id": ev["ids"], "pred": ev["pred"]}, default=float))
             self.write_report(res)
             return res
-        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, man["config"])
+        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, man["config"], scale=self._frozen_scale(man))
         if not len(ex):
             raise StudyError("the test partition produced no examples")
         X = pipe.transform(ex)
         pred = ad.predict(X, output_kind="auto")
         q = self.cfg.get("quantization") or {}
         pred_q = None
+        ens_q = bool((man.get("ensemble") or {}).get("int8_members"))
         if q.get("mode", "none") != "none" and quantizable(cand):
             from .adapters.quant import int8_copy
             qa, _ = int8_copy(ad, np.load(self.dir / "final" / "int8_calibration_inputs.npy"))
             pred_q = qa.predict(X, output_kind="auto")
+        elif ens_q:                                # the ensemble was blended with INT8 members: test it the same way
+            from .adapters.quant import int8_copy
+            from .ensemble import EnsembleModel
+            mq = []
+            for i, (m_ad, m_pipe, w_) in enumerate(ad.members):
+                if i in man["ensemble"]["int8_members"]:
+                    mdir = self.dir / "final" / man["ensemble"]["members"][i]["dir"]
+                    m_ad, _ = int8_copy(m_ad, np.load(mdir / "int8_calibration_inputs.npy"))
+                mq.append((m_ad, m_pipe, w_))
+            pred_q = EnsembleModel(mq).predict(X, output_kind="auto")
         rul = self.primary == "rul_score" or "rul" in str(self.cfg["data"].get("target", "")).lower()
         n_cls = len(ds.classes)
         cal = man.get("calibration") or {}
-        use_q = man.get("metric_basis", "float").startswith("int8") and pred_q is not None
+        use_q = (man.get("metric_basis", "float").startswith("int8") or ens_q) and pred_q is not None
         task = self.cfg["task"]
         extra = {}
         if task == "anomaly_detection":
@@ -388,7 +439,9 @@ class ReleaseMixin:
                                    "delta": {k: (v - base) if isinstance(v, (int, float)) and base is not None else None
                                              for k, v in rr.items()}}
         res = {"opened_at": time.time(), "selection": man["trial"], "candidate": man["candidate"], "n": len(ex),
-               "metrics": m, "primary": prim, "metric_basis": "int8 (simulated)" if use_q else "float",
+               "metrics": m, "primary": prim,
+               "metric_basis": ("blend with int8 (simulated) members, as on development" if ens_q else
+                                "int8 (simulated)") if use_q else "float",
                "primary_float": M.value(m, self.primary), "dev_primary": man["dev_primary"],
                "generalization_gap": (prim - man["dev_primary"]) if prim is not None else None,
                "per_group": pg, "worst_group": M.worst_group(pg, self.primary, self.lower_better) if pg else None,
@@ -423,13 +476,36 @@ class ReleaseMixin:
                 qh = np.asarray(man["calibration"]["q_by_horizon"])
                 res["interval"] = np.stack([point - qh, point + qh], -1).tolist()
             return res
+        notes = []
         if columns is not None:
             cols = {k: D._as_column(v) for k, v in columns.items()}
-            tgt = self.cfg["data"].get("target")
+            d = dict(self.cfg["data"])
+            d.pop("weight", None)                      # sample weights are a training input, not needed to predict
+            # the training feature list and its categoricals (never the incoming column order)
+            feats, cats = list(meta["features"]), list(meta.get("categorical") or [])
+            missing = [f for f in feats if f not in cols]
+            if missing:
+                raise StudyError(f"predict(): missing feature column(s) {missing}; the model was trained on "
+                                 f"{feats}")
+            need = set(feats) | {d.get(k) for k in ("entity", "run", "time") if d.get(k)} | {d.get("target")}
+            extra = [c for c in cols if c not in need]
+            if extra:
+                notes.append(f"ignored column(s) not used by the model: {extra[:20]}")
+                for c in extra:
+                    cols.pop(c)
+            for f in feats:                            # a numeric feature sent as text: parse it, never one-hot it
+                if f not in cats and cols[f].dtype == object:
+                    try:
+                        cols[f] = cols[f].astype(np.float64)
+                    except (TypeError, ValueError):
+                        raise StudyError(f"predict(): feature {f!r} must be numeric (as in training)") from None
+            d.update(features=feats, categorical=cats)
+            tgt = d.get("target")
             n = len(next(iter(cols.values())))
             if tgt and tgt not in cols:                # labels are not needed to predict
                 cols[tgt] = np.array([meta["classes"][0] if meta["classes"] else 0] * n, dtype=object)
-            ds = D._from_columns(task, cols, self.cfg["data"])
+            ds = D._from_columns(task, cols, d)
+            ds.categorical = [c for c in ds.categorical if c in cats]
         else:
             X = np.asarray(X)
             y = np.zeros(len(X), np.int64) if meta["classes"] else np.zeros(len(X))
@@ -437,10 +513,12 @@ class ReleaseMixin:
             if meta["classes"]:
                 h["classes"] = meta["classes"]
             ds = D._from_handle(task, h)
-        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, man["config"])
+        ex = preprocess.build(ds, np.arange(ds.n), self.cfg, man["config"], scale=self._frozen_scale(man))
         out = ad.predict(pipe.transform(ex), output_kind="auto")
         cal = man.get("calibration") or {}
         res = {"ids": ex.ids.tolist(), "groups": ex.groups.tolist() if ex.groups is not None else None}
+        if notes:
+            res["notes"] = notes
         if task == "anomaly_detection":
             thr = cal.get("threshold", float("inf"))
             res.update(score=out.tolist(), alarm=(out > thr).tolist(), threshold=thr)
@@ -485,7 +563,7 @@ class ReleaseMixin:
         if cand.adapter in ("anomaly", "forecast", "foundation", "custom", "pretrained_anomaly", "rocket"):
             raise StudyError(f"{cand.id} exports natively only (use --format native); ONNX for it is ongoing")
         ds = load_subset(self.dir / "data" / "dev.npz")
-        ex = preprocess.build(ds, np.arange(min(ds.n, 4000)), self.cfg, man["config"])
+        ex = preprocess.build(ds, np.arange(min(ds.n, 4000)), self.cfg, man["config"], scale=self._frozen_scale(man))
         X = pipe.transform(ex)[:64]
         if cand.adapter in ("deep", "anomaly_ae"):
             path = ad.export_onnx(out / "model.onnx")

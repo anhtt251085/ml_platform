@@ -307,7 +307,7 @@ def test_online_forecasters_compete_and_export_verified_c(tmp_path):
     d = Path(out["path"])
     assert {"sai_forecast.c", "sai_forecast.h", "sai_forecast_model.h", "example_main.c", "test_main.c",
             "test_vectors.h", "MANIFEST.json"} <= {p.name for p in d.iterdir()}
-    assert out["ram_bytes_per_series"] == 48 + 4 * 12
+    assert out["ram_bytes_per_series"] == 72 + 4 * 12          # state struct grew: double Welford sums, phase
     assert "sai_forecast_half_width" in (d / "sai_forecast_model.h").read_text()
     if shutil.which("cc"):
         assert out["host_check"]["verified"], out["host_check"]

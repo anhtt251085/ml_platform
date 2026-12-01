@@ -152,7 +152,10 @@ def test_freeze_thaw_distillation_and_ensemble_end_to_end(tmp_path):
         assert any("ensemble" in n for n in st.status()["notes"])
         return
     best_single = min(r["primary"] for r in lb if r["candidate"] != "ensemble")
-    assert ens[0]["primary"] <= best_single + 1e-9 and len(ens[0]["members"]) >= 2
+    # the in-sample greedy score beats the best member by construction; the leaderboard value is cross-fitted (M15)
+    ens_res = next(t for t in st.store.trials() if t["stage"] == "ensemble")["result"]
+    assert ens_res["primary_in_sample"] <= best_single + 1e-9 and len(ens[0]["members"]) >= 2
+    assert ens_res["metric_basis"].startswith("cross-fitted") and np.isfinite(ens[0]["primary"])
     # the greedy start (one model) is scored exactly like that model's leaderboard row (mean over seed x fold)
     h0 = next(t for t in st.store.trials() if t["stage"] == "ensemble")["result"]["history"][0]
     assert abs(h0["primary"] - next(r["primary"] for r in lb if r["trial"] == h0["add"])) < 1e-6

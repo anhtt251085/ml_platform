@@ -26,7 +26,20 @@ RUNTIME = Path(__file__).parent / "runtime"
 
 
 def _f(v: float) -> str:
-    return f"{float(np.float32(v))!r}f"
+    """A float32 C literal. An infinite value is written as INFINITY (math.h, a macro: no libm needed), never as
+    the invalid `inff`; NaN is refused (no generated constant may be undefined)."""
+    x = float(np.float32(v))
+    if np.isnan(x):
+        raise ValueError("NaN cannot be written as a model constant")
+    if np.isinf(x):
+        return "INFINITY" if x > 0 else "(-INFINITY)"
+    return f"{x!r}f"
+
+
+def finite_interval(cal: dict | None) -> bool:
+    """True when every conformal half-width is finite (calibrated); infinite bounds mean too few backtests."""
+    q = (cal or {}).get("q_by_horizon")
+    return bool(q) and all(np.isfinite(float(v)) for v in q)
 
 
 def _params_c(p: dict) -> str:
@@ -61,11 +74,20 @@ def model_header(p: dict, H: int, cal: dict | None, family: str, anomaly: dict |
     else:
         lines += [f"#define SAI_FORECAST_SEASON {int(p['season'])}",
                   f"static const sai_fc_params_t sai_forecast_params = {_params_c(p)};"]
-    if q:
+    if q and finite_interval(cal):
         lines += [f"/* split-conformal interval: forecast +/- half_width[h] covers {100 * (1 - cal['alpha']):.0f} % "
                   f"(calibrated on {cal['n']} development backtests) */",
+                  "#define SAI_FORECAST_INTERVAL_CALIBRATED 1",
                   "static const float sai_forecast_half_width[SAI_FORECAST_HORIZON] = {"
                   + ", ".join(_f(v) for v in q) + "};"]
+    elif q:                                        # too few backtests for the coverage level: no usable bound
+        lines += [f"/* split-conformal interval NOT calibrated: {cal['n']} development backtests are too few for "
+                  f"{100 * (1 - cal['alpha']):.0f} % coverage at some horizon (half-width INFINITY there) */",
+                  "#define SAI_FORECAST_INTERVAL_CALIBRATED 0",
+                  "static const float sai_forecast_half_width[SAI_FORECAST_HORIZON] = {"
+                  + ", ".join(_f(v) for v in q) + "};"]
+    if any("INFINITY" in x for x in lines[4:]):  # an infinite constant: the macro from math.h (no libm needed)
+        lines.insert(3, "#include <math.h>")
     return "\n".join(lines + ["", "#endif", ""])
 
 
@@ -141,20 +163,31 @@ int main(void) {
     sai_fc_bank_t bk;
     if (sai_fc_bank_init(&bk, SAI_FORECAST_MEMBERS, sai_forecast_bank, st, seasons, scores, seen, SAI_FORECAST_LAM,
                          SAI_FORECAST_COMBINE)) return 2;
-    float last = -1.0f, r;
+    float r, last = -1.0f;
     int changes = 0;
 #ifdef SAI_FORECAST_CUSUM_H
     sai_fc_cusum_t cu;
     sai_fc_cusum_init(&cu, SAI_FORECAST_CUSUM_K, SAI_FORECAST_CUSUM_H);
 #endif
+    /* every step: the signed residual (anomaly score = |r|) against the engine's, relative tolerance */
     for (int i = 0; i < SAI_TV_N; i++) {
-        if (sai_fc_bank_residual(&bk, sai_tv_series[i], &r)) {
-            last = r < 0.0f ? -r : r;
+        int ok = sai_fc_bank_residual(&bk, sai_tv_series[i], &r);
+        last = ok ? (r < 0.0f ? -r : r) : -1.0f;
+        if (SAI_TV_STEPS && ok != (int)sai_tv_has_step[i]) {
+            printf("max_abs_diff 1 tolerance 0 step %d residual %s, expected %s\\n", i, ok ? "present" : "absent",
+                   sai_tv_has_step[i] ? "present" : "absent");
+            return 1;
+        }
+        if (ok) {
+            double e = (double)sai_tv_step[i], d = fabs((double)r - e);
+            if (SAI_TV_STEPS && d > SAI_TV_STEP_RTOL * (1.0 + fabs(e))) {
+                printf("max_abs_diff %.9g tolerance %.9g step %d residual %.9g expected %.9g\\n", d,
+                       SAI_TV_STEP_RTOL * (1.0 + fabs(e)), i, (double)r, e);
+                return 1;
+            }
 #ifdef SAI_FORECAST_CUSUM_H
             changes += sai_fc_cusum_update(&cu, r) != 0;
 #endif
-        } else {
-            last = -1.0f;
         }
     }
     if (SAI_TV_CHANGES >= 0 && changes != SAI_TV_CHANGES) {
@@ -162,9 +195,9 @@ int main(void) {
         return 1;
     }
     int chosen = sai_fc_bank_forecast(&bk, SAI_FORECAST_HORIZON, out, tmp);
-    double ds = fabs((double)last - (double)SAI_TV_LAST_SCORE);
-    if (SAI_TV_LAST_SCORE >= 0 && ds > 1e-3 * (1.0 + fabs((double)SAI_TV_LAST_SCORE))) {
-        printf("max_abs_diff %.9g tolerance %.9g anomaly score %.9g expected %.9g\\n", ds, 0.0, (double)last,
+    double dl = fabs((double)last - (double)SAI_TV_LAST_SCORE);
+    if (SAI_TV_LAST_SCORE >= 0 && dl > SAI_TV_STEP_RTOL * (1.0 + fabs((double)SAI_TV_LAST_SCORE))) {
+        printf("max_abs_diff %.9g tolerance %.9g anomaly score %.9g expected %.9g\\n", dl, 0.0, (double)last,
                (double)SAI_TV_LAST_SCORE);
         return 1;
     }
@@ -189,7 +222,20 @@ int main(void) {
     static float season[SAI_FORECAST_SEASON], out[SAI_FORECAST_HORIZON];
     sai_fc_state_t st;
     if (sai_fc_init(&st, &sai_forecast_params, season)) return 2;
-    for (int i = 0; i < SAI_TV_N; i++) sai_fc_update(&st, sai_tv_series[i]);
+    /* every step: the one-step forecast made before the sample arrives, against the engine's */
+    for (int i = 0; i < SAI_TV_N; i++) {
+        if (SAI_TV_STEPS && sai_tv_has_step[i]) {
+            float f;
+            sai_fc_forecast(&st, 1, &f);
+            double d = fabs((double)f - (double)sai_tv_step[i]);
+            if (d > SAI_TV_TOLERANCE) {
+                printf("max_abs_diff %.9g tolerance %.9g step %d forecast %.9g expected %.9g\\n", d,
+                       (double)SAI_TV_TOLERANCE, i, (double)f, (double)sai_tv_step[i]);
+                return 1;
+            }
+        }
+        sai_fc_update(&st, sai_tv_series[i]);
+    }
     sai_fc_forecast(&st, SAI_FORECAST_HORIZON, out);
     double worst = 0.0;
     for (int h = 0; h < SAI_FORECAST_HORIZON; h++) {
@@ -202,13 +248,26 @@ int main(void) {
 """
 
 
+STEP_RTOL = 1e-3          # per-step residual (bank): relative tolerance of the float32 C against the float64 engine
+
+
 def _vectors(series: np.ndarray, expected: np.ndarray, tol: float, chosen: int = -1, last_score: float = -1.0,
-             changes: int = -1) -> str:
+             changes: int = -1, steps=None) -> str:
+    """steps: the engine's value at every step (single model: the one-step forecast made before the sample; bank:
+    the signed residual), nan where there is none; the host test then compares every one of them (and that a value
+    exists exactly where the engine has one). last_score: the final anomaly score alone (bank; -1: none)."""
+    on = steps is not None
+    steps = np.full(len(series), np.nan) if steps is None else np.asarray(steps, np.float64)
+    has = np.isfinite(steps)
     return "\n".join([
-        "/* A development series and the engine's (float64) forecast after it. */",
+        "/* A development series, the engine's (float64) value at every step and its forecast after the series. */",
         f"#define SAI_TV_N {len(series)}", f"#define SAI_TV_TOLERANCE {tol!r}", f"#define SAI_TV_CHOSEN {int(chosen)}",
-        f"#define SAI_TV_LAST_SCORE {float(last_score)!r}", f"#define SAI_TV_CHANGES {int(changes)}",
+        f"#define SAI_TV_STEP_RTOL {STEP_RTOL!r}", f"#define SAI_TV_CHANGES {int(changes)}",
+        f"#define SAI_TV_STEPS {1 if on else 0}", f"#define SAI_TV_LAST_SCORE {float(last_score)!r}",
         "static const float sai_tv_series[SAI_TV_N] = {" + ", ".join(_f(v) for v in series) + "};",
+        "static const unsigned char sai_tv_has_step[SAI_TV_N] = {" + ", ".join("1" if h else "0" for h in has) + "};",
+        "static const float sai_tv_step[SAI_TV_N] = {" + ", ".join(_f(v) if h else "0.0f" for v, h in zip(steps, has))
+        + "};",
         "static const float sai_tv_expected[SAI_FORECAST_HORIZON] = {" + ", ".join(_f(v) for v in expected) + "};", ""])
 
 
@@ -255,26 +314,31 @@ def forecast(study, man: dict, cand, ad, out: Path) -> dict:
     idx = forecasting.series_index(ds)
     r = max(idx.values(), key=len)                 # the longest development series
     y = ds.target[r].astype(np.float32).astype(np.float64)
-    chosen, last, changes = -1, -1.0, -1
+    chosen, changes = -1, -1
     if bank:
         exp, ch = online.run_bank([y], p, H)
         exp, chosen = exp[0], int(ch[0])
-        res = online.bank_residuals([y], p)[0]
-        last = float(abs(res[-1])) if np.isfinite(res[-1]) else -1.0
+        steps = online.bank_residuals([y], p)[0]           # every step's signed residual (score = |r|)
         cu = (man.get("anomaly") or {}).get("cusum") or {}
-        changes = len(online.cusum(res, cu["k"], cu["h"])) if cu.get("h") is not None else -1
+        changes = len(online.cusum(steps, cu["k"], cu["h"])) if cu.get("h") is not None else -1
     else:
-        exp = online.run([y], p, H)[0][0]
+        F, E, _ = online.run([y], p, H)
+        exp = F[0]
+        steps = y - E[0]                                   # every step's one-step forecast (nan before init)
     scale = float(np.mean(np.abs(y))) or 1.0
     tol = 1e-4 * scale * max(1.0, len(y) / 1000)   # float32 recursion vs the engine's float64
-    (d / "test_vectors.h").write_text(_vectors(y, exp, tol, chosen, last, changes if bank else -1))
+    last = float(abs(steps[-1])) if bank and np.isfinite(steps[-1]) else -1.0
+    (d / "test_vectors.h").write_text(_vectors(y, exp, tol, chosen, last, changes if bank else -1, steps=steps))
     ver = verify(d)
     keys = ("kind", "trend", "season", "alpha", "beta", "gamma", "phi")
     man_c = {"format": "c", "family": cand.id,
              "params": ({"members": [{k: x[k] for k in keys} for x in p["bank"]], "lam": p["lam"],
                          "combine": p["combine"]} if bank else {k: p[k] for k in keys}),
              "horizon": H, "ram_bytes_per_series": online.bank_state_bytes(p) if bank else online.state_bytes(p), "flash": "runtime + parameters (< 2 KB)",
-             "interval": bool((man.get("calibration") or {}).get("q_by_horizon")), "host_check": ver,
+             "interval": bool((man.get("calibration") or {}).get("q_by_horizon")),
+             "interval_calibrated": finite_interval(man.get("calibration")),
+             "host_check": {**ver, "compared": "every step (" + ("signed residual" if bank else "one-step forecast")
+                            + ") and the final horizon"},
              "anomaly": man.get("anomaly"),
              "files": sorted(x.name for x in d.iterdir())}
     (d / "MANIFEST.json").write_text(json.dumps(man_c, indent=1))
