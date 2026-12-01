@@ -400,11 +400,11 @@ sai_feat_status_t sai_mfcc(const float *audio, int n, const sai_mfcc_cfg_t *c, f
 }
 
 sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const int32_t *qb, int channels, int n,
-                                     int n_units, const sai_minirocket_unit_t *units, const int32_t *thresholds,
+                                     int stride, int n_units, const sai_minirocket_unit_t *units, const int32_t *thresholds,
                                      const uint8_t *chans, const float *feat_a, const float *feat_b, void *work,
                                      float *out, int8_t *outq, const sai_feat_q8_t *q) {
     if (!x || !qa || !qb || !units || !thresholds || !chans || !work || bad_out(out, outq, q) || channels < 1 ||
-        n < 9 || n_units < 1 || (feat_a == 0) != (feat_b == 0))
+        n < 9 || n_units < 1 || (feat_a == 0) != (feat_b == 0) || (stride != 1 && stride != 2 && stride != 4))
         return SAI_FEAT_BAD_ARG;
     int32_t *xs = (int32_t *)work, *S = xs + n, *conv = S + n;
     int16_t *norm = (int16_t *)(conv + n);
@@ -455,21 +455,21 @@ sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const 
         }
         int o0 = un->taps[0] * d, o1 = un->taps[1] * d, o2 = un->taps[2] * d;
         if (un->pad) {
-            for (int t = 0; t < outs; t++) {
+            for (int t = 0; t < outs; t += stride) {
                 int i0 = t + o0 - p4, i1 = t + o1 - p4, i2 = t + o2 - p4;
                 int32_t three = ((i0 >= 0 && i0 < n) ? xs[i0] : 0) + ((i1 >= 0 && i1 < n) ? xs[i1] : 0) +
                                 ((i2 >= 0 && i2 < n) ? xs[i2] : 0);
                 conv[t] = 3 * three - S[t];
             }
         } else {
-            for (int t = 0; t < outs; t++) conv[t] = 3 * (xs[t + o0] + xs[t + o1] + xs[t + o2]) - S[t + p4];
+            for (int t = 0; t < outs; t += stride) conv[t] = 3 * (xs[t + o0] + xs[t + o1] + xs[t + o2]) - S[t + p4];
         }
         for (int j = 0; j < un->n_bias; j++) {
             int pos = 0;
             int32_t bb = th[j];
-            for (int t = 0; t < outs; t++) pos += conv[t] > bb;
+            for (int t = 0; t < outs; t += stride) pos += conv[t] > bb;
             int k = un->b_off + j;
-            float v = (float)pos / (float)outs;
+            float v = (float)pos / (float)((outs + stride - 1) / stride);
             put(feat_a ? v * feat_a[k] + feat_b[k] : v, out, outq, q, k);
         }
     }
@@ -568,13 +568,13 @@ static void unit_counts_from_histogram(sai_minirocket_stream_t *s, const sai_min
     }
 }
 
-sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int n_units,
+sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int stride, int n_units,
                                              const sai_minirocket_unit_t *units, const int32_t *thresholds,
                                              const uint8_t *chans, const int32_t *qa, const int32_t *qb,
                                              const float *feat_a, const float *feat_b, int16_t *ring, int ring_len,
                                              uint16_t *counts) {
     if (!s || !units || !thresholds || !chans || !qa || !qb || !ring || !counts || channels < 1 || n < 9 ||
-        n_units < 1 || (feat_a == 0) != (feat_b == 0) || n > 65535)
+        n_units < 1 || (feat_a == 0) != (feat_b == 0) || n > 65535 || (stride != 1 && stride != 2 && stride != 4))
         return SAI_FEAT_BAD_ARG;
     int reach = 0, nf = 0;
     for (int u = 0; u < n_units; u++) {
@@ -583,7 +583,7 @@ sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int cha
         if (units[u].b_off + units[u].n_bias > nf) nf = units[u].b_off + units[u].n_bias;
     }
     if (ring_len < reach + 1) return SAI_FEAT_BAD_ARG;
-    s->channels = channels; s->n = n; s->n_units = n_units; s->ring_len = ring_len; s->max_reach = reach;
+    s->channels = channels; s->n = n; s->stride = stride; s->n_units = n_units; s->ring_len = ring_len; s->max_reach = reach;
     s->units = units; s->thresholds = thresholds; s->chans = chans; s->qa = qa; s->qb = qb;
     s->feat_a = feat_a; s->feat_b = feat_b; s->ring = ring; s->counts = counts; s->k = 0; s->sorted = 1;
     for (int u = 0; u < n_units; u++)
@@ -605,9 +605,11 @@ int sai_minirocket_stream_push(sai_minirocket_stream_t *s, const int16_t *sample
     /* each unit's kernel at the position whose last tap is sample k (unpadded: position k - 8d, padded: k - 4d);
        consecutive units of a group (same dilation and channels) share the nine tap values */
     const sai_minirocket_unit_t *g = 0;
+    int mask = s->stride - 1;
     for (int u = 0; u < s->n_units; u++) {
         const sai_minirocket_unit_t *un = &s->units[u];
-        if (k - 8 * un->dilation + un->pad < 0) continue;
+        int pos = k - 8 * un->dilation + un->pad;      /* the unit's output position whose last tap is sample k */
+        if (pos < 0 || (pos & mask)) continue;          /* stride: only every stride-th position counts */
         if (!g || !same_group(g, un, s->chans)) {
             g = un;
             all = k >= 8 * g->dilation ? group_taps_in(s, g, slot, v) : group_taps(s, g, k, v);
@@ -623,7 +625,8 @@ int sai_minirocket_stream_push(sai_minirocket_stream_t *s, const int16_t *sample
         int d = s->units[u].dilation, any_pad = 0;
         for (int w = u; w < u1; w++) any_pad |= s->units[w].pad != 0;
         for (int last = s->n; any_pad && last < s->n + 4 * d; last++) {
-            if (last - 4 * d < 0) continue;
+            int pos = last - 4 * d;
+            if (pos < 0 || (pos & mask)) continue;
             all = group_taps(s, &s->units[u], last, v);
             for (int w = u; w < u1; w++)
                 if (s->units[w].pad) unit_count(s, &s->units[w], v, all);
@@ -633,6 +636,7 @@ int sai_minirocket_stream_push(sai_minirocket_stream_t *s, const int16_t *sample
     for (int u = 0; u < s->n_units; u++) {
         const sai_minirocket_unit_t *un = &s->units[u];
         int outs = s->n + 2 * un->pad - 8 * un->dilation;
+        outs = outs > 0 ? (outs + s->stride - 1) / s->stride : 0;
         if (s->sorted) unit_counts_from_histogram(s, un);
         for (int j = 0; j < un->n_bias; j++) {
             int kk = un->b_off + j;

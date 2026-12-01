@@ -148,7 +148,8 @@ static sai_model_t model;
     if mr_stream:
         head += ("static int16_t ring[SAI_FRONTEND_CHANNELS * SAI_FRONTEND_RING_LEN];\n"
                  "static uint16_t counts[SAI_FRONTEND_FEATURES];\nstatic sai_minirocket_stream_t stream;\n")
-        setup_extra += """    if (sai_minirocket_stream_init(&stream, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_UNITS,
+        setup_extra += """    if (sai_minirocket_stream_init(&stream, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_STRIDE,
+                                   SAI_FRONTEND_UNITS,
                                    sai_frontend_units, sai_frontend_thresholds, sai_frontend_channels,
                                    sai_frontend_qa, sai_frontend_qb, SAI_FRONTEND_FEAT_A, SAI_FRONTEND_FEAT_B, ring,
                                    SAI_FRONTEND_RING_LEN, counts) != SAI_FEAT_OK) return -1;
@@ -182,7 +183,7 @@ int sai_frontend_push(const int16_t *sample) {
    Integer MiniRocket: no floating point until the per-feature scaling of the output. */
 int sai_frontend(const int16_t *raw) {
     return sai_minirocket_q15(raw, sai_frontend_qa, sai_frontend_qb, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH,
-                              SAI_FRONTEND_UNITS, sai_frontend_units, sai_frontend_thresholds, sai_frontend_channels,
+                              SAI_FRONTEND_STRIDE, SAI_FRONTEND_UNITS, sai_frontend_units, sai_frontend_thresholds, sai_frontend_channels,
                               SAI_FRONTEND_FEAT_A, SAI_FRONTEND_FEAT_B, work, 0, input, &q8[0]) == SAI_FEAT_OK ? 0 : -1;
 }
 """

@@ -77,14 +77,19 @@ def to_counts(X: np.ndarray, q: float) -> np.ndarray:
 
 
 def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "float", mix: str = "unit",
-                   max_dilation: int = 0) -> dict:
+                   max_dilation: int = 0, stride: int = 1) -> dict:
     """Fit MiniRocket's parameters on training windows [N, C, T]: dilations, per (dilation, kernel) unit a channel
     subset, padding and biases (quantiles of the unit's output on one random training window, at low-discrepancy
     quantile levels). Returns JSON-able tables, the same ones the C front end reads.
     arith "int": the windows become int16 counts (q counts per normalised unit, the peak at 80 % of the range) and
     the biases integer thresholds on the integer kernel output, so the MCU runs it without floating point.
     mix "dilation": one channel subset per dilation (all 84 kernels of a dilation read the same channels), so the
-    C front end computes the channel sum and the nine-tap sum once per dilation instead of once per unit."""
+    C front end computes the channel sum and the nine-tap sum once per dilation instead of once per unit.
+    stride (integer arithmetic only: 1, 2 or 4): the features count every stride-th output position, so the MCU does
+    about stride times less work; the biases are still quantiles of every position."""
+    stride = int(stride or 1)
+    if stride not in (1, 2, 4) or (stride > 1 and arith != "int"):
+        raise Unsupported("MiniRocket stride is 1, 2 or 4, and above 1 needs integer arithmetic")
     q = None
     if arith == "int":
         m = float(np.max(np.abs(X))) if np.size(X) else 0.0
@@ -132,6 +137,8 @@ def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "floa
     out = {"type": "minirocket", "n_features": sum(len(u["biases"]) for u in units), "units": units}
     if q:
         out.update(arith="int", q=q)
+    if stride > 1:
+        out["stride"] = stride
     return out
 
 
@@ -141,7 +148,7 @@ def minirocket_transform(X: np.ndarray, params: dict) -> np.ndarray:
         F = np.empty((Xc.shape[0], params["n_features"]), np.float32)
         j = 0
         for u in params["units"]:
-            out = _conv9(Xc[:, u["channels"]].sum(1), u["dilation"], u["pad"], u["taps"])
+            out = _conv9(Xc[:, u["channels"]].sum(1), u["dilation"], u["pad"], u["taps"])[:, ::params.get("stride", 1)]
             for b in u["biases"]:
                 F[:, j] = (out > int(b)).mean(1) if out.shape[1] else 0.0
                 j += 1
@@ -157,6 +164,57 @@ def minirocket_transform(X: np.ndarray, params: dict) -> np.ndarray:
             F[:, j] = (out > np.float32(b)).mean(1) if out.shape[1] else 0.0
             j += 1
     return F
+
+
+# Instructions of the streaming integer C front end (sai_minirocket_stream_push, RV32 -O2), fitted to QEMU instruction
+# counts (tools/fit_frontend_cost.py): per group tap evaluation (nine taps; + per channel), per unit output (+ per
+# binary-search step over sorted thresholds, or per feature when unsorted), per sample (+ per channel, + per unit:
+# the push loop visits every unit), per feature (the window's output). 56 configurations (1-6 channels,
+# 64-256 samples, stride 1 / 2 / 4, spread or unit-pruned, sorted or not): median error 2.1 %, max 10.7 %.
+STREAM_COST = {"group": 2.16, "group_ch": 92.05, "unit": 63.69, "unit_step": 11.29, "unit_feat": 11.6,
+               "sample": 0.0, "sample_ch": 18.21, "sample_unit": 10.08, "feature": 130.75}
+
+
+def stream_evaluations(params: dict, T: int) -> dict:
+    """How often the streaming C front end evaluates each group's taps and each unit's kernel in one window of T
+    samples (replays its loop: positions whose last tap is the current sample, every stride-th position, the padded
+    units' last positions at the window end)."""
+    s = int(params.get("stride", 1))
+    units = params["units"]
+    out = {"groups": [], "units": []}
+    i = 0
+    while i < len(units):
+        j = i + 1
+        key = (units[i]["dilation"], tuple(units[i]["channels"]))
+        while j < len(units) and (units[j]["dilation"], tuple(units[j]["channels"])) == key:
+            j += 1
+        d = int(key[0])
+        lasts = set()
+        for u in units[i:j]:
+            outs = T + 2 * int(u["pad"]) - 8 * d
+            n = (outs + s - 1) // s if outs > 0 else 0
+            out["units"].append((n, len(u["biases"]), u["biases"] == sorted(u["biases"])))
+            lasts.update(p + 8 * d - int(u["pad"]) for p in range(0, max(0, outs), s))
+        out["groups"].append((len(lasts), len(key[1])))
+        i = j
+    return out
+
+
+def stream_cost(params: dict, T: int, channels: int) -> float:
+    """Instructions per window of the streaming integer front end on the MCU (see STREAM_COST)."""
+    import math
+    k, ev = STREAM_COST, stream_evaluations(params, T)
+    c = sum(n * (k["group"] + k["group_ch"] * nch) for n, nch in ev["groups"])
+    for n, nb, srt in ev["units"]:
+        c += n * (k["unit"] + (k["unit_step"] * max(1, math.ceil(math.log2(nb + 1))) if srt else k["unit_feat"] * nb))
+    return (c + T * (k["sample"] + k["sample_ch"] * channels + k["sample_unit"] * len(params["units"]))
+            + k["feature"] * params["n_features"])
+
+
+def unit_cost(u: dict, T: int, stride: int = 1) -> float:
+    """One unit's share of stream_cost, as if it were alone in its group (for cost-aware pruning)."""
+    return stream_cost({"units": [u], "stride": stride, "n_features": 0}, T, 0) - T * STREAM_COST["sample"]
+    # (includes the unit's share of the per-sample loop, T * sample_unit)
 
 
 def n_features(family: str, config: dict) -> int:
@@ -200,9 +258,10 @@ class RocketAdapter:
         if X.ndim != 3:
             raise Unsupported("ROCKET reads windows [N, C, T]")
         if self.family == "minirocket":
-            mr = minirocket_fit(X, int(config.get("features", 840)), int(budget.get("seed", 0)),
-                                config.get("arith", "float"), config.get("mix", "unit"),
-                                int(config.get("max_dilation", 0)))
+            arith = config.get("arith", "float")
+            mr = minirocket_fit(X, int(config.get("features", 840)), int(budget.get("seed", 0)), arith,
+                                config.get("mix", "unit"), int(config.get("max_dilation", 0)),
+                                int(config.get("stride", 1)) if arith == "int" else 1)
             self.state = {"minirocket": mr}
             F = minirocket_transform(X, mr)
             ks = None
@@ -221,15 +280,22 @@ class RocketAdapter:
         n_keep = n_features(self.family, config)
         if n_keep < F.shape[1]:                  # prune: keep what the head weighs most, refit on it
             imp = np.abs(np.atleast_2d(m.coef_)).sum(0)
-            if self.family == "minirocket" and config.get("prune", "unit") == "unit":
+            if self.family == "minirocket" and config.get("prune", "unit") in ("unit", "cost"):
                 # whole (kernel, dilation) units: the MCU's time is per unit (one convolution each), so keep the
                 # units the head weighs most (mean |weight| of their features) with all their features; the last
-                # one is trimmed to its best features so exactly n_keep remain
+                # one is trimmed to its best features so exactly n_keep remain. "cost": the units with the most
+                # head weight per instruction of the streaming C front end (fewer channels, larger dilations)
                 spans, j = [], 0
                 for u in self.state["minirocket"]["units"]:
                     spans.append((j, j + len(u["biases"])))
                     j += len(u["biases"])
-                order = sorted(range(len(spans)), key=lambda k: -float(imp[spans[k][0]:spans[k][1]].mean()))
+                if config.get("prune") == "cost":
+                    mr_, T_ = self.state["minirocket"], X.shape[2]
+                    cost_ = [unit_cost(u, T_, mr_.get("stride", 1)) for u in mr_["units"]]
+                    score = [float(imp[a:b].sum()) / c if c > 0 else 0.0 for (a, b), c in zip(spans, cost_)]
+                    order = sorted(range(len(spans)), key=lambda k: -score[k])
+                else:
+                    order = sorted(range(len(spans)), key=lambda k: -float(imp[spans[k][0]:spans[k][1]].mean()))
                 cols_l = []
                 for k in order:
                     a, b = spans[k]
