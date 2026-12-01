@@ -134,6 +134,17 @@ MIGRATIONS: list[str] = [
     CREATE TABLE frontend_calibration (target TEXT, kind TEXT, ops INTEGER, cycles INTEGER, evidence TEXT,
                                        run_id TEXT, created REAL);
     """,
+    # 13: one log line per (job_id, seq): two workers on one job can no longer write interleaved duplicates.
+    # Existing duplicates are collapsed first (one line kept per key) with portable SQL (SQLite and PostgreSQL).
+    """
+    CREATE TABLE job_logs_dedup AS SELECT job_id, seq, MIN(ts) AS ts, MIN(line) AS line FROM job_logs
+        GROUP BY job_id, seq HAVING COUNT(*) > 1;
+    DELETE FROM job_logs WHERE (SELECT COUNT(*) FROM job_logs x WHERE x.job_id = job_logs.job_id
+        AND x.seq = job_logs.seq) > 1;
+    INSERT INTO job_logs (job_id, seq, ts, line) SELECT job_id, seq, ts, line FROM job_logs_dedup;
+    DROP TABLE job_logs_dedup;
+    CREATE UNIQUE INDEX IF NOT EXISTS job_logs_u ON job_logs(job_id, seq);
+    """,
 ]
 
 

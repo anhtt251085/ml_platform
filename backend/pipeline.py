@@ -19,7 +19,7 @@ from .firmware import _app_header, _app_qab, _c_str, _cf, _example_main, _exampl
 from .jobqueue import (  # noqa: F401 - re-exported: pipeline.<name> as before the split
     STAGES, KINDS, STALE_RUNNING_S, _finite, GOALS, Ctx, create, ACTIVE,
     active_jobs, get, log_text, list_jobs, cancel, queue_stats, _WAKE, _PAUSED,
-    pause_workers, paused, claim, requeue_stale, work_forever, start_inprocess_workers, AFTER_JOB, _after,
+    pause_workers, paused, claim, requeue_stale, requeue_own_host, work_forever, start_inprocess_workers, AFTER_JOB, _after,
     _run)
 
 
@@ -516,6 +516,7 @@ def _finish_sequence(ctx, p, tpl, meta, v, variants, chosen, note, goal, targets
         "sai_version": "sai_front", "plan_digest": None, "target": chosen["target"]})
     ctx.log(f"package signed (Ed25519, key {sig['key_id']}); package.zip ready")
     ctx.stage("package", "done")
+    ctx.stage("device", "skipped", note="sequence models (SAI front end) are verified on QEMU by the front end")
     report["downloads"] = ["package.zip", "model.onnx", "report.json", "MODEL_CARD.md"]
     report["signature"] = sig
     report["selected_model_path"] = str(final)
@@ -706,19 +707,23 @@ def start_board_run(job_id: str, target: str | None, board_id: str | None, org_i
         vec = np.load(fe_vec)
     macs = next(v["summary"]["macs"] for v in res["variants"] if v["size"] == sel["size"])
     jobdir = config.DATA_DIR / "jobs" / job_id
+    # TODO(board-run compile): the compile for another target below runs inside the API request. Moving it into a
+    # job needs a new run state ('preparing') that claim/open_runs/the UI and the agent protocol understand; the
+    # current contract (POST returns a run an agent can claim at once) is kept for now.
     if target == sel["target"]:
         build_dir = jobdir / "build"
     else:   # the board runs the same model compiled for its own target (SAI is bit-exact across targets)
-        build_dir = jobdir / f"hil_build_{target}"
-        if not (build_dir / "manifest.json").exists():
-            sai_engine.compile_build(jobdir / "model.onnx", target, cand.get("objective") if cand.get("objective")
-                                     in sai_engine.OBJECTIVES else "fast", build_dir,
-                                     cand.get("plan_name"), cand.get("candidate_id"))
+        from . import devboard
+        build_dir = devboard.hil_build_for(jobdir, target, cand.get("objective") if cand.get("objective")
+                                           in sai_engine.OBJECTIVES else "fast",
+                                           cand.get("plan_name"), cand.get("candidate_id"))
+    man = _read_json(build_dir / "manifest.json") or {}
+    plan_digest = man.get("plan_digest") or cand.get("plan_digest")    # the program the board will run
     req = {"model_path": res["selected_model_path"], "objective": cand.get("objective"), "macs": macs,
            "schedule": cand.get("schedule"), "estimated_cycles": cand["latency"]["cycles"],
            "estimated_ms": cand["latency"]["ms"], "estimate_evidence": cand["latency"]["evidence"],
            "stack_bound": cand.get("stack"), "expected_outputs": vec["expected"].tolist(),
-           "plan_digest": cand.get("plan_digest"), "plan_name": cand.get("plan_name"), "build_dir": str(build_dir),
+           "plan_digest": plan_digest, "plan_name": cand.get("plan_name"), "build_dir": str(build_dir),
            "allowed_kinds": allowed_kinds, "frontend": with_fe,
            "frontend_estimate": (res.get("frontend_resources") or {}) if with_fe else None,
            "package": f"/api/jobs/{job_id}/download/package.zip"}

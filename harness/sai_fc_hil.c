@@ -66,7 +66,8 @@ int main(void) {
 #endif
     port_quiet(1);
     paint_stack();
-    uint32_t lo = 0xFFFFFFFFu, hi = 0, total = 0;
+    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+    uint64_t total = 0;                 /* 64 bits: a long series overflows a 32-bit sum */
     for (int i = 0; i < SAI_TV_N; i++) {
         uint32_t t0 = port_cycles();
 #ifdef SAI_FORECAST_MEMBERS
@@ -88,7 +89,7 @@ int main(void) {
     memcpy(b, out, sizeof b);
     for (unsigned k = 0; k < sizeof b; k++) puthex8(b[k]);
     puts_("\n");
-    puts_("CYC "); putu(total / SAI_TV_N); port_putc(' '); putu(lo); port_putc(' '); putu(hi); puts_("\n");
+    puts_("CYC "); putu((uint32_t)(total / SAI_TV_N)); port_putc(' '); putu(lo); port_putc(' '); putu(hi); puts_("\n");
     puts_("STACK "); putu(stack); puts_("\n");
     puts_("DONE ok\n");
     port_exit(0);

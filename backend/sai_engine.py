@@ -90,8 +90,11 @@ def available() -> bool:
 
 
 def run(args: list[str], timeout: int = 300) -> dict:
-    proc = subprocess.run([config.SAI_BIN, *args, "--format", "json"], capture_output=True, text=True,
-                          timeout=timeout, env=_env(), cwd=config.WORK_DIR)
+    try:
+        proc = subprocess.run([config.SAI_BIN, *args, "--format", "json"], capture_output=True, text=True,
+                              timeout=timeout, env=_env(), cwd=config.WORK_DIR)
+    except subprocess.TimeoutExpired:      # callers handle SaiFailure per candidate; a slow build must not kill a job
+        raise SaiFailure(f"sai {args[0] if args else ''} timed out after {timeout} s", {"timeout": timeout}) from None
     try:
         data = json.loads(proc.stdout) if proc.stdout.strip() else {}
     except json.JSONDecodeError:
@@ -109,9 +112,9 @@ def run(args: list[str], timeout: int = 300) -> dict:
 
 def version() -> dict:
     try:
-        out = subprocess.run([config.SAI_BIN, "version"], capture_output=True, text=True, env=_env())
+        out = subprocess.run([config.SAI_BIN, "version"], capture_output=True, text=True, env=_env(), timeout=30)
         return json.loads(out.stdout)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, subprocess.TimeoutExpired):
         return {"sai": "unknown"}
 
 

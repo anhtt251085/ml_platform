@@ -150,26 +150,67 @@ def list_runs(job_id: str | None = None, limit: int = 50, org_id: str | None = N
     return [get_run(i) for i in ids]
 
 
+def board_kind(b: dict | None) -> str | None:
+    """physical / emulated / simulated, from the `boards` row (set by the lab at registration), never from a
+    result an agent posts."""
+    if not b:
+        return None
+    info = db.uj(b["info"], {}) if isinstance(b.get("info"), str) else (b.get("info") or {})
+    return "emulated" if info.get("emulated") else "simulated" if b.get("simulated") else "physical"
+
+
+# request fields only the server needs: the expected outputs (an agent must not see the answer it is checked
+# against) and server paths
+SERVER_ONLY = ("expected_outputs", "build_dir", "model_path", "forecaster_dir")
+
+
+def agent_view(run: dict | None) -> dict | None:
+    """The run as an (untrusted, possibly partner-hosted) HTTP agent receives it."""
+    if not run:
+        return run
+    out = dict(run)
+    out["request"] = {k: v for k, v in (run.get("request") or {}).items() if k not in SERVER_ONLY}
+    return out
+
+
+def _agent_partner(c, agent_id: str) -> str | None:
+    r = c.execute("SELECT partner FROM agents WHERE id=?", (agent_id,)).fetchone()
+    return r[0] if r else None
+
+
 def claim(agent_id: str) -> dict | None:
-    """Give the agent the oldest queued run for an idle board it owns whose kind the run's plan allows."""
+    """Give the agent the oldest queued run for an idle board it owns whose kind the run's plan allows.
+
+    Boards are platform-wide (no org owner), so any org's run may go to the platform's own lab; a partner-hosted
+    agent (agents.partner set) only gets runs that explicitly target one of its boards (board_id set), never an
+    "any board" run of a customer. The UPDATE is conditional on the run still being queued: two agents polling at
+    once cannot both take it (the loser tries its next candidate)."""
     reap_runs()
     with db.conn() as c:
+        partner = _agent_partner(c, agent_id)
         boards = [db.row(b) for b in c.execute("SELECT * FROM boards WHERE agent_id=? AND status='idle'", (agent_id,))]
         for b in boards:
-            info = db.uj(b["info"], {})
-            kind = "emulated" if info.get("emulated") else "simulated" if b["simulated"] else "physical"
-            r = None
-            for cand in c.execute("SELECT * FROM hil_runs WHERE status='queued' AND target=? AND (board_id IS NULL OR"
-                                  " board_id=?) ORDER BY created LIMIT 20", (b["target"], b["id"])).fetchall():
+            kind = board_kind(b)
+            q = ("SELECT * FROM hil_runs WHERE status='queued' AND target=? AND board_id=? ORDER BY created LIMIT 20"
+                 if partner else
+                 "SELECT * FROM hil_runs WHERE status='queued' AND target=? AND (board_id IS NULL OR"
+                 " board_id=?) ORDER BY created LIMIT 20")
+            for cand in c.execute(q, (b["target"], b["id"])).fetchall():
                 allowed = db.uj(cand["request"], {}).get("allowed_kinds")
-                if not allowed or kind in allowed:
-                    r = cand
+                if allowed and kind not in allowed:
+                    continue
+                now = db.now()
+                cur = c.execute("UPDATE hil_runs SET status='running', board_id=?, updated=? WHERE id=? AND"
+                                " status='queued'", (b["id"], now, cand["id"]))
+                if cur.rowcount != 1:            # taken by another agent meanwhile
+                    continue
+                bc = c.execute("UPDATE boards SET status='busy' WHERE id=? AND status='idle'", (b["id"],))
+                if bc.rowcount != 1:             # the board left 'idle' meanwhile (reset, quarantine): give it back
+                    c.execute("UPDATE hil_runs SET status='queued', board_id=?, updated=? WHERE id=?",
+                              (cand["board_id"], now, cand["id"]))
                     break
-            if r:
-                c.execute("UPDATE hil_runs SET status='running', board_id=?, updated=? WHERE id=?", (b["id"], db.now(), r["id"]))
-                c.execute("UPDATE boards SET status='busy' WHERE id=?", (b["id"],))
-                run = db.row(r)
-                run["board_id"] = b["id"]
+                run = db.row(cand)
+                run["board_id"], run["status"], run["updated"] = b["id"], "running", now
                 run["request"] = db.uj(run["request"], {})
                 return run
     return None
@@ -214,6 +255,12 @@ def complete(rid: str, result: dict, agent_id: str | None = None):
     if agent_id is not None and (run["status"] != "running" or board_agent(run["board_id"]) != agent_id):
         raise PermissionError("this run is not running on one of your boards")
     result = _clean(result)
+    # what kind of board ran this comes from the lab's registration (boards row), never from the agent's result
+    with db.conn() as c:
+        kind = board_kind(db.row(c.execute("SELECT * FROM boards WHERE id=?", (run["board_id"],)).fetchone()))
+    result["simulated"] = kind != "physical" and kind != "emulated"     # unknown board: never evidence
+    result["emulated"] = kind == "emulated"
+    result["board_kind"] = kind
     req = run["request"]
     expected = req.get("expected_outputs")
     got = result.get("outputs")
@@ -233,15 +280,14 @@ def complete(rid: str, result: dict, agent_id: str | None = None):
         # calibration and `measured` only from physical boards at the reference clock SAI plans for
         ref_clock = sai_engine.TARGETS.get(run["target"], {}).get("clock_hz")
         clock = (result.get("config") or {}).get("clock")
-        real = (not result.get("simulated") and not result.get("emulated")
-                and (clock is None or str(clock) == str(ref_clock)))
+        real = kind == "physical" and (clock is None or str(clock) == str(ref_clock))
         if status == "succeeded" and real and result.get("cycles") and req.get("macs"):
             c.execute("INSERT INTO calibration VALUES (?,?,?,?,?,?)",
                       (run["target"], req.get("objective"), int(req["macs"]), int(result["cycles"]), rid, db.now()))
         fe_est = req.get("frontend_estimate") or {}
         counts_instr = (result.get("config") or {}).get("counts") == "instructions"
         if status == "succeeded" and result.get("frontend_cycles") and fe_est.get("ops") and fe_est.get("kind") \
-                and not result.get("simulated") and (real or counts_instr):
+                and kind in ("physical", "emulated") and (real or counts_instr):
             # front-end time per counted operation: measured cycles (physical board at the reference clock) or
             # emulated instructions (a lower bound on cycles for a scalar core)
             c.execute("INSERT INTO frontend_calibration VALUES (?,?,?,?,?,?,?)",

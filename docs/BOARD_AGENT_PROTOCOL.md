@@ -11,8 +11,10 @@ Admin → Lab agents (shown once, stored hashed, revocable).
 | `GET /api/agent/runs/{id}/package` | – | the SAI build for the board's target + `hil_vectors.json` |
 | `POST /api/agent/runs/{id}/result` | see below | the stored run |
 
-A run: `{id, job_id, board_id, target, request: {objective, schedule, macs, estimated_cycles, stack_bound,
-expected_outputs: [[int8...] x N]}}`. Test vectors are the package's own `tests/` plus the job's
+A run: `{id, job_id, board_id, target, request: {objective, schedule, macs, estimated_cycles, stack_bound, ...}}`.
+The expected outputs and server paths are never sent to agents (the server checks the outputs). Whether a run
+is physical, emulated or simulated is taken from the board's registration, not from the result's flags. A
+partner-hosted agent only receives runs that target one of its boards explicitly. Test vectors are the package's own `tests/` plus the job's
 `hil_vectors` (32 quantized test windows).
 
 Result: `{ok, simulated, outputs: [[int8...]], cycles, latency_ms, stack_painted, energy_uj?, board, firmware,

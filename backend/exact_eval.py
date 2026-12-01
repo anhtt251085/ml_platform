@@ -15,8 +15,26 @@ from . import config, sai_engine
 RUNNER = Path(__file__).resolve().parent / "runner_c" / "batch_runner.c"
 
 
+def _sha256(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def build_runner(model: Path, workdir: Path) -> Path:
+    """The host build and batch runner of `model`, cached in workdir and keyed by the model's sha256: a workdir
+    left from another model (a requeued job, a re-exported model) is wiped, never reused."""
     workdir.mkdir(parents=True, exist_ok=True)
+    stamp = workdir / "model.sha256"
+    digest = _sha256(Path(model))
+    if not stamp.exists() or stamp.read_text().strip() != digest:
+        import shutil
+        shutil.rmtree(workdir / "host_build", ignore_errors=True)
+        (workdir / "batch_runner").unlink(missing_ok=True)
+        stamp.write_text(digest)
     build = workdir / "host_build"
     if not (build / "manifest.json").exists():
         sai_engine.compile_build(model, "host-cpu", "min-code", build)

@@ -66,10 +66,8 @@ def agent_poll(body: dict, authorization: str | None = Header(None)):
     boards.heartbeat(aid, body.get("health"))
     if body.get("heartbeat_only"):          # the agent is busy with a run: keep its boards online, hand out nothing
         return {"run": None}
-    run = boards.claim(aid)
-    if run:
-        run["request"].pop("model_path", None)
-    return {"run": run}
+    # server-only fields (expected outputs, server paths) never leave the server
+    return {"run": boards.agent_view(boards.claim(aid))}
 
 
 @app.post("/api/agent/runs/{rid}/result")
