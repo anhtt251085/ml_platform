@@ -39,7 +39,27 @@ def test_streaming_minirocket_equals_the_batch_front_end(C, T, md):
         assert features.ring_len(fe) <= 8 * md + 1
     r = features.resources(fe, C)
     assert r["kind"] == "minirocket_stream" and r["streaming"]
-    assert r["raw_bytes"] == 2 * C * features.ring_len(fe) and r["work_bytes"] == 2 * 168
+    assert r["raw_bytes"] == 2 * C * features.ring_len(fe) and r["work_bytes"] == 2 * 168 + features.MR_STREAM_STATE_BYTES
+
+
+def test_streaming_minirocket_sorted_thresholds_and_the_unsorted_fallback_are_exact():
+    """The engine sorts integer thresholds within a unit (the C counts a kernel output with one binary search); a
+    model frozen before that (unsorted) takes the per-feature path. Both equal the batch front end."""
+    from backend import features
+    from sai_automl.adapters.rocket import minirocket_fit
+    rng = np.random.default_rng(7)
+    X = (rng.normal(0, 1, (3, 2, 160)) + np.cos(np.arange(160) / 4)).astype(np.float32)
+    p = minirocket_fit(X, 840, 3, "int", "unit", 8)
+    assert all(u["biases"] == sorted(u["biases"]) for u in p["units"])
+    fe = {"type": "minirocket", "raw_length": 160, "channels": 2, "params": p, "input": "int16",
+          "input_scale": features.choose_input_scale(X), "norm": {"mean": [0, 0], "std": [1, 1]}}
+    assert np.array_equal(features.stream_minirocket(fe, X), features.apply(fe, X))
+    shuffled = {**p, "units": [{**u, "biases": list(rng.permutation(u["biases"]).tolist())} for u in p["units"]]}
+    fe2 = {**fe, "params": shuffled}
+    assert np.array_equal(features.stream_minirocket(fe2, X), features.apply(fe2, X))
+    tied = {**p, "units": [{**u, "biases": sorted([u["biases"][0]] * 2 + u["biases"][2:])} for u in p["units"]]}
+    fe3 = {**fe, "params": tied}                                         # equal thresholds share their count
+    assert np.array_equal(features.stream_minirocket(fe3, X), features.apply(fe3, X))
 
 
 def test_streaming_minirocket_fits_the_md6605_before_training():

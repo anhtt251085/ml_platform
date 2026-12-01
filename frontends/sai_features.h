@@ -143,7 +143,9 @@ sai_feat_status_t sai_minirocket_q15(const int16_t *x, const int32_t *qa, const 
    ring_len >= 8 * (largest dilation) + 1 normalised samples per channel are kept (ring: channels * ring_len int16)
    and one uint16 count per feature (counts); each unit evaluates its kernel at the position whose last tap just
    arrived. The features of a window are identical to sai_minirocket_q15's (integer sums: exact). push returns 1
-   when the window is complete (features in out / outq), 0 while it fills, -1 on bad arguments. */
+   when the window is complete (features in out / outq), 0 while it fills, -1 on bad arguments.
+   When every unit's thresholds are sorted (the engine emits them so), each kernel output costs one binary search
+   and one increment of a per-unit histogram (kept in counts) instead of a compare per feature; else per feature. */
 typedef struct {
     int channels, n, n_units, ring_len, max_reach;
     const sai_minirocket_unit_t *units;
@@ -153,6 +155,7 @@ typedef struct {
     int16_t *ring;
     uint16_t *counts;
     int k;
+    int sorted;         /* 1: thresholds sorted within every unit, counts hold histograms (set by init) */
 } sai_minirocket_stream_t;
 
 sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int n_units,

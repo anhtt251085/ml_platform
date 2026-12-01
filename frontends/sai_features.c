@@ -497,10 +497,75 @@ static int32_t group_taps(const sai_minirocket_stream_t *s, const sai_minirocket
     return all;
 }
 
+/* the same for a group whose nine taps all lie inside the window (first tap >= 0): ring slots step by d without a
+   modulo or bounds checks. slot_last is the ring slot of the last tap. Same sums in the same order as group_taps. */
+static int32_t group_taps_in(const sai_minirocket_stream_t *s, const sai_minirocket_unit_t *g, int slot_last,
+                             int32_t *v) {
+    int d = g->dilation, R = s->ring_len, i0 = slot_last - 8 * d;
+    if (i0 < 0) i0 += R;
+    const uint8_t *ch = s->chans + g->ch_off;
+    int32_t all = 0;
+    if (g->n_ch == 1) {
+        const int16_t *row = s->ring + ch[0] * R;
+        for (int i = 0; i < 9; i++) {
+            v[i] = row[i0];
+            all += v[i];
+            i0 += d;
+            if (i0 >= R) i0 -= R;
+        }
+        return all;
+    }
+    if (g->n_ch == 2 || g->n_ch == 3) {               /* the common multichannel cases, rows in registers */
+        const int16_t *r0 = s->ring + ch[0] * R, *r1 = s->ring + ch[1] * R;
+        const int16_t *r2 = g->n_ch == 3 ? s->ring + ch[2] * R : 0;
+        for (int i = 0; i < 9; i++) {
+            int32_t x = (int32_t)r0[i0] + r1[i0];
+            if (r2) x += r2[i0];
+            v[i] = x;
+            all += x;
+            i0 += d;
+            if (i0 >= R) i0 -= R;
+        }
+        return all;
+    }
+    for (int i = 0; i < 9; i++) {
+        int32_t x = 0;
+        for (int c = 0; c < g->n_ch; c++) x += s->ring[ch[c] * R + i0];
+        v[i] = x;
+        all += x;
+        i0 += d;
+        if (i0 >= R) i0 -= R;
+    }
+    return all;
+}
+
 static void unit_count(sai_minirocket_stream_t *s, const sai_minirocket_unit_t *un, const int32_t *v, int32_t all) {
     int32_t conv = 3 * (v[un->taps[0]] + v[un->taps[1]] + v[un->taps[2]]) - all;
     const int32_t *th = s->thresholds + un->b_off;
+    if (s->sorted) {                 /* r = thresholds below conv; histogram bin r (bin 0 counts for no feature) */
+        int lo = 0, hi = un->n_bias;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (th[mid] < conv) lo = mid + 1; else hi = mid;
+        }
+        if (lo) s->counts[un->b_off + lo - 1]++;
+        return;
+    }
     for (int j = 0; j < un->n_bias; j++) s->counts[un->b_off + j] += conv > th[j];
+}
+
+/* sorted thresholds: the histogram (counts[r - 1] = outputs with exactly r thresholds below them) becomes, for
+   feature j, the outputs above its threshold = outputs with at least u_j thresholds below them, u_j = thresholds
+   <= th[j] (ties share a count) */
+static void unit_counts_from_histogram(sai_minirocket_stream_t *s, const sai_minirocket_unit_t *un) {
+    uint16_t *h = s->counts + un->b_off;
+    const int32_t *th = s->thresholds + un->b_off;
+    for (int r = un->n_bias - 2; r >= 0; r--) h[r] = (uint16_t)(h[r] + h[r + 1]);   /* suffix sums */
+    for (int j = 0; j < un->n_bias; j++) {
+        int u = j + 1;
+        while (u < un->n_bias && th[u] == th[j]) u++;
+        h[j] = h[u - 1];
+    }
 }
 
 sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int n_units,
@@ -520,7 +585,10 @@ sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int cha
     if (ring_len < reach + 1) return SAI_FEAT_BAD_ARG;
     s->channels = channels; s->n = n; s->n_units = n_units; s->ring_len = ring_len; s->max_reach = reach;
     s->units = units; s->thresholds = thresholds; s->chans = chans; s->qa = qa; s->qb = qb;
-    s->feat_a = feat_a; s->feat_b = feat_b; s->ring = ring; s->counts = counts; s->k = 0;
+    s->feat_a = feat_a; s->feat_b = feat_b; s->ring = ring; s->counts = counts; s->k = 0; s->sorted = 1;
+    for (int u = 0; u < n_units; u++)
+        for (int j = 1; j < units[u].n_bias; j++)
+            if (thresholds[units[u].b_off + j] < thresholds[units[u].b_off + j - 1]) s->sorted = 0;
     for (int i = 0; i < nf; i++) counts[i] = 0;
     return SAI_FEAT_OK;
 }
@@ -540,7 +608,10 @@ int sai_minirocket_stream_push(sai_minirocket_stream_t *s, const int16_t *sample
     for (int u = 0; u < s->n_units; u++) {
         const sai_minirocket_unit_t *un = &s->units[u];
         if (k - 8 * un->dilation + un->pad < 0) continue;
-        if (!g || !same_group(g, un, s->chans)) { g = un; all = group_taps(s, g, k, v); }
+        if (!g || !same_group(g, un, s->chans)) {
+            g = un;
+            all = k >= 8 * g->dilation ? group_taps_in(s, g, slot, v) : group_taps(s, g, k, v);
+        }
         unit_count(s, un, v, all);
     }
     if (++s->k < s->n) return 0;
@@ -562,6 +633,7 @@ int sai_minirocket_stream_push(sai_minirocket_stream_t *s, const int16_t *sample
     for (int u = 0; u < s->n_units; u++) {
         const sai_minirocket_unit_t *un = &s->units[u];
         int outs = s->n + 2 * un->pad - 8 * un->dilation;
+        if (s->sorted) unit_counts_from_histogram(s, un);
         for (int j = 0; j < un->n_bias; j++) {
             int kk = un->b_off + j;
             float v = outs > 0 ? (float)s->counts[kk] / (float)outs : 0.0f;
