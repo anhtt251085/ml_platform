@@ -17,6 +17,8 @@ registers its bearing / motor physics model). The unseen-machine case is the gro
 
 from __future__ import annotations
 
+import zlib
+
 import numpy as np
 
 _EXTRA: dict = {}
@@ -113,7 +115,8 @@ def perturbations(X: np.ndarray, names: list, seed: int = 0):
     X = np.asarray(X, np.float64)
     seq = X.ndim == 3
     for name in names:
-        rng = np.random.default_rng(seed + (abs(hash(name)) % 10_000))
+        # stable across processes (str hash() is salted per process): reproducible perturbations and reports
+        rng = np.random.default_rng(seed + (zlib.crc32(name.encode()) % 10_000))
         if name.startswith("noise_snr"):
             yield name, _noise(X, rng, float(name[len("noise_snr"):]))
         elif name == "gain_drift":

@@ -157,6 +157,8 @@ class LocalExecutor:
         self.timeout, self.threads = timeout, threads
 
     def run(self, spec: dict) -> dict:
+        if spec.get("custom_candidate_error"):     # a Python-API candidate that cannot reach a subprocess
+            return {"status": "FAILED", "reason": "local backend: " + spec["custom_candidate_error"]}
         tdir = Path(spec["study_dir"]) / "trials" / str(spec["trial_id"])
         tdir.mkdir(parents=True, exist_ok=True)
         sp = tdir / "spec.json"
@@ -164,7 +166,8 @@ class LocalExecutor:
         (tdir / "result.json").unlink(missing_ok=True)
         env = {**os.environ, "OMP_NUM_THREADS": str(self.threads), "MKL_NUM_THREADS": str(self.threads),
                "OPENBLAS_NUM_THREADS": str(self.threads),
-               "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")])}
+               "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[1]), *spec.get("extra_paths", []),
+                                              os.environ.get("PYTHONPATH", "")])}
         p = subprocess.Popen([sys.executable, "-m", "sai_automl.worker", str(sp)], env=env, start_new_session=True,
                              stdout=open(tdir / "stdout.txt", "w"), stderr=subprocess.STDOUT)
         timeout = self.timeout
@@ -189,10 +192,41 @@ class LocalExecutor:
         return json.loads(r.read_text())
 
 
+# ---- the coordinator lock ------------------------------------------------------------------------------------------
+_HELD: dict = {}                 # lock file -> depth held by this process (run, freeze and evaluate nest)
+
+
+def _proc_start(pid: int):
+    """The process's start time (Linux /proc; None elsewhere): tells a live owner from a reused PID."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except Exception:                           # noqa: BLE001
+        return None
+
+
+def _owner_alive(pid: int, start) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:                     # the process exists (another user's): the lock is live
+        pass
+    except OSError:
+        return False
+    if start is not None:
+        now = _proc_start(pid)
+        if now is not None and str(now) != str(start):
+            return False                        # the PID was reused by an unrelated process: stale lock
+    return True
+
+
 # ---- the study -----------------------------------------------------------------------------------------------------
 class Study(ReleaseMixin):
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, _creating: bool = False):
         self.dir = Path(path)
+        if not _creating and (self.dir / ".creating").exists():
+            raise StudyError(f"the creation of the study at {self.dir} was interrupted; create it again "
+                             "(Study.create recovers the half-created directory)")
         if not (self.dir / "study.yaml").exists():
             raise StudyError(f"no study at {self.dir}")
         import yaml
@@ -208,6 +242,12 @@ class Study(ReleaseMixin):
         cfg = C.validate(cfg)
         sdir = Path(root) / cfg["study"]
         digest = C.digest(cfg)
+        if (sdir / ".creating").exists():          # an interrupted creation: nothing in it was ever used; start over
+            import shutil
+            for p in sdir.rglob("*"):
+                if p.is_dir():
+                    os.chmod(p, 0o700)
+            shutil.rmtree(sdir)
         if (sdir / "study.yaml").exists():
             st = cls(sdir)
             if st.store.get("config_digest") != digest:
@@ -253,7 +293,7 @@ class Study(ReleaseMixin):
         (sdir / "study.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
         if advice is not None:
             (sdir / "advisor.json").write_text(json.dumps(advice, indent=1, default=str))
-        st = cls(sdir)
+        st = cls(sdir, _creating=True)
         st.store.set("config_digest", digest)
         st.store.set("state", "CREATED")
         st.store.set("created", time.time())
@@ -416,7 +456,24 @@ class Study(ReleaseMixin):
                            else None,
                            "max_epochs": EPOCHS.get(self.cfg["search"]["preset"], 30),
                            "trial_seconds": self.cfg["search"]["trial_timeout_seconds"]},
-                "prune": prune, **(extra or {})}
+                "prune": prune, **(extra or {}), **self._custom_candidates(cand, (extra or {}).get("teacher"))}
+
+    def _custom_candidates(self, cand: str, teacher: dict | None) -> dict:
+        """Python-API candidates of this trial (and its teacher) for the worker to register again (M20)."""
+        from . import plugins
+        out, paths = [], []
+        for cid in [cand] + ([teacher["candidate"]] if teacher else []):
+            c = plugins.python_candidate(cid)
+            if c is None:
+                continue
+            try:
+                out.append(plugins.candidate_spec(c))
+                root = plugins.module_root(c)
+            except Exception as e:              # noqa: BLE001 - refused clearly by the local backend
+                return {"custom_candidate_error": str(e)[:400]}
+            if root and root not in paths:
+                paths.append(root)
+        return {"custom_candidates": out, "extra_paths": paths} if out else {}
 
     def _executor(self):
         e = self.cfg["execution"]
@@ -425,17 +482,51 @@ class Study(ReleaseMixin):
         return LocalExecutor(self.cfg["search"]["trial_timeout_seconds"], e["cpu_threads_per_trial"])
 
     def _lock(self):
+        """The study lock (coordinator.lock), taken by run(), freeze() and evaluate_sealed(): created atomically,
+        re-entrant within this process; a lock whose owner is dead (or whose PID now belongs to another process) is
+        stale and replaced. Release with _unlock()."""
         lk = self.dir / "coordinator.lock"
-        if lk.exists():
+        key = str(lk.resolve())
+        if _HELD.get(key):
+            _HELD[key] += 1
+            return lk
+        for _ in range(5):
             try:
-                pid = int(lk.read_text())
-                os.kill(pid, 0)
-                if pid != os.getpid():
+                fd = os.open(lk, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                try:
+                    raw = lk.read_text().strip()
+                    info = json.loads(raw) if raw.startswith("{") else {"pid": int(raw), "start": None}
+                    pid = int(info["pid"])
+                except FileNotFoundError:
+                    continue
+                except (ValueError, KeyError, TypeError):
+                    time.sleep(0.05)                    # being written right now, or garbage: look again
+                    try:
+                        raw2 = lk.read_text().strip()
+                    except FileNotFoundError:
+                        continue
+                    if raw2 == raw:
+                        lk.unlink(missing_ok=True)      # unreadable and unchanged: not a lock anyone holds
+                    continue
+                if pid != os.getpid() and _owner_alive(pid, info.get("start")):
                     raise StudyError(f"another coordinator (pid {pid}) is running this study")
-            except (ProcessLookupError, ValueError):
-                pass                                    # stale lock of a dead coordinator
-        lk.write_text(str(os.getpid()))
-        return lk
+                lk.unlink(missing_ok=True)              # stale: a dead coordinator, a reused PID or our own leftover
+                continue
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps({"pid": os.getpid(), "start": _proc_start(os.getpid()), "t": time.time()}))
+            _HELD[key] = 1
+            return lk
+        raise StudyError("could not take the study lock (coordinator.lock keeps changing)")
+
+    def _unlock(self, lk):
+        key = str(Path(lk).resolve())
+        n = _HELD.get(key, 0) - 1
+        if n > 0:
+            _HELD[key] = n
+            return
+        _HELD.pop(key, None)
+        Path(lk).unlink(missing_ok=True)
 
     def _execute(self, ex, tid, cand, cfg, seeds, fidelity, stage, prune=None, extra=None) -> dict:
         self.store.update(tid, status="RUNNING", started=time.time())
@@ -460,12 +551,19 @@ class Study(ReleaseMixin):
         try:
             return self._run(executor or self._executor(), stop)
         finally:
-            lk.unlink(missing_ok=True)
+            if self.state() == "RUNNING":           # interrupted by an error: the time until a resume is a pause
+                self.store.set("state", "PAUSED")
+                self.store.set("paused_at", time.time())
+            self._unlock(lk)
 
     def _run(self, ex, stop) -> dict:
         if self.state() in ("COMPLETED", "CANCELLED"):
             return self.status()
         s = self.cfg["search"]
+        pa = self.store.get("paused_at")
+        if pa is not None:                          # resumed: the pause does not count against the budgets
+            self.store.set("paused_seconds", float(self.store.get("paused_seconds", 0)) + max(0.0, time.time() - pa))
+            self.store.set("paused_at", None)
         self.store.set("state", "RUNNING")
         t_start = self.store.get("started") or time.time()
         self.store.set("started", t_start)
@@ -483,8 +581,10 @@ class Study(ReleaseMixin):
         # resume: unfinished trials re-run under the same id (idempotent: same spec, same seeds)
         for t in self.store.trials():
             if t["status"] in ("QUEUED", "RUNNING"):
-                self._execute(ex, t["id"], t["candidate"], t["config"], t["seeds"], t["fidelity"], t["stage"],
-                              None, self._extra_of(t))
+                res_ = self._execute(ex, t["id"], t["candidate"], t["config"], t["seeds"], t["fidelity"], t["stage"],
+                                     None, self._extra_of(t))
+                if t["stage"] == "tpe" and t["optuna"] and "distributions" in t["optuna"]:
+                    self._record_optuna_outcome(t["id"], t["optuna"], res_)
         rng = np.random.default_rng(int(s["seed"]))
 
         def n_search():
@@ -720,7 +820,10 @@ class Study(ReleaseMixin):
         self._write_leaderboard()
         if not (stop and stop.is_set()) and self.cfg["search"].get("warm_start") is not None:
             self._record_portfolio()
-        self.store.set("state", "COMPLETED" if not (stop and stop.is_set()) else "PAUSED")
+        paused = bool(stop and stop.is_set())
+        self.store.set("state", "COMPLETED" if not paused else "PAUSED")
+        if paused:
+            self.store.set("paused_at", time.time())     # a resume adds the pause to paused_seconds
         return self.status()
 
     def _extra_of(self, t) -> dict | None:
@@ -817,11 +920,15 @@ class Study(ReleaseMixin):
         fe_key = lambda r: (lambda f: (f["window"], f["decimate"]))(preprocess.front_end(self.cfg, r["config"]))  # noqa: E731
         k0 = fe_key(rows[0])
         rows = [r for r in rows if fe_key(r) == k0]
-        oofs = {}
+        oofs, int8_of = {}, {}
         for r in rows:
             f = self.dir / "trials" / str(r["trial"]) / "predictions_dev.json"
             if f.exists():
-                oofs[r["trial"]] = E.load_oof(f, "pred_int8" if str(r.get("metric_basis", "")).startswith("int8") else "pred")
+                q8 = str(r.get("metric_basis", "")).startswith("int8")
+                o_ = E.load_oof(f, "pred_int8" if q8 else "pred")
+                oofs[r["trial"]] = o_
+                # the member's blended basis: int8 only when its OOF file really holds INT8 predictions
+                int8_of[r["trial"]] = bool(q8 and json.loads(f.read_text()).get("pred_int8"))
         if len(oofs) < 2:
             return note("ensemble: fewer than two models share the front end and have out-of-fold predictions")
         ids = sorted(set.intersection(*[set(o) for o in oofs.values()]), key=lambda k: (str(k[0]), str(k[1])))
@@ -847,16 +954,25 @@ class Study(ReleaseMixin):
         if len(out["weights"]) < 2:
             return note("ensemble: greedy selection kept a single model (no blend improved the primary metric "
                         "within the constraints)")
+        # the in-sample greedy score is optimistic by construction (weights chosen on the very predictions they are
+        # scored on): the ensemble's leaderboard value is cross-fitted instead (weights fitted on half of the
+        # (seed, fold) cells, scored on the other half, and vice versa), comparable with its members' scores
+        cross = E.cross_fitted(preds, y, cells, lambda p, i, yy: M.value(M.compute(task, yy[i], p, n_cls, rul),
+                                                                           self.primary),
+                               self._better, en["size"], en["max_members"], feasible)
+        if cross is None:
+            return note("ensemble: not comparable with its members (fewer than two (seed, fold) cells to cross-fit "
+                        "the blend weights); not added to the leaderboard")
         w = out["weights"]
         blend = sum(preds[m] * c for m, c in w.items()) / sum(w.values())
         folds = np.asarray([first[i][3] for i in ids])
-        per_fold = [M.value(M.compute(task, y[i], blend[i], n_cls, rul), self.primary) for i in cell_idx]
-        per_fold = [v for v in per_fold if v is not None]
+        per_fold = cross["cells"]
         groups = [first[i][2] for i in ids]
         g = groups if groups and groups[0] is not None else None
         pg = M.per_group(task, y.tolist(), blend, g, self.primary, n_cls, rul)
         lb = {r["trial"]: r for r in rows}
-        members = [{"trial": m, "candidate": lb[m]["candidate"], "config": lb[m]["config"], "weight": c}
+        members = [{"trial": m, "candidate": lb[m]["candidate"], "config": lb[m]["config"], "weight": c,
+                    "int8": int8_of.get(m, False)}
                    for m, c in sorted(w.items(), key=lambda kv: -kv[1])]
         tid = self.store.add("ensemble", "ensemble", {"members": members}, sorted({k[0] for k in ids}), 1.0,
                              "COMPLETED")
@@ -866,8 +982,10 @@ class Study(ReleaseMixin):
             {"id": [k[1] for k in ids], "y": y.tolist(), "pred": blend.tolist(), "group": groups, "fold": folds.tolist(),
              "seed": [k[0] for k in ids], "time": [first[i][4] for i in ids]}, default=float))
         basis = {str(lb[m].get("metric_basis", "float")) for m in w}
-        res = {"status": "COMPLETED", "primary": out["primary"], "primary_std": float(np.std(per_fold)) if per_fold else 0.0,
-               "metric_basis": "blend of out-of-fold predictions (" + ", ".join(sorted(basis)) + ")",
+        res = {"status": "COMPLETED", "primary": cross["primary"],
+               "primary_std": float(np.std(per_fold)) if per_fold else 0.0,
+               "primary_in_sample": out["primary"], "cross_fit": {k: v for k, v in cross.items() if k != "cells"},
+               "metric_basis": "cross-fitted blend of out-of-fold predictions (" + ", ".join(sorted(basis)) + ")",
                "seeds": sorted({k[0] for k in ids}), "folds": len({k[3] for k in (first[i] for i in ids)}),
                "per_group": pg, "cells": len(per_fold),
                "worst_group": M.worst_group(pg, self.primary, self.lower_better) if pg else None,
@@ -927,6 +1045,20 @@ class Study(ReleaseMixin):
         prim = 1e9 if self.lower_better else -1e9
         return [prim] + [1e12] * (len(self.objectives) - 1) if len(self.objectives) > 1 else prim
 
+    def _record_optuna_outcome(self, tid, ot: dict, res: dict):
+        """Store the sampler's view of a finished TPE trial (values or PRUNED / FAIL) with its row, so a resumed
+        study replays what the trial really gave."""
+        vals = None
+        if res.get("status") == "COMPLETED" and res.get("primary") is not None:
+            row = next(t for t in self.store.trials() if t["id"] == tid)
+            vals = self.objective_values(res["primary"], row["resources"])
+        if vals is not None:
+            self.store.update(tid, optuna={**ot, "values": vals, "constraint": ot.get("constraint", [0.0]),
+                                           "state": "COMPLETE"})
+        else:
+            st_ = "PRUNED" if res.get("status") == "PRUNED" and len(self.objectives) == 1 else "FAIL"
+            self.store.update(tid, optuna={**{k: v for k, v in ot.items() if k != "values"}, "state": st_})
+
     def _replay_into_optuna(self, tpe):
         import optuna
         for t in self.store.trials():
@@ -935,13 +1067,20 @@ class Study(ReleaseMixin):
                 continue
             dists = {k: optuna.distributions.json_to_distribution(v) for k, v in o["distributions"].items()}
             attrs = {"constraint": o.get("constraint", [0.0])}
+            if o.get("values") is None and t["status"] == "COMPLETED" and (t["result"] or {}).get("primary") is not None:
+                # finished (e.g. re-run after a resume) but its values were never told: replay from the result
+                v_ = self.objective_values(t["result"]["primary"], t["resources"])
+                if v_ is not None:
+                    o = {**o, "values": v_}
             if o.get("values") is not None:
                 v = o["values"]
                 kw = {"values": v} if isinstance(v, list) and len(self.objectives) > 1 else {"value": v[0] if isinstance(v, list) else v}
                 tpe.add_trial(optuna.trial.create_trial(params=o["params"], distributions=dists, user_attrs=attrs, **kw))
             elif t["status"] in ("PRUNED", "FAILED", "COMPLETED"):
+                st_ = optuna.trial.TrialState.PRUNED if (t["status"] == "PRUNED" and len(self.objectives) == 1) \
+                    else optuna.trial.TrialState.FAIL
                 tpe.add_trial(optuna.trial.create_trial(params=o["params"], distributions=dists, user_attrs=attrs,
-                                                        state=optuna.trial.TrialState.FAIL))
+                                                        state=st_))
 
     def _ranked_search(self) -> list[dict]:
         rows = [t for t in self.store.trials() if t["status"] == "COMPLETED" and t["stage"] in SEARCH_STAGES

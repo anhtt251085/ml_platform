@@ -160,9 +160,55 @@ def _split_normals(ex, frac: float, seed: int):
 
 def _subset(ex, idx):
     return preprocess.Examples(ex.X[idx], np.asarray(ex.y)[idx], ex.ids[idx],
-                               ex.groups[idx] if ex.groups is not None else None, None,
+                               ex.groups[idx] if ex.groups is not None else None,
+                               ex.weight[idx] if ex.weight is not None else None,
                                {k: v[idx] for k, v in (ex.cat or {}).items()} or None,
                                ex.times[idx] if ex.times is not None else None)
+
+
+EARLY_STOP_FRACTION = 0.15       # inner early-stopping split of a fold's training part (iterative models)
+
+
+def early_stopping_split(ex, frac: float, seed: int):
+    """A fold's training examples -> (fit, early-stopping) indices, so an iterative model never early-stops (or
+    restores its best epoch) on the scored validation fold. By group when there are at least 4 groups (whole groups
+    held out, as the outer folds do), else the latest examples in time, else a seeded random part. None when the
+    part is too small to split (the model then trains its fixed epoch budget)."""
+    n = len(ex)
+    if n < 10:
+        return None
+    if ex.groups is not None:
+        gs = sorted(set(np.asarray(ex.groups).tolist()), key=str)
+        if len(gs) >= 4:
+            rng = np.random.default_rng(seed)
+            es_g = set(rng.choice(np.asarray(gs, dtype=object), max(1, int(round(len(gs) * frac))),
+                                  replace=False).tolist())
+            m = np.array([g in es_g for g in np.asarray(ex.groups)])
+            if 2 <= (~m).sum() and m.sum() >= 1:
+                return np.flatnonzero(~m), np.flatnonzero(m)
+    k = max(1, int(round(n * frac)))
+    if ex.times is not None:
+        order = np.argsort(np.asarray(ex.times, np.float64), kind="stable")
+    else:
+        order = np.random.default_rng(seed).permutation(n)
+    return np.sort(order[:-k]), np.sort(order[-k:])
+
+
+def iterative(cand, ad) -> bool:
+    """Models that early-stop on the `valid` argument of fit() (epochs, best-epoch restore)."""
+    if cand.adapter in ("deep", "anomaly_ae"):
+        return True
+    from .adapters.deep import DeepAdapter
+    return isinstance(ad, DeepAdapter) or (cand.adapter == "custom" and cand.fit_mode == "iterative")
+
+
+def weight_note(cand, ad, weight) -> str | None:
+    """What happened to data.weight for this adapter (None: no weights)."""
+    if weight is None:
+        return None
+    if getattr(ad, "accepts_sample_weight", None) and ad.accepts_sample_weight():
+        return "used (sample_weight)"
+    return f"ignored: {cand.id} does not take sample weights"
 
 
 def run_trial(spec: dict) -> dict:
@@ -192,6 +238,7 @@ def run_trial(spec: dict) -> dict:
         from . import plugins
         from . import robustness as RB
         plugins.register_config_models(cfg)
+        plugins.register_spec_candidates(spec.get("custom_candidates"))   # Python-API candidates (M20)
         rb_problems = RB.resolve(cfg)
         cand = registry.get(spec["candidate"])
         why = cand.available()
@@ -221,10 +268,13 @@ def run_trial(spec: dict) -> dict:
         if spec.get("probe"):                      # X3 freeze-thaw probe: fold 0, first seed, a few epochs
             folds, seeds = folds[:1], seeds[:1]
         mlog = open(tdir / "metrics.jsonl", "w")
+        weight_info = None
         for seed in seeds:
             for fi, (tr, va) in enumerate(folds):
-                ex_tr = preprocess.build(ds, np.asarray(tr), cfg, spec["config"])
-                ex_va = preprocess.build(ds, np.asarray(va), cfg, spec["config"])
+                # int16 inputs: the scale is fitted on this fold's training rows and applied to its validation rows
+                sc16 = preprocess.input_scale(cfg, ds, np.asarray(tr)) if fe["input_format"] == "int16" else None
+                ex_tr = preprocess.build(ds, np.asarray(tr), cfg, spec["config"], scale=sc16)
+                ex_va = preprocess.build(ds, np.asarray(va), cfg, spec["config"], scale=sc16)
                 if len(ex_tr) < 2 or len(ex_va) < 1:
                     raise ValueError(f"fold {fi}: {len(ex_tr)} training / {len(ex_va)} validation examples "
                                      "(window longer than the entities?)")
@@ -235,11 +285,18 @@ def run_trial(spec: dict) -> dict:
                         raise ValueError(f"fold {fi}: too few normal examples to fit and calibrate")
                     cal_part = _subset(ex_tr, cal_idx)
                     ex_tr = _subset(ex_tr, fit_idx)
+                ad = make_adapter(cand, ds, cfg)
+                ex_es = None                       # early stopping: an inner part of the training part, never `va`
+                if iterative(cand, ad):
+                    sp_ = early_stopping_split(ex_tr, EARLY_STOP_FRACTION, int(seed) * 1000 + fi)
+                    if sp_ is not None:
+                        ex_es, ex_tr = _subset(ex_tr, sp_[1]), _subset(ex_tr, sp_[0])
                 if augmenting(cfg, spec["config"]) and not is_anom:
                     ex_tr = augmented(ex_tr, cfg, int(seed) * 1000 + fi)
                 pipe = preprocess.Pipeline(view_of(cand, ds.kind), fe["bands"], fe.get("stft")).fit(ex_tr)
                 Xtr, Xva = pipe.transform(ex_tr), pipe.transform(ex_va)
-                ad = make_adapter(cand, ds, cfg)
+                Xes = pipe.transform(ex_es) if ex_es is not None else None
+                weight_info = weight_note(cand, ad, ex_tr.weight)
                 budget = {"seed": int(seed) * 1000 + fi, "threads": spec["budget"].get("threads", 1),
                           "device": spec["budget"].get("device", "cpu"),
                           "epochs": max(1, int(round(spec["budget"].get("max_epochs", 30) * spec["fidelity"]))),
@@ -247,6 +304,8 @@ def run_trial(spec: dict) -> dict:
                                              max(1.0, (spec["budget"].get("deadline") or 1e18) - time.time()))
                           / max(1, len(spec["folds"]) * len(spec["seeds"])),
                           "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" else 0}
+                if ex_tr.weight is not None:
+                    budget["sample_weight"] = np.asarray(ex_tr.weight, np.float64)
                 first = fi == 0 and seed == spec["seeds"][0]
                 if first and spec.get("probe"):
                     budget["save_resume"] = str(tdir / "resume.pt")
@@ -258,7 +317,8 @@ def run_trial(spec: dict) -> dict:
                                                     if k in spec["config"]}}
                     tpipe = preprocess.Pipeline(view_of(tcand, ds.kind), fe["bands"], fe.get("stft")).fit(ex_tr)
                     tad = make_adapter(tcand, ds, cfg)
-                    tad.fit((tpipe.transform(ex_tr), ex_tr.y), (tpipe.transform(ex_va), ex_va.y), tcfg,
+                    tad.fit((tpipe.transform(ex_tr), ex_tr.y),
+                            (tpipe.transform(ex_es), ex_es.y) if ex_es is not None else None, tcfg,
                             {**budget, "save_resume": None, "resume": None, "qat_epochs": 0}, None)
                     tpred = tad.predict(tpipe.transform(ex_tr), output_kind="auto")
                     if ds.classification:
@@ -279,8 +339,10 @@ def run_trial(spec: dict) -> dict:
                             if float(value) > allv[keep - 1]:
                                 raise Pruned(f"ASHA rung {step} epochs: validation loss {value:.4g} not in the top "
                                              f"1/{asha['eta']} of {len(allv)}")
-                info = ad.fit((Xtr, ytr), (Xva, ex_va.y) if not is_anom else (Xva[np.asarray(ex_va.y) == 0], None),
-                              spec["config"], budget, cb)
+                valid = None if Xes is None else ((Xes, None) if is_anom else (Xes, ex_es.y))
+                info = ad.fit((Xtr, ytr), valid, spec["config"], budget, cb)
+                if info is not None and Xes is not None:
+                    info = {**info, "early_stopping": f"inner split of the fold's training part ({len(Xes)} examples)"}
                 pred = ad.predict(Xva, output_kind="auto")
                 pred_q = None
                 if do_q:
@@ -306,6 +368,7 @@ def run_trial(spec: dict) -> dict:
                     m = M.compute(task, ex_va.y, pred, n_classes, rul)
                     mq = M.compute(task, ex_va.y, pred_q, n_classes, rul) if pred_q is not None else None
                 row = {"seed": seed, "fold": fi, "n_train": len(ex_tr), "n_valid": len(ex_va),
+                       "n_early_stop": len(ex_es) if ex_es is not None else 0,
                        primary: M.value(m, primary), "metrics": {k: v for k, v in m.items() if k != "confusion"},
                        "fit": info, "time": time.time() - t0}
                 if mq is not None:
@@ -381,6 +444,7 @@ def run_trial(spec: dict) -> dict:
                 "seeds": spec["seeds"], "n_examples": len(oof["id"]), "fit": info, "rungs": rung_values,
                 "best_epoch": int(np.median(best_epochs)) if best_epochs else None,
                 "front_end": fe, "cost": _cost(t0, cpu0, info), "curve": (fold_rows[0]["fit"] or {}).get("curve"),
+                "sample_weight": weight_info,
                 "probe": bool(spec.get("probe")), "teacher": teacher}
     except Pruned as e:
         return {"status": "PRUNED", "reason": str(e), "rungs": rung_values}

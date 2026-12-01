@@ -37,6 +37,17 @@ from backend import hil  # noqa: E402
 import numpy as np  # noqa: E402
 
 
+def objcopy_for(cc: str) -> str:
+    """The objcopy of a cross gcc: only the program name's trailing `gcc` is replaced, never a `gcc` in its
+    directory (/opt/gcc-arm/bin/arm-none-eabi-gcc -> /opt/gcc-arm/bin/arm-none-eabi-objcopy)."""
+    p = Path(cc)
+    name = p.name
+    if "gcc" not in name:
+        raise ValueError(f"not a gcc driver: {cc}")
+    new = "objcopy".join(name.rsplit("gcc", 1))
+    return new if str(p) == name else str(p.with_name(new))
+
+
 class BoardDriver:
     emulated = False
 
@@ -54,7 +65,10 @@ class BoardDriver:
         p = (self.cfg.get("power") or {}).get("uhubctl")
         if not p:
             return False
-        return subprocess.run(["uhubctl", *p, "-a", "cycle"], capture_output=True).returncode == 0
+        try:
+            return subprocess.run(["uhubctl", *p, "-a", "cycle"], capture_output=True, timeout=30).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
 
 
 class QemuDriver(BoardDriver):
@@ -127,7 +141,8 @@ class JLinkDriver(_SerialDriver):
 
     def run(self, elf, timeout=60):
         bin_ = Path(elf).with_suffix(".hex")
-        subprocess.run([hil.cc_for(self.cfg["port"]).replace("gcc", "objcopy"), "-O", "ihex", elf, str(bin_)], check=True)
+        subprocess.run([objcopy_for(hil.cc_for(self.cfg["port"])), "-O", "ihex", elf, str(bin_)], check=True,
+                       timeout=60)
         script = Path(elf).with_suffix(".jlink")
         script.write_text(f"loadfile {bin_}\nr\ng\nq\n")
 

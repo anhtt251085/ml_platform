@@ -28,10 +28,73 @@ from .space import Param, Space
 
 _LOADED: dict = {}
 _DONE = False
+_PYTHON: dict = {}               # candidates registered from Python in this process (not entry points): id -> Candidate
+_IN_ENTRY_POINT = False
 
 
 def register_candidate(c, replace: bool = False):
-    return _registry.register(c, replace)
+    out = _registry.register(c, replace)
+    if not _IN_ENTRY_POINT and c.origin in ("builtin", "python"):
+        # registered by the caller's own Python code: a trial subprocess does not run that code, so the candidate
+        # travels in the trial spec (candidate_spec / register_spec_candidates)
+        if c.origin == "builtin":
+            c.origin = "python"
+        _PYTHON[c.id] = c
+    return out
+
+
+def python_candidate(cid: str):
+    """The Python-registered candidate with this id (None for built-in, entry-point and config candidates)."""
+    c = _PYTHON.get(cid)
+    return c if c is not None and any(x is c for x in _registry.CANDIDATES) else None
+
+
+def candidate_spec(c) -> dict:
+    """A JSON-able definition of a Python-registered candidate, so a worker process can register it again.
+    Raises ValueError when it cannot travel: a `check` callable, or an adapter class a subprocess cannot import."""
+    from dataclasses import asdict, fields
+    if callable(c.check):
+        raise ValueError(f"candidate {c.id} has a check() callable, which cannot be passed to a trial subprocess")
+    path = c.adapter_path
+    if c.adapter == "custom":
+        if not path or ":" not in path:
+            raise ValueError(f"candidate {c.id}: a custom adapter needs adapter_path 'package.module:Class'")
+        mod = path.split(":", 1)[0]
+        if mod == "__main__":
+            raise ValueError(f"candidate {c.id}: its adapter class lives in __main__, which a trial subprocess cannot "
+                             "import; move it into an importable module (or use execution.backend: inline)")
+    d = {f.name: getattr(c, f.name) for f in fields(c) if f.name not in ("space", "check")}
+    d["tasks"], d["requires"], d["resources"] = list(c.tasks), list(c.requires), list(c.resources)
+    d["space"] = {"params": [asdict(p) for p in c.space.params], "forbidden": list(c.space.forbidden),
+                  "version": c.space.version}
+    return d
+
+
+def module_root(c) -> str | None:
+    """The sys.path entry a subprocess needs to import the candidate's adapter module (None: nothing to add)."""
+    import sys
+    from pathlib import Path
+    if not c.adapter_path or ":" not in c.adapter_path:
+        return None
+    mod = c.adapter_path.split(":", 1)[0]
+    m = sys.modules.get(mod) or importlib.import_module(mod)
+    f = getattr(m, "__file__", None)
+    if not f:
+        return None
+    p = Path(f).resolve()
+    up = mod.count(".") + (1 if p.name == "__init__.py" else 0)
+    return str(p.parents[up])
+
+
+def register_spec_candidates(specs: list | None):
+    """Register the Python-API candidates a trial spec carries (in a worker process; idempotent)."""
+    for d in specs or []:
+        d = dict(d)
+        sp = d.pop("space")
+        space = Space([Param(**p) for p in sp["params"]], list(sp.get("forbidden") or []), str(sp.get("version", "1")))
+        for k in ("tasks", "requires", "resources"):
+            d[k] = tuple(d.get(k) or ())
+        _registry.register(_registry.Candidate(space=space, **d), replace=True)
 
 
 def register_profiler(name: str, prof):
@@ -55,12 +118,16 @@ def load():
         eps = []
     import sys
     api = sys.modules[__name__]
+    global _IN_ENTRY_POINT
     for ep in eps:
+        _IN_ENTRY_POINT = True              # entry points load again in every worker: nothing to pass along
         try:
             ep.load()(api)
             _LOADED[ep.name] = {"status": "loaded", "value": ep.value}
         except Exception as e:              # noqa: BLE001
             _LOADED[ep.name] = {"status": "failed", "error": f"{type(e).__name__}: {e}"[:300]}
+        finally:
+            _IN_ENTRY_POINT = False
 
 
 def _param(d: dict) -> Param:

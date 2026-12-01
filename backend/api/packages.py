@@ -27,8 +27,7 @@ def packages_list(status: str | None = None, u: dict = Depends(auth.current)):
 @app.get("/api/packages/{jid}")
 def package_get(jid: str, u: dict = Depends(auth.current)):
     j = _job(jid, u)
-    hist = [a for a in auth.audit_log(None if auth.has(u, "platform_admin") else u["org_id"], limit=1000)
-            if a["target"] == jid and (a["action"].startswith("package_") or a["action"] == "download")]
+    hist = auth.audit_for(jid, None if auth.has(u, "platform_admin") else u["org_id"])
     return {**approvals.get(jid), "available": j["kind"] in ("train", "multimodel") and j["status"] == "succeeded"
             and (config.DATA_DIR / "jobs" / jid / "package.zip").exists(), "history": hist,
             "can_approve": auth.has(u, "approve")}
@@ -60,7 +59,7 @@ def job_download(jid: str, name: str, u: dict = Depends(auth.current)):
     p = _file(jid, name)
     if name in ("package.zip", "model.onnx"):
         commercial.check_package_download(u)
-    if name in approvals.GATED:                     # package, model and report leave only with a manager's approval
+    if name in approvals.GATED:                     # package and model leave only with a manager's approval
         try:
             approvals.check_download(jid)
         except approvals.ApprovalError as e:

@@ -41,7 +41,8 @@ STAGES = {
                ("profile", "SAI deployment profile")],
 }
 KINDS = tuple(STAGES)
-STALE_RUNNING_S = 30 * 60          # no heartbeat (log/save) for this long = the worker is gone
+STALE_RUNNING_S = 30 * 60          # no heartbeat for this long = the worker is gone
+HEARTBEAT_S = 60                   # a running job's worker refreshes jobs.updated this often (see _Heartbeat)
 
 
 def _finite(o):
@@ -60,8 +61,8 @@ GOALS = ("balanced", "fastest", "min-ram", "min-flash", "accuracy")
 
 # ------------------------------------------------------------------------------------------------------------------
 class Ctx:
-    def __init__(self, job_id: str, kind: str):
-        self.id, self.kind = job_id, kind
+    def __init__(self, job_id: str, kind: str, worker: str | None = None):
+        self.id, self.kind, self.worker = job_id, kind, worker
         self.dir = config.DATA_DIR / "jobs" / job_id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.stages = [{"key": k, "title": t, "status": "pending"} for k, t in STAGES[kind]]
@@ -79,11 +80,35 @@ class Ctx:
     def log(self, line: str):
         self.seq += 1
         now = db.now()
+        for attempt in range(2):
+            try:
+                with db.conn() as c:
+                    c.execute("INSERT INTO job_logs VALUES (?,?,?,?)", (self.id, self.seq, now, str(line)))
+                    if now - self._beat > 30:       # heartbeat: a job that logs is alive (see requeue_stale)
+                        c.execute("UPDATE jobs SET updated=? WHERE id=?", (now, self.id))
+                        self._beat = now
+                return
+            except db.IntegrityError:               # (job_id, seq) is unique (migration 13), SQLite or PostgreSQL
+                if attempt:
+                    raise
+                with db.conn() as c:                # another writer took this seq: continue after its lines
+                    self.seq = c.execute("SELECT COALESCE(MAX(seq), 0) FROM job_logs WHERE job_id=?",
+                                         (self.id,)).fetchone()[0] + 1
+
+    def _owned(self) -> tuple[str, tuple]:
+        """WHERE clause of the final status writes: only while this worker still owns the running job (a job
+        requeued and taken over by another worker is never overwritten by the first one)."""
+        if self.worker:
+            return " AND status='running' AND worker=?", (self.worker,)
+        return " AND status='running'", ()
+
+    def finish(self, **fields) -> bool:
+        """Final status write, conditional on ownership; False when the job was taken over elsewhere."""
+        cond, args = self._owned()
+        sets = ", ".join(f"{k}=?" for k in fields) + ", updated=?"
         with db.conn() as c:
-            c.execute("INSERT INTO job_logs VALUES (?,?,?,?)", (self.id, self.seq, now, str(line)))
-            if now - self._beat > 30:       # heartbeat: a job that logs is alive (see requeue_stale)
-                c.execute("UPDATE jobs SET updated=? WHERE id=?", (now, self.id))
-                self._beat = now
+            cur = c.execute(f"UPDATE jobs SET {sets} WHERE id=?{cond}", (*fields.values(), db.now(), self.id, *args))
+            return cur.rowcount == 1
 
     def _save(self, **fields):
         sets = ", ".join(f"{k}=?" for k in fields) + ", updated=?"
@@ -241,6 +266,70 @@ def claim(worker: str, kinds: list[str] | None = None) -> dict | None:
     return get(won) if won else None          # read after the commit
 
 
+class _Heartbeat(threading.Thread):
+    """Refreshes jobs.updated every HEARTBEAT_S while the job runs (a long compile or device run logs nothing for
+    a long time; without this, requeue_stale would hand a live job to a second worker)."""
+
+    def __init__(self, ctx: Ctx):
+        super().__init__(daemon=True, name=f"heartbeat-{ctx.id}")
+        self.ctx, self.stop = ctx, threading.Event()
+
+    def beat(self) -> bool:
+        cond, args = self.ctx._owned()
+        with db.conn() as c:
+            return c.execute(f"UPDATE jobs SET updated=? WHERE id=?{cond}", (db.now(), self.ctx.id, *args)).rowcount == 1
+
+    def run(self):
+        while not self.stop.wait(HEARTBEAT_S):
+            try:
+                if not self.beat():             # finished, cancelled or taken over: nothing left to keep alive
+                    return
+            except Exception:                   # noqa: BLE001 - a locked database: try again next beat
+                traceback.print_exc()
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True
+    return True
+
+
+def requeue_own_host(host: str | None = None) -> list[str]:
+    """At worker start: jobs left 'running' by a previous worker process on this host (it crashed or was
+    restarted) go back to the queue now instead of after STALE_RUNNING_S. A worker of this process has not claimed
+    anything yet, so jobs carrying this pid are from an earlier process (containers reuse pids); other pids count
+    only when that process is gone. Jobs already lost twice fail."""
+    host = host or socket.gethostname()
+    me = os.getpid()
+    out = []
+    with db.conn() as c:
+        rows = c.execute("SELECT id, worker, attempts FROM jobs WHERE status='running' AND worker LIKE ?",
+                         (host + ":%",)).fetchall()
+        for jid, worker, attempts in rows:
+            parts = str(worker).split(":")
+            try:
+                pid = int(parts[1])
+            except (IndexError, ValueError):
+                continue
+            if pid != me and _pid_alive(pid):
+                continue
+            if (attempts or 0) < 2:
+                cur = c.execute("UPDATE jobs SET status='queued', worker=NULL WHERE id=? AND status='running'"
+                                " AND worker=?", (jid, worker))
+            else:
+                cur = c.execute("UPDATE jobs SET status='failed', error='worker lost twice', updated=? WHERE id=?"
+                                " AND status='running' AND worker=?", (db.now(), jid, worker))
+            if cur.rowcount == 1:
+                out.append(jid)
+    if out:
+        _WAKE.set()
+    return out
+
+
 def requeue_stale():
     """Jobs left 'running' by a dead worker (no update for STALE_RUNNING_S) go back to the queue once."""
     with db.conn() as c:
@@ -267,7 +356,7 @@ def work_forever(name: str, kinds: list[str] | None = None, stop: threading.Even
                 continue
             job = claim(name, kinds)
             if job:
-                _run(job["id"], job["kind"], job["params"] or {})
+                _run(job["id"], job["kind"], job["params"] or {}, worker=name)
                 continue
             _WAKE.wait(1.0)
             _WAKE.clear()
@@ -279,6 +368,7 @@ def work_forever(name: str, kinds: list[str] | None = None, stop: threading.Even
 def start_inprocess_workers(n: int) -> list[threading.Thread]:
     requeue_stale()
     host = socket.gethostname()
+    requeue_own_host(host)
     threads = []
     for i in range(n):
         t = threading.Thread(target=work_forever, args=(f"{host}:{os.getpid()}:t{i}", config.WORKER_KINDS or None),
@@ -305,14 +395,18 @@ def _after(jid: str, kind: str):
                                                 getattr(fn, "__name__", fn), jid, e)
 
 
-def _run(jid: str, kind: str, params: dict):
+def _run(jid: str, kind: str, params: dict, worker: str | None = None):
     t0 = time.time()
     try:
-        ctx = Ctx(jid, kind)
+        ctx = Ctx(jid, kind, worker)
     except Exception as e:                                  # noqa: BLE001 - never leave the job "running"
         with db.conn() as c:
-            c.execute("UPDATE jobs SET status='failed', error=?, updated=? WHERE id=?", (f"{type(e).__name__}: {e}", db.now(), jid))
+            c.execute("UPDATE jobs SET status='failed', error=?, updated=? WHERE id=? AND status='running'"
+                      + (" AND worker=?" if worker else ""),
+                      (f"{type(e).__name__}: {e}", db.now(), jid, *([worker] if worker else [])))
         return
+    beat = _Heartbeat(ctx)
+    beat.start()
     from . import opgaps
     with db.conn() as c:
         org = (c.execute("SELECT org_id FROM jobs WHERE id=?", (jid,)).fetchone() or [None])[0]
@@ -324,19 +418,28 @@ def _run(jid: str, kind: str, params: dict):
                    "recommend": "run_recommend", "archverify": "run_archverify", "multimodel": "run_multimodel",
                    "benchmark": "run_benchmark", "devboard": "run_devboard", "automl": "run_automl"}
         getattr(pipeline, RUNNERS[kind])(ctx, params)
-        ctx._save(status="succeeded", progress=1.0)
-        ctx.log("job finished")
+        if ctx.finish(status="succeeded", progress=1.0):
+            ctx.log("job finished")
+        else:
+            ctx.log("job finished here, but it was taken over by another worker: status not overwritten")
     except InterruptedError:
-        ctx._save(status="cancelled", error="cancelled by user")
-        ctx.log("job cancelled")
+        for s in ctx.stages:
+            if s["status"] == "running":
+                s["status"] = "cancelled"
+                s["finished"] = db.now()
+        if ctx.finish(status="cancelled", error="cancelled by user", stages=db.j(ctx.stages)):
+            ctx.log("job cancelled")
     except Exception as e:                                     # noqa: BLE001 - every failure is reported to the UI
         for s in ctx.stages:
             if s["status"] == "running":
                 s["status"] = "failed"
-        ctx._save(status="failed", error=f"{type(e).__name__}: {e}", stages=db.j(ctx.stages))
-        ctx.log("ERROR " + "".join(traceback.format_exception_only(type(e), e)).strip())
-        ctx.log(traceback.format_exc()[-2000:])
+        if ctx.finish(status="failed", error=f"{type(e).__name__}: {e}", stages=db.j(ctx.stages)):
+            ctx.log("ERROR " + "".join(traceback.format_exception_only(type(e), e)).strip())
+            ctx.log(traceback.format_exc()[-2000:])
+        else:
+            ctx.log("job failed here after it was taken over by another worker: status not overwritten")
     finally:
+        beat.stop.set()
         from . import auth
         with db.conn() as c:
             r = c.execute("SELECT org_id FROM jobs WHERE id=?", (jid,)).fetchone()

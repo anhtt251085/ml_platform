@@ -103,7 +103,8 @@ def _csv(n=4000, fs=1000.0, with_labels=True):
 
 
 def test_recording_upload_view_and_label_editing(client):
-    r = client.post("/api/recordings/upload", files={"file": ("rig.csv", _csv(with_labels=False))}).json()
+    r = client.post("/api/recordings/upload", files={"file": ("rig.csv", _csv(with_labels=False))},
+                    data={"licence": "proprietary"}).json()      # the default is "unknown" (review M1)
     assert r["channels"] == ["acc_x", "acc_y", "acc_z"] and abs(r["sample_rate"] - 1000) < 1
     v = client.get(f"/api/recordings/{r['id']}/view", params={"points": 100}).json()
     assert v["samples"] == 4000 and len(v["x"]) == 100 and len(v["min"]) == 3
@@ -213,10 +214,13 @@ S3_LIST = b"""<?xml version="1.0" encoding="UTF-8"?>
 def test_connections_keep_secrets_and_import(client, monkeypatch):
     calls = []
 
-    def fake_https(method, url, headers=None, body=None, limit=0):
+    def fake_https(method, url, headers=None, body=None, limit=0, dest=None):
         calls.append((method, url, headers))
         if "list-type=2" in url:
             return 200, {}, S3_LIST
+        if dest is not None:                     # objects to import are streamed to a file
+            dest.write_bytes(_csv())
+            return 200, {}, b""
         return 200, {}, _csv()
 
     monkeypatch.setattr(connectors, "https", fake_https)

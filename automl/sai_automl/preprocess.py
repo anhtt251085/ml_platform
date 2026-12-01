@@ -75,21 +75,23 @@ def spectrogram(X: np.ndarray, n_fft: int, bands: int) -> np.ndarray:
     return np.log1p(pooled).transpose(0, 1, 3, 2).astype(np.float32)     # [N, C, bands, frames]
 
 
-def input_scale(cfg: dict, ds: Dataset) -> float:
+def input_scale(cfg: dict, ds: Dataset, rows: np.ndarray | None = None) -> float:
     """Sensor units per int16 count for int16 inputs: data.input_scale (the device's ADC scale) when given, else the
-    development data's peak with 25 % headroom (the platform's rule), so no training value saturates."""
+    peak of the given rows (default: every row of `ds`) with 25 % headroom (the platform's rule), so no training
+    value saturates. The scale is a fitted constant like any other: inside a trial it comes from the fold's
+    training rows, for the release from all development rows; it is then frozen in the selection manifest and
+    reused for the sealed test, predict() and the exports (never recomputed from the data being scored)."""
     given = (cfg.get("data") or {}).get("input_scale")
     if given:
         return float(given)
-    cached = getattr(ds, "_input_scale", None)
-    if cached is None:
-        if ds.kind == "sequence_windows":
-            m = float(np.nanmax(np.abs(ds.windows))) if ds.windows.size else 0.0
-        else:
-            m = max([float(np.nanmax(np.abs(ds.columns[c].astype(np.float64)))) for c in ds.features] or [0.0])
-        cached = (m * 1.25 / 32767.0) if m > 0 else 1.0
-        ds._input_scale = cached
-    return cached
+    if ds.kind == "sequence_windows":
+        W = ds.windows if rows is None else ds.windows[np.asarray(rows, np.int64)]
+        m = float(np.nanmax(np.abs(W))) if W.size else 0.0
+    else:
+        sel = slice(None) if rows is None else np.asarray(rows, np.int64)
+        m = max([float(np.nanmax(np.abs(ds.columns[c][sel].astype(np.float64))))
+                 for c in ds.features if len(ds.columns[c][sel])] or [0.0])
+    return (m * 1.25 / 32767.0) if np.isfinite(m) and m > 0 else 1.0
 
 
 def as_int16(X: np.ndarray, scale: float) -> np.ndarray:
@@ -106,9 +108,14 @@ def _decimate(X: np.ndarray, d: int) -> np.ndarray:
     return X[..., X.shape[-1] - T:].reshape(*X.shape[:-1], T // d, d).mean(-1).astype(np.float32)
 
 
-def build(ds: Dataset, rows: np.ndarray, cfg: dict, trial_cfg: dict | None = None) -> Examples:
+def build(ds: Dataset, rows: np.ndarray, cfg: dict, trial_cfg: dict | None = None,
+          scale: float | None = None) -> Examples:
+    """scale: the int16 input scale to quantize with (int16 inputs only). Callers pass the fitted one (the fold's
+    training scale, or the frozen development scale); None computes it from every row of `ds`."""
     rows = np.asarray(rows, np.int64)
     fe = front_end(cfg, trial_cfg)
+    if fe["input_format"] == "int16" and scale is None:
+        scale = input_scale(cfg, ds)
     if ds.kind == "tabular":
         num = ds.numeric_matrix(rows).astype(np.float64)
         cat = {c: ds.columns[c][rows].astype(str) for c in ds.categorical if c in ds.features}
@@ -131,7 +138,7 @@ def build(ds: Dataset, rows: np.ndarray, cfg: dict, trial_cfg: dict | None = Non
                 raise ValueError(f"window {tc['window']} is longer than the stored windows ({X.shape[-1]})")
             X = X[..., X.shape[-1] - int(tc["window"]):]
         if fe["input_format"] == "int16":
-            X = as_int16(X, input_scale(cfg, ds))
+            X = as_int16(X, scale)
         src = getattr(ds, "source_rows", None)
         order = (src[rows] if src is not None else rows).astype(np.float64)
         return Examples(_decimate(X, fe["decimate"]), ds.target[rows],
@@ -160,7 +167,7 @@ def build(ds: Dataset, rows: np.ndarray, cfg: dict, trial_cfg: dict | None = Non
                         np.array([], dtype=object))
     X = np.stack(Xs).astype(np.float32)
     if fe["input_format"] == "int16":
-        X = as_int16(X, input_scale(cfg, ds))
+        X = as_int16(X, scale)
     X = _decimate(X, fe["decimate"])
     if not np.isfinite(X).all():
         X = np.nan_to_num(X)              # missing samples inside a window: zero after scaling (masking is ongoing)

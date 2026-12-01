@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import numpy as np
 from .. import approvals, archspec, auth, boards, commercial, config, data, db, features, opgaps, pipeline, sai_engine, store
-from ..web import _approval_call, _bad, _busy, _job, app
+from ..web import _approval_call, _bad, _busy, _job, _strip_paths, app
 from .projects import ProjectIn, project_create
 from .datasets import _ds
 
@@ -69,6 +69,9 @@ def automl_start(body: AutoMLIn, u: dict = Depends(auth.require("research"))):
     if body.preset not in ("smoke", "standard", "thorough"):
         raise HTTPException(400, "preset: smoke, standard or thorough")
     targets = [t for t in body.targets if t in sai_engine.MCU_TARGETS]
+    commercial.check_automl(u)                    # studies per month of the plan
+    body.max_trials, body.max_minutes, body.seeds = commercial.automl_bounds(u, body.max_trials, body.max_minutes,
+                                                                             body.seeds)
     p = body.model_dump()
     p["targets"] = targets
     try:
@@ -97,7 +100,7 @@ def _automl_job(jid: str, u: dict) -> dict:
 
 @app.get("/api/automl/studies")
 def automl_list(u: dict = Depends(auth.require("research"))):
-    return [j for j in pipeline.list_jobs("automl", org_id=auth.scope(u))]
+    return [_strip_paths(j) for j in pipeline.list_jobs("automl", org_id=auth.scope(u))]
 
 
 @app.get("/api/automl/studies/{jid}")
@@ -286,9 +289,11 @@ def automl_c_package_zip(jid: str, u: dict = Depends(auth.require("research"))):
     pz = config.DATA_DIR / "jobs" / jid / "package.zip"
     if not pz.exists():
         raise HTTPException(404, "build the C package first (POST .../c-package)")
+    commercial.check_package_download(u)          # plan (the Free plan has no package downloads), like job_download
     _approval_call(approvals.check_download, jid)
     approvals.count_download(jid)
     auth.audit(u, "download", jid, {"file": "forecaster package"})
+    auth.meter(u["org_id"], "download", 1, f"{jid}/package.zip")
     return FileResponse(pz, media_type="application/zip", filename=f"{jid}_forecaster.zip")
 
 
@@ -479,9 +484,8 @@ def operator_gaps(days: int = 365, u: dict = Depends(auth.current)):
 
 @app.get("/api/jobs/{jid}")
 def job_get(jid: str, log_after: int = 0, metrics_after: int | None = None, u: dict = Depends(auth.current)):
-    j = _job(jid, u, log_after, metrics_after)
+    j = _strip_paths(_job(jid, u, log_after, metrics_after))
     # server-side paths are not the customer's business
-    (j.get("params") or {}).pop("model_path", None)
     if isinstance(j.get("result"), dict):
         j["result"].pop("selected_model_path", None)
     return j

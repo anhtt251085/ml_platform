@@ -82,6 +82,17 @@ def _model_io(d: dict, pcfg: dict):
     n_out = len(labels) if task == "classification" else 1 if task == "regression" else c * h * w
     return (c, h, w), task, n_out
 
+SERVER_PATHS = ("model_path", "path")       # job params that hold server file paths (studio upload, staged ingest)
+
+
+def _strip_paths(j: dict) -> dict:
+    """A job as the API shows it: server-side paths are not the customer's business."""
+    if isinstance(j.get("params"), dict):
+        for k in SERVER_PATHS:
+            j["params"].pop(k, None)
+    return j
+
+
 def _approval_call(fn, *a):
     try:
         return fn(*a)

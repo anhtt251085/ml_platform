@@ -36,27 +36,48 @@ def run(ctx, p: dict):
         tpls = [t for t in tpls if t["id"] in p["templates"]]
     work = config.DATA_DIR / "regression" / rid
     work.mkdir(parents=True, exist_ok=True)
+    try:
+        _run(ctx, p, rid, tpls, work)
+    finally:
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)      # builds and firmware are reproducible; keep only the rows
+
+
+def _no_plan(t: dict, target: str) -> dict:
+    return {"template": t["id"], "size": "tiny", "target": target, "ram": None, "flash": None, "cycles": None,
+            "feasible": 0, "hil_match": None}
+
+
+def _run(ctx, p: dict, rid: str, tpls: list[dict], work: Path):
     sai_v = sai_engine.version().get("sai")
     rows, models = [], {}
     ctx.stage("plans")
     for i, t in enumerate(tpls):
-        spec = _spec(t)
-        net = archspec.SpecNet(spec).eval()
-        net.fold_bn()
-        i_ = spec["input"]
-        calib = np.random.default_rng(0).normal(size=(32, i_["channels"], i_["height"], i_["width"])).astype(np.float32)
-        path = work / f"{t['id']}.onnx"
-        q = qexport.export_qdq(net, calib, path)
-        models[t["id"]] = (path, q, calib)
-        summ = archspec.summary(spec)
-        res = sai_engine.plan_search(path, summ["macs"], summ["spatial_axes"], t.get("targets") or list(sai_engine.MCU_TARGETS),
-                                     "min-ram", explore_builds=0)
-        for target in {c["target"] for c in res["candidates"]}:
+        targets = t.get("targets") or list(sai_engine.MCU_TARGETS)
+        try:
+            spec = _spec(t)
+            net = archspec.SpecNet(spec).eval()
+            net.fold_bn()
+            i_ = spec["input"]
+            calib = np.random.default_rng(0).normal(size=(32, i_["channels"], i_["height"], i_["width"])).astype(np.float32)
+            path = work / f"{t['id']}.onnx"
+            q = qexport.export_qdq(net, calib, path)
+            models[t["id"]] = (path, q, calib)
+            summ = archspec.summary(spec)
+            res = sai_engine.plan_search(path, summ["macs"], summ["spatial_axes"], targets, "min-ram", explore_builds=0)
+        except Exception as e:                       # noqa: BLE001 - one model type must not stop the run
+            ctx.log(f"{t['id']}: plan search failed: {type(e).__name__}: {str(e)[-300:]}")
+            res = {"candidates": []}
+        seen = {c["target"] for c in res["candidates"]}
+        for target in sorted(seen):
             fit = [c for c in res["candidates"] if c["target"] == target and c["fits"]]
             best = min(fit, key=lambda c: c["ram"]) if fit else None
             rows.append({"template": t["id"], "size": "tiny", "target": target, "ram": best and best["ram"],
                          "flash": best and best["flash"], "cycles": best and best["latency"]["cycles"],
                          "feasible": len(fit), "hil_match": None})
+        for target in targets:                       # a board that produced no plan at all is a row too (feasible 0)
+            if target not in seen:
+                rows.append(_no_plan(t, target))
         ctx.log(f"{t['id']}: {', '.join(f'{r['target']} {r['ram']} B RAM' for r in rows if r['template'] == t['id'])}")
         ctx.progress_within("plans", (i + 1) / max(len(tpls), 1))
     ctx.stage("plans", "done")
@@ -64,19 +85,30 @@ def run(ctx, p: dict):
     ctx.stage("hil")
     if p.get("hil", True):
         ports = [port for port in ("qemu-mps2-an500", "qemu-virt-rv32") if hil.available(port)]
-        smoke = [t for t in tpls if t["input"]["height"] == 1][:1] + [t for t in tpls if t["input"]["height"] > 1][:1]
+        ok_tpls = [t for t in tpls if t["id"] in models]
+        smoke = [t for t in ok_tpls if t["input"]["height"] == 1][:1] + [t for t in ok_tpls if t["input"]["height"] > 1][:1]
         for t in smoke:
             path, q, calib = models[t["id"]]
             xq = qexport.quantize_input(calib[:8], q["input"])
-            ref = exact_eval.run_exact(path, work / f"exact_{t['id']}", xq)
+            try:
+                ref = exact_eval.run_exact(path, work / f"exact_{t['id']}", xq)
+            except Exception as e:                   # noqa: BLE001
+                ref = None
+                ctx.log(f"HIL {t['id']}: host reference failed: {type(e).__name__}: {str(e)[-300:]}")
             for port in ports:
                 target = hil.PORTS[port]["target"]
-                build = work / f"build_{t['id']}_{target}"
-                sai_engine.compile_build(path, target, "min-ram", build)
-                fw = hil.build(build, port, xq, work / f"fw_{t['id']}_{port}")
-                out = hil.run_emulated(fw["elf"], port)
-                ok = np.array_equal(np.array(out["outputs"]), ref.astype(int))
-                ctx.log(f"HIL {t['id']} on {port}: outputs {'bit-exact' if ok else 'MISMATCH'}")
+                try:
+                    if ref is None:
+                        raise RuntimeError("no host reference")
+                    build = work / f"build_{t['id']}_{target}"
+                    sai_engine.compile_build(path, target, "min-ram", build)
+                    fw = hil.build(build, port, xq, work / f"fw_{t['id']}_{port}")
+                    out = hil.run_emulated(fw["elf"], port)
+                    ok = bool(np.array_equal(np.array(out["outputs"]), ref.astype(int)))
+                    ctx.log(f"HIL {t['id']} on {port}: outputs {'bit-exact' if ok else 'MISMATCH'}")
+                except Exception as e:               # noqa: BLE001 - recorded as a failed match, the run goes on
+                    ok = False
+                    ctx.log(f"HIL {t['id']} on {port}: ERROR {type(e).__name__}: {str(e)[-300:]}")
                 for r in rows:
                     if r["template"] == t["id"] and r["target"] == target:
                         r["hil_match"] = int(ok)
@@ -98,6 +130,11 @@ def run(ctx, p: dict):
                 alerts.append(f"{r['template']} on {r['target']}: no plan fits any more")
         if r["hil_match"] == 0:
             alerts.append(f"{r['template']} on {r['target']}: emulated HIL outputs differ from the host build")
+    now_keys = {(r["template"], r["size"], r["target"]) for r in rows}
+    run_tpls = {t["id"] for t in tpls}
+    for key, old in sorted(prev.items()):            # covered last time, gone now (only the model types run now)
+        if key[0] in run_tpls and key not in now_keys:
+            alerts.append(f"{key[0]} on {key[2]}: no result any more (the last run had a row for it)")
     with db.conn() as c:
         for r in rows:
             c.execute("INSERT INTO regressions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -106,8 +143,6 @@ def run(ctx, p: dict):
     for a in alerts:
         ctx.log("ALERT " + a)
     ctx.log(f"{len(rows)} rows, {len(alerts)} alerts")
-    import shutil
-    shutil.rmtree(work, ignore_errors=True)          # builds and firmware are reproducible; keep only the rows
     ctx.stage("compare", "done")
     ctx.result({"run_id": rid, "sai_version": sai_v, "rows": rows, "alerts": alerts})
 

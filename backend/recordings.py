@@ -350,6 +350,26 @@ def push(rec: dict, arr: np.ndarray) -> int:
     return samples(rec)
 
 
+def push_seq(rec: dict, arr: np.ndarray, session: str, seq: int) -> tuple[int, bool]:
+    """Idempotent push for clients that retry (tools/capture_client.py): a batch whose (session, seq) was already
+    appended is dropped. Returns (samples, appended). The check and the append hold one file lock."""
+    import fcntl
+    if not (session and len(session) <= 64 and session.replace("-", "").isalnum()) or seq < 0:
+        raise data.DataError("X-Capture-Session must be 1-64 letters / digits and X-Capture-Seq >= 0")
+    seqf = _part(rec["id"]).with_suffix(".seq")
+    with open(_part(rec["id"]), "ab") as lockf:
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        try:
+            last = json.loads(seqf.read_text()) if seqf.exists() else {}
+            if seq <= last.get(session, -1):
+                return samples(rec), False
+            n = push(rec, arr)
+            seqf.write_text(json.dumps({**last, session: seq}))
+            return n, True
+        finally:
+            fcntl.flock(lockf, fcntl.LOCK_UN)
+
+
 def mark(rid: str, label: str | None) -> dict:
     """Live labelling: from now on the incoming samples are `label` (None = unlabelled). Closes the open span."""
     rec = get(rid)
@@ -374,6 +394,7 @@ def stop_capture(rid: str) -> dict:
     arr = np.array(signal(rec))
     np.save(_npy(rid), arr)
     _part(rid).unlink(missing_ok=True)
+    _part(rid).with_suffix(".seq").unlink(missing_ok=True)
     rec.pop("live", None)
     _save_meta(rid, rec, status="ready")
     with db.conn() as c:
@@ -428,6 +449,30 @@ def suggest(rec: dict, job_id: str, hop: int | None = None, min_conf: float = 0.
 
 
 # ---- to a dataset -----------------------------------------------------------------------------------------------
+# how restrictive a licence is (higher: more restrictive); licences of one rank still differ in their terms
+LICENCE_RANK = {"cc0": 0, "cc-by-4.0": 1, "odc-by": 1, "proprietary": 1, "synthetic": 2, "cc-by-nc": 3,
+                "research-only": 4, "unknown": 5}
+
+
+def dataset_licence(recs: list[dict], requested: str | None = None) -> str:
+    """The licence of a dataset built from recordings: the most restrictive of theirs (two different licences of
+    that rank: "unknown", their terms must be cleared). A requested licence may only be equally or more
+    restrictive, never more permissive than the data it is made of."""
+    lics = [r.get("licence") or "unknown" for r in recs] or ["unknown"]
+    lics = [x if x in LICENCE_RANK else "unknown" for x in lics]
+    top = max(LICENCE_RANK[x] for x in lics)
+    at_top = sorted({x for x in lics if LICENCE_RANK[x] == top})
+    base = at_top[0] if len(at_top) == 1 else "unknown"
+    if not requested or requested == base:
+        return base
+    if requested not in LICENCE_RANK:
+        raise data.DataError(f"licence must be one of {', '.join(data.LICENCES)}")
+    if LICENCE_RANK[requested] <= LICENCE_RANK[base]:
+        raise data.DataError(f"the recordings are licensed {base}: the dataset cannot be {requested} (a dataset's "
+                             "licence may only be as or more restrictive than its recordings')")
+    return requested
+
+
 def to_dataset(recs: list[dict], template: dict, name: str, window: int | None = None, hop: int | None = None,
                min_cover: float = 0.5, licence: str | None = None, labels: list[str] | None = None) -> dict:
     if template.get("task") == "regression":
@@ -485,7 +530,7 @@ def to_dataset(recs: list[dict], template: dict, name: str, window: int | None =
     X = np.array(Xs, np.float32)[:, :, None, :]
     if X.shape[1] != int(inp["channels"]) and not template.get("custom"):
         raise data.DataError(f"this model type reads {inp['channels']} channels; the recordings have {X.shape[1]}")
-    lic = licence or (recs[0].get("licence") if len({r.get("licence") for r in recs}) == 1 else "unknown")
+    lic = dataset_licence(recs, licence)
     meta = {"source": "recordings", "template": template["id"], "task": template["task"], "name": name,
             "licence": lic, "recordings_used": [r["id"] for r in recs], "window": T, "hop": hop,
             "unlabelled_windows_skipped": skipped}

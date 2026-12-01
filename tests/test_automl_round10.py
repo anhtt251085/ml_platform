@@ -169,7 +169,7 @@ def test_forecaster_bank_c_matches_the_engine(tmp_path, combine):
     (d / "test_vectors.h").write_text(cexport._vectors(y, F[0], 1e-3 * float(np.mean(np.abs(y))), int(ch[0])))
     r = cexport.verify(d)
     assert r["verified"], r
-    assert online.bank_state_bytes(model) == sum(48 + 4 * p["season"] + 8 for p in model["bank"])
+    assert online.bank_state_bytes(model) == sum(72 + 4 * p["season"] + 8 for p in model["bank"])
 
 
 def test_bank_selects_per_series():
@@ -224,7 +224,7 @@ def test_forecasting_study_in_the_platform_exports_the_c_forecaster():
         assert man["candidate"] == "ets_online" and man["deploy"]["c"] == "sai_forecast"
         assert c.post(f"/api/automl/studies/{jid}/project", json={}).status_code == 400
         pk = c.post(f"/api/automl/studies/{jid}/c-package").json()
-        assert "sai_forecast_model.h" in pk["files"] and pk["ram_bytes_per_series"] == 96
+        assert "sai_forecast_model.h" in pk["files"] and pk["ram_bytes_per_series"] == 120
         if shutil.which("cc"):
             assert pk["host_check"]["verified"], pk
         z = c.get(pk["download"])                 # round 13: like every compiled package, approval first

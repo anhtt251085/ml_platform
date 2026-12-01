@@ -18,9 +18,13 @@ over datasets with a bootstrap 95 % interval (datasets resampled), pairwise wins
 signed-rank p-values against cnn1d. Resources: SAI's plan on the MD6605 for every (dataset, method) at seed 17
 (RAM / flash / latency of the model; the C front end added for MiniRocket).
 
-    python tools/benchmark_suite.py [--jobs 4] [--only GunPoint ...] [--no-sai]
+    python tools/benchmark_suite.py [--jobs 4] [--only GunPoint ...] [--no-sai] [--recost]
 
-Results of every run are cached (var/benchmark_cache.jsonl), so an interrupted run resumes."""
+Results of every run are cached (var/benchmark_cache.jsonl), so an interrupted run resumes. `--only` runs some
+datasets and merges them with the previous results (docs/BENCHMARK.json); `--replace` writes only those datasets.
+SAI resources are reused from the previous results; only (dataset, method) pairs missing there are costed
+(`--recost` re-costs the datasets of this run). The platform modules run on a scratch data directory with SQLite
+even when SAI_PLATFORM_DATA / SAI_PLATFORM_DB_URL are exported (`--use-platform-data` to use them)."""
 
 from __future__ import annotations
 
@@ -36,7 +40,10 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "automl")]
+sys.path[:0] = [str(ROOT), str(ROOT / "automl"), str(ROOT / "tools")]
+import _toolenv  # noqa: E402
+
+_toolenv.isolate("sai-bench-")              # the platform modules it uses never touch a production install
 
 UCR = ["GunPoint", "ECG200", "Coffee", "ItalyPowerDemand", "TwoLeadECG", "MoteStrain", "SonyAIBORobotSurface1",
        "SonyAIBORobotSurface2", "ECGFiveDays", "Plane", "Trace", "CBF", "SyntheticControl", "FaceFour", "Beef",
@@ -235,14 +242,54 @@ def table(rows: list, res: dict, st: dict, sources: dict) -> str:
     return head + "\n".join(lines) + "\n"
 
 
+def merge_previous(prev: dict, rows: list, run_sets: list, done: dict, sources: dict) -> tuple[list, list]:
+    """`--only` keeps the previous run's other datasets: their rows come from the cache, else from the previous JSON.
+    Returns (rows, datasets); `sources` is completed in place."""
+    old_sets = [d for d in (prev.get("stats") or {}).get("datasets", []) if d not in run_sets]
+    rows = list(rows)
+    have = {(r["dataset"], r["method"], r["seed"]) for r in rows}
+    for k, r in done.items():
+        if k[0] in old_sets and k not in have:
+            rows.append(r)
+            have.add(k)
+    for r in prev.get("runs", []):
+        k = (r["dataset"], r["method"], r["seed"])
+        if r["dataset"] in old_sets and k not in have:
+            rows.append(r)
+            have.add(k)
+    for d in old_sets:
+        sources.setdefault(d, (prev.get("sources") or {}).get(d) or "see the previous run")
+    return rows, old_sets + list(run_sets)
+
+
+def plan_costing(prev: dict, datasets: list, recost: list, done: dict) -> tuple[dict, list]:
+    """Reuse the previous SAI resources (they don't depend on seeds); return them and the (dataset, method) pairs
+    still to cost: missing from the previous results (or in `recost`) and with a seed-17 run to cost from."""
+    res = {k: v for k, v in (prev.get("resources") or {}).items()
+           if k.split("|")[0] in datasets and k.split("|")[0] not in recost}
+    missing = [(d, m) for d in datasets for m in METHODS if f"{d}|{m}" not in res and (d, m, SEEDS[0]) in done]
+    return res, missing
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--no-sai", action="store_true")
     ap.add_argument("--out", default=str(ROOT / "docs" / "BENCHMARK.md"))
-    ap.add_argument("--recost", action="store_true", help="re-run SAI for resources (default: reuse the last ones)")
+    ap.add_argument("--recost", action="store_true", help="re-run SAI for the resources of this run's datasets "
+                    "(default: reuse the previous ones and cost only the missing pairs)")
+    ap.add_argument("--replace", action="store_true",
+                    help="with --only: write only these datasets (default: merge with the previous results)")
+    ap.add_argument(_toolenv.USE_PLATFORM_DATA, action="store_true", help=_toolenv.HELP)
     a = ap.parse_args()
+    prev_path = Path(a.out).with_suffix(".json")
+    prev = {}
+    if prev_path.exists():
+        try:
+            prev = json.loads(prev_path.read_text())
+        except ValueError:
+            print(f"ignoring unreadable {prev_path}", flush=True)
     datasets = a.only or (UCR + UEA + [f"demo:{d}" for d in DEMO])
     sources = {}
     for d in datasets:                        # download / cache in this process (and drop unloadable ones)
@@ -251,6 +298,7 @@ def main():
         except Exception as e:                # noqa: BLE001
             print(f"skip {d}: {e}", flush=True)
     datasets = [d for d in datasets if d in sources]
+    run_sets = list(datasets)
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     done = {}
     if CACHE.exists():
@@ -266,31 +314,28 @@ def main():
             f.flush()
             print(f"{r['dataset']:28s} {r['method']:16s} {r['seed']} acc {r['accuracy']:.3f} ({r['seconds']} s)", flush=True)
     rows = [r for k, r in done.items() if k[0] in datasets]
-    res = {}
+    if a.only and not a.replace:
+        rows, datasets = merge_previous(prev, rows, run_sets, done, sources)
     from backend import db
     db.init()
-    prev = Path(a.out).with_suffix(".json")
-    if not a.recost and prev.exists():               # SAI resources of the last run (they do not depend on seeds)
-        res = {k: v for k, v in json.loads(prev.read_text()).get("resources", {}).items()
-               if k.split("|")[0] in datasets}
-    if not a.no_sai and not res:
+    res, missing = plan_costing(prev, datasets, run_sets if a.recost else [], done)
+    if not a.no_sai and missing:              # cost only the pairs the previous results don't have
         from backend import sai_engine
         if sai_engine.available():
-            for d in datasets:
-                for m in METHODS:
-                    r = done.get((d, m, SEEDS[0]))
-                    if r:
-                        try:
-                            res[f"{d}|{m}"] = resources(d, m, r["shape"], r["classes"], r.get("params"))
-                        except Exception as e:          # noqa: BLE001 - reported in the table
-                            res[f"{d}|{m}"] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
+            print(f"costing {len(missing)} (dataset, method) pair(s) with SAI", flush=True)
+            for d, m in missing:
+                r = done[(d, m, SEEDS[0])]
+                try:
+                    res[f"{d}|{m}"] = resources(d, m, r["shape"], r["classes"], r.get("params"))
+                except Exception as e:          # noqa: BLE001 - reported in the table
+                    res[f"{d}|{m}"] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
         else:
-            print("SAI not available: no resource columns", flush=True)
+            print("SAI not available: no resource columns for the missing pairs", flush=True)
     st = stats(rows, datasets)
     Path(a.out).write_text(table(rows, res, st, sources))
     Path(a.out).with_suffix(".json").write_text(json.dumps(
-        {"stats": st, "resources": res, "runs": [{k: v for k, v in r.items() if k != "params"} for r in rows]},
-        indent=1, default=float))
+        {"stats": st, "resources": res, "sources": sources,
+         "runs": [{k: v for k, v in r.items() if k != "params"} for r in rows]}, indent=1, default=float))
     print(json.dumps(st["per_method"], indent=1))
 
 

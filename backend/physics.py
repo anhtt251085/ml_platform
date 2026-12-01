@@ -135,7 +135,7 @@ def _bearing(rng, cls, p, C, T, fs):
     x = np.zeros(T)
     if cls:
         fd = {1: fq["bpfi"], 2: fq["bpfo"], 3: 2 * fq["bsf"]}[cls]   # a ball defect hits both races per spin
-        f_res = p["resonance_hz"] * rng.uniform(0.95, 1.05)
+        f_res = min(p["resonance_hz"] * rng.uniform(0.95, 1.05), 0.49 * fs)   # jitter never crosses fs/2
         n_ring = min(T, max(8, int(6 / (p["damping"] * 2 * math.pi * f_res) * fs)))
         ring = _ring(fs, f_res, p["damping"], n_ring)
         period = fs / fd
@@ -165,6 +165,7 @@ def _motor(rng, cls, p, C, T, fs):
     ph = rng.uniform(0, 2 * math.pi)
     A = p["amp_a"] * rng.uniform(0.9, 1.1)
     sev = p["severity"]
+    nyq = fs / 2                       # a component at or above fs/2 would alias: it is not simulated
     out = []
     for k in range(C):
         w = 2 * math.pi * f * t + ph - k * 2 * math.pi / 3
@@ -172,16 +173,20 @@ def _motor(rng, cls, p, C, T, fs):
         if cls == 1:
             for m in (1, 2):
                 a = A * 0.04 * sev / m
-                i += a * (np.sin(2 * math.pi * f * (1 - 2 * m * s) * t + ph - k * 2 * math.pi / 3)
-                          + np.sin(2 * math.pi * f * (1 + 2 * m * s) * t + ph - k * 2 * math.pi / 3))
+                for fm in (f * (1 - 2 * m * s), f * (1 + 2 * m * s)):
+                    if 0 < fm < nyq:
+                        i += a * np.sin(2 * math.pi * fm * t + ph - k * 2 * math.pi / 3)
         elif cls == 2:
             fe = f * (1 - s) / pp
             a = A * 0.05 * sev
-            i += a * (np.sin(2 * math.pi * (f - fe) * t + ph) + np.sin(2 * math.pi * (f + fe) * t + ph))
+            for fm in (f - fe, f + fe):
+                if 0 < fm < nyq:
+                    i += a * np.sin(2 * math.pi * fm * t + ph)
         elif cls == 3:
             if k == 0:
                 i *= 1 + 0.12 * sev
-            i += A * 0.03 * sev * np.sin(3 * w)
+            if 3 * f < nyq:
+                i += A * 0.03 * sev * np.sin(3 * w)
         out.append(i)
     out = np.array(out)
     return out + _noise(rng, out, p["snr_db"])
@@ -218,6 +223,26 @@ def model_for(template: dict) -> str:
     return m
 
 
+def check_nyquist(model: str, p: dict, fs: float):
+    """The frequencies that define a class must be below fs/2 at the model type's sample rate: above it they alias
+    to other frequencies and the simulated data would teach the model a signature the real sensor never shows.
+    Secondary components (jittered resonance, sidebands, harmonics) are clamped or left out instead."""
+    nyq = fs / 2
+    if model == "bearing":
+        fq = bearing_frequencies(p["rpm"] * 1.03, int(p["n_balls"]), p["ball_d_mm"], p["pitch_d_mm"],
+                                 p["contact_deg"])
+        main = {"structural resonance": p["resonance_hz"], "BPFI": fq["bpfi"], "BPFO": fq["bpfo"],
+                "ball defect (2 x BSF)": 2 * fq["bsf"]}
+    elif model == "motor_current":
+        main = {"supply frequency": p["supply_hz"] * 1.005}
+    else:
+        main = {}
+    over = [f"{k} {v:.0f} Hz" for k, v in main.items() if v >= nyq]
+    if over:
+        raise data.DataError(f"{', '.join(over)} at or above half the sample rate ({nyq:g} Hz of {fs:g} Hz): it "
+                             "would alias; lower it or use a model type with a higher sample rate")
+
+
 def simulate(template: dict, params: dict | None, per_class: int, seed: int = 11, classes: list[str] | None = None):
     """[N, C, 1, T] windows at the template's sample rate and window length; labels in the template's order."""
     model = model_for(template)
@@ -228,6 +253,9 @@ def simulate(template: dict, params: dict | None, per_class: int, seed: int = 11
         raise data.DataError(f"this model type's classes {labels} do not match the physics model's {names}")
     inp = template["input"]
     C, T, fs = int(inp["channels"]), int(inp["width"]), float(inp.get("sample_rate_hz") or 1000)
+    if not (math.isfinite(fs) and fs > 0):
+        raise data.DataError("the model type's sample rate must be a positive number")
+    check_nyquist(model, p, fs)
     rng = np.random.default_rng(seed)
     X, y = [], []
     for li, lab in enumerate(labels):

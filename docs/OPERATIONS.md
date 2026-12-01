@@ -12,6 +12,26 @@
 host with PostgreSQL 16 and MinIO; in the cloud, point the same variables at the managed services (RDS / Cloud SQL,
 S3 / GCS) and run the `api` and `worker` containers anywhere.
 
+### Keys shared by every host (required by `docker-compose.prod.yml`)
+
+Each install has two keys: the connector-secret key (Fernet; encrypts connection credentials at rest) and the package
+signing key (Ed25519; signs every package). On one machine they are generated into the data directory on first use
+(`secret.key`, `signing/platform_ed25519.pem`). With several hosts each would generate its own - a connection saved
+through one API replica would not decrypt on another, and packages would be signed with different keys - so the
+production overlay refuses to start (`${VAR:?}`) unless both are given:
+
+    export SAI_PLATFORM_SECRET_KEY=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+    openssl genpkey -algorithm ed25519 -out /etc/sai/signing_ed25519.pem && chown 1000 /etc/sai/signing_ed25519.pem && chmod 600 /etc/sai/signing_ed25519.pem
+    export SAI_PLATFORM_SIGNING_KEY=/etc/sai/signing_ed25519.pem      # host path; mounted read-only into api and worker
+
+Keep both in your secret manager: they are not in the data directory, so backups do not contain them (the backup
+manifest lists them under `restore_needs_env`) and a restore needs the same values. Never rotate the Fernet key
+without re-encrypting the `connections` table; a new signing key means customers must fetch the new public key
+(`/api/signing/public-key`).
+
+The `worker` service overrides the image's HTTP health check (workers serve no HTTP): it is healthy while the worker
+is the container's main process and the database (the job queue) answers `SELECT 1`.
+
 ## PostgreSQL (`backend/db.py`)
 
 - `SAI_PLATFORM_DB_URL=postgresql://user:password@host:5432/db`. The database must use UTF8 (the platform refuses
@@ -30,6 +50,16 @@ S3 / GCS) and run the `api` and `worker` containers anywhere.
   folders (`jobs/<id>`, `automl/<id>`: packages, reports, builds, studies) are uploaded when the job ends (and when a
   forecaster package is built) and fetched by the API the first time a finished job is opened there.
 - Deleting a dataset deletes its objects. Turn on the bucket's versioning and replication: it is the durable copy.
+- Files written to a finished job later (a forecaster package) reach every machine: each upload rewrites a small
+  version object (`_versions/<folder>`), which an API machine compares with its local `.synced` marker.
+
+## Keys with several machines
+
+- With `SAI_PLATFORM_DB_URL` or `SAI_PLATFORM_S3_BUCKET` set, keys are not generated per machine:
+  `SAI_PLATFORM_SECRET_KEY` (a Fernet key: `python -c "from cryptography.fernet import Fernet;
+  print(Fernet.generate_key().decode())"`) encrypts connector secrets, and `SAI_PLATFORM_SIGNING_KEY` is the path of
+  one Ed25519 PEM key mounted on every machine. Without them, using a connection or signing a package fails with a
+  message naming the variable. Back both up with the database.
 
 ## Backups (`tools/backup.py`)
 
@@ -41,10 +71,23 @@ S3 / GCS) and run the `api` and `worker` containers anywhere.
   folders customers and reproducibility need (datasets, jobs and their packages, AutoML studies, the model pool,
   recordings, Studio files) and a manifest with row counts and a SHA-256 for every file. Caches rebuilt on demand
   are left out.
-- `restore` verifies every checksum before writing anything and refuses a non-empty target.
+- **Keys:** when the connector-secret key and the signing key live in the data directory (single-machine installs)
+  they are in the archive, marked `sensitive` in the manifest, and `backup` warns on the console: store backups
+  encrypted and access-controlled, like a password. Keys given through `SAI_PLATFORM_SECRET_KEY` /
+  `SAI_PLATFORM_SIGNING_KEY` are not archived; the manifest records them under `restore_needs_env` and `restore`
+  warns when they are not set.
+- **Live installs:** each file is read once and the archive holds exactly the bytes that were hashed, so a file
+  rewritten during the backup can't break the checksums; a file deleted meanwhile is skipped and listed under
+  `vanished`. Row counts come from the dumped copy: the SQLite backup file, or for PostgreSQL the counts are taken in
+  a REPEATABLE READ transaction whose snapshot is exported to `pg_dump --snapshot`, so they match the dump exactly.
+- `restore` verifies every checksum before writing anything and refuses a non-empty target (data directory, and for
+  PostgreSQL a database that already has tables); `pg_restore` runs with `--single-transaction --exit-on-error`, and
+  its error output is shown on failure.
 - `drill` proves a backup restores: backup -> restore into a scratch install (a new PostgreSQL database when one is
   configured) -> boot the platform on it -> log in -> compare row counts, datasets (each one loaded) and packages with
-  the source. Run it after every schema change and on a schedule (monthly); keep its output.
+  the source, check every connection secret decrypts and the signing public key is unchanged. The scratch directory
+  and drill database are removed even when it fails (unless `--keep`). Run it after every schema change and on a
+  schedule (monthly); keep its output.
 - Suggested schedule: nightly backup kept 14 days, weekly kept 3 months; PostgreSQL point-in-time recovery from the
   managed service in addition; object-store versioning on.
 

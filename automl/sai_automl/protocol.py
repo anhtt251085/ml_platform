@@ -94,6 +94,23 @@ def _chunks(uniq: list, keys: list, k: int, rng: np.random.Generator) -> list:
     return out
 
 
+def _fraction_units(uniq: list, keys: list, frac: float, rng: np.random.Generator) -> list:
+    """The first `frac` of the units in a stratified order: within each stratum a seeded shuffle, each unit keyed by
+    its cumulative position (i + 0.5) / n_stratum, then all units by that key. Taking the first round(frac * n) gives
+    the requested fraction (0.3 -> ~30 %) with every stratum represented in proportion."""
+    by: dict = {}
+    for u, key in zip(uniq, keys):
+        by.setdefault(key, []).append(u)
+    order = []
+    for si, key in enumerate(sorted(by)):
+        members = sorted(by[key])
+        rng.shuffle(members)
+        order += [((i + 0.5) / len(members), si, u) for i, u in enumerate(members)]
+    order.sort(key=lambda z: (z[0], z[1]))
+    n = min(max(1, int(round(frac * len(uniq)))), len(uniq) - 2)
+    return [u for _, _, u in order[:n]]
+
+
 def plan(ds: Dataset, protocol: dict, manifest_rows: dict | None = None) -> SplitPlan:
     rng = np.random.default_rng(int(protocol["seeds"][0]))
     unit, units = _units(ds)
@@ -136,8 +153,12 @@ def plan(ds: Dataset, protocol: dict, manifest_rows: dict | None = None) -> Spli
     else:
         if len(uniq) < 3:
             raise SplitError(f"only {len(uniq)} {unit}: no meaningful test partition is possible")
-        k_test = max(2, int(round(1 / protocol["test_fraction"])))
-        test_units = _chunks(uniq, _unit_labels(ds, units, uniq), k_test, rng)[0]
+        frac = float(protocol["test_fraction"])
+        k_test = max(2, int(round(1 / frac)))
+        if abs(1.0 / k_test - frac) < 1e-9:       # 1 / fraction is whole (0.2, 0.25, 0.5): one of k stratified chunks
+            test_units = _chunks(uniq, _unit_labels(ds, units, uniq), k_test, rng)[0]
+        else:                                    # e.g. 0.3 or 0.4: by cumulative unit fraction, not 1 / round(1 / f)
+            test_units = _fraction_units(uniq, _unit_labels(ds, units, uniq), frac, rng)
         test_mask = np.isin(units, test_units)
         dev_mask = ~test_mask
     dev_rows, test_rows = np.flatnonzero(dev_mask), np.flatnonzero(test_mask)

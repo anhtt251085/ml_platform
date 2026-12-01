@@ -16,6 +16,8 @@ Recursion (t = samples seen; season index i = t mod m):
                      otherwise: level = first sample; trend = 0
     one step ahead   ets:   l + phi * b + s[i]
                      theta: l + b0 / 2 * (1 / alpha - (1 - alpha)^t / alpha) + s[i]
+                     (b0: the running slope of the samples seen *before* the one forecast; the forecast of y_t
+                     never uses y_t. The Welford sums are float64 here and double in C, so they do not drift.)
     update           ets:   l' = alpha (y - s[i]) + (1 - alpha)(l + phi b); b' = beta (l' - l) + (1 - beta) phi b
                      theta: l' = alpha (y - s[i]) + (1 - alpha) l
                      both:  s[i] = gamma (y - l') + (1 - gamma) s[i]
@@ -66,6 +68,9 @@ def run(series: list, p: dict, H: int) -> tuple[np.ndarray, np.ndarray, np.ndarr
     for t in range(T):
         on = t < lens
         y = np.where(on, Y[:, t], 0.0)
+        # the one-step forecast uses the slope of the samples *before* y_t (no look-ahead; the C runtime forecasts
+        # from the state before sai_fc_update)
+        b0_prev = np.where(vt > 0, cty / np.where(vt > 0, vt, 1.0), 0.0) if theta else None
         if theta:                                      # Welford: running slope of y on t (every sample)
             n = t + 1.0
             dt = t - mt
@@ -88,8 +93,7 @@ def run(series: list, p: dict, H: int) -> tuple[np.ndarray, np.ndarray, np.ndarr
         i = t % m
         si = s[rows, i]
         if theta:
-            b0 = np.where(vt > 0, cty / np.where(vt > 0, vt, 1.0), 0.0)
-            pred = l + b0 / 2 * (1 / a - decay / a) + si
+            pred = l + b0_prev / 2 * (1 / a - decay / a) + si
             ln = a * (y - si) + (1 - a) * l
             bn = b
         elif mul:
@@ -158,9 +162,12 @@ def fit(series: list, p0: dict, max_iter: int = 200) -> dict:
     return best
 
 
+STATE_STRUCT_BYTES = 72       # sai_fc_state_t on a 32-bit MCU: 2 pointers, 2 counters, 4 floats, 5 doubles (Welford)
+
+
 def state_bytes(p: dict) -> int:
     """Device RAM per series: the C state struct plus the season buffer (float32)."""
-    return 48 + 4 * p["season"]
+    return STATE_STRUCT_BYTES + 4 * p["season"]
 
 
 # ---- a bank of online models with per-series online selection (ets_bank) -----------------------------------------

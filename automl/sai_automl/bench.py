@@ -159,9 +159,12 @@ def _table(st):
     from . import preprocess
     from .trial import load_subset
     out = []
+    sc = None
     for part in (st.dir / "data" / "dev.npz", st.dir / "sealed" / "test.npz"):
         ds = load_subset(part)
-        ex = preprocess.build(ds, np.arange(ds.n), st.cfg)
+        if sc is None and preprocess.front_end(st.cfg)["input_format"] == "int16":
+            sc = preprocess.input_scale(st.cfg, ds)          # the development scale, reused for the test rows
+        ex = preprocess.build(ds, np.arange(ds.n), st.cfg, scale=sc)
         out.append((ex, ds))
     (ex_d, ds_d), (ex_t, _) = out
     pipe = preprocess.Pipeline("table").fit(ex_d)
@@ -194,9 +197,12 @@ def _external_sequence(system: str, st, seed: int) -> dict:
     from .trial import load_subset
     t0 = time.time()
     parts = []
+    sc = None
     for f in (st.dir / "data" / "dev.npz", st.dir / "sealed" / "test.npz"):
         ds = load_subset(f)
-        parts.append((preprocess.build(ds, np.arange(ds.n), st.cfg), ds))
+        if sc is None and preprocess.front_end(st.cfg)["input_format"] == "int16":
+            sc = preprocess.input_scale(st.cfg, ds)          # the development scale, reused for the test rows
+        parts.append((preprocess.build(ds, np.arange(ds.n), st.cfg, scale=sc), ds))
     (ed, ds_d), (et, _) = parts
     cls = ds_d.classification
     if cls:

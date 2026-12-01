@@ -99,9 +99,12 @@ def regression(residual_abs: np.ndarray, alpha: float, gamma: float, groups=None
     q = conformal_quantile(r, 1 - alpha)
     # cross-fitted coverage on the development data (half -> other half)
     a = np.arange(len(r)) % 2 == 0
-    cov = [float(np.mean(r[te] <= conformal_quantile(r[tr], 1 - alpha))) for tr, te in ((a, ~a), (~a, a))]
+    # an infinite half-width (too few residuals for the level) covers everything by construction: not a coverage
+    qs = [conformal_quantile(r[tr], 1 - alpha) for tr in (a, ~a)]
+    cov = [float(np.mean(r[te] <= qq)) for qq, te in zip(qs, (~a, a)) if math.isfinite(qq)]
     return {"method": "split_conformal", "alpha": alpha, "q": q, "adaptive_gamma": gamma,
-            "dev_coverage_crossfit": float(np.mean(cov)), "n": int(len(r)),
+            "calibrated": bool(math.isfinite(q)),
+            "dev_coverage_crossfit": float(np.mean(cov)) if cov else None, "n": int(len(r)),
             "residual_quantiles": np.quantile(r, np.linspace(0.5, 0.995, 40)).tolist(),
             "assumption": "exchangeable residuals; adaptive (ACI) intervals track drift online"}
 
@@ -120,7 +123,8 @@ def evaluate_intervals(y, pred, cal: dict, groups=None, times=None) -> dict:
     """Static split-conformal coverage and ACI coverage on a stream (per group in time order)."""
     y, pred = np.asarray(y, np.float64), np.asarray(pred, np.float64)
     err = np.abs(y - pred)
-    static_cov = float(np.mean(err <= cal["q"]))
+    finite = math.isfinite(float(cal["q"]))
+    static_cov = float(np.mean(err <= cal["q"])) if finite else None     # an infinite bound is not a coverage
     g = np.asarray(groups) if groups is not None else np.zeros(len(y), dtype=object)
     t = np.asarray(times, np.float64) if times is not None else np.arange(len(y), dtype=np.float64)
     alpha, gamma = cal["alpha"], cal["adaptive_gamma"]
@@ -136,6 +140,7 @@ def evaluate_intervals(y, pred, cal: dict, groups=None, times=None) -> dict:
             widths.append(2 * q if math.isfinite(q) else float("nan"))
             a_t = min(max(a_t + gamma * (alpha - miss), 0.0), 0.5)
     return {"target_coverage": 1 - alpha, "static_coverage": static_cov, "static_width": 2 * cal["q"],
+            "static_calibrated": finite,
             "adaptive_coverage": float(np.mean(hits)) if hits else None,
             "adaptive_mean_width": float(np.nanmean(widths)) if widths else None}
 
