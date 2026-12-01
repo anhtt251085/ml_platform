@@ -40,8 +40,13 @@ import urllib.request
 from pathlib import Path
 
 os.environ.setdefault("SAI_PLATFORM_ALLOW_PRIVATE_CONNECTORS", "1")
-os.environ.setdefault("SAI_PLATFORM_DATA", tempfile.mkdtemp(prefix="sai-vpc-"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _toolenv  # noqa: E402
+
+# Inside the platform image SAI_PLATFORM_DATA (/data) and SAI_PLATFORM_DB_URL point at the platform's own storage:
+# the worker only needs a scratch directory (connectors' private helpers), never the platform's database.
+_toolenv.isolate("sai-vpc-")
 
 from backend import connectors  # noqa: E402
 
@@ -140,6 +145,7 @@ def main():
     ap.add_argument("--token", default=os.environ.get("SAI_VPC_TOKEN"))
     ap.add_argument("--secrets", help="JSON file: connection name -> secrets")
     ap.add_argument("--once", action="store_true", help="handle the queued tasks, then exit")
+    ap.add_argument(_toolenv.USE_PLATFORM_DATA, action="store_true", help=_toolenv.HELP)
     a = ap.parse_args()
     if not a.token:
         sys.exit("give --token or set SAI_VPC_TOKEN")
