@@ -1,11 +1,16 @@
 # Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
-"""Persistence: SQLite (WAL) with numbered migrations.
+"""Persistence: SQLite (WAL, one machine) or PostgreSQL (SAI_PLATFORM_DB_URL=postgresql://...: API and workers on
+several machines) with the same numbered migrations.
 
-Tables are owned by the modules that use them; this module owns the connection and the schema history."""
+Tables are owned by the modules that use them; this module owns the connection and the schema history. Modules write
+SQLite-flavoured SQL (`?` placeholders, `INSERT OR REPLACE`); on PostgreSQL the connection wrapper translates it
+(placeholders, upserts on the table's key, booleans as integers) and the migrations run with PostgreSQL types
+(REAL -> DOUBLE PRECISION, INTEGER -> BIGINT, AUTOINCREMENT -> BIGSERIAL) under an advisory lock."""
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -137,8 +142,108 @@ MIGRATIONS: list[str] = [
 ]
 
 
+def postgres() -> bool:
+    return bool(config.DB_URL)
+
+
+# ---- PostgreSQL ----------------------------------------------------------------------------------------------------
+UPSERT_KEYS = {"templates": "id", "datasets": "id", "package_approvals": "job_id", "settings": "key"}
+_UPSERT = re.compile(r"^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+(\w+)\s*\(([^)]*)\)", re.I | re.S)
+
+
+def translate(sql: str) -> str:
+    """SQLite-flavoured SQL as PostgreSQL: `?` -> `%s` (a literal % doubled), INSERT OR REPLACE -> an upsert on the
+    table's key."""
+    m = _UPSERT.match(sql)
+    if m:
+        table, cols = m.group(1), [c.strip() for c in m.group(2).split(",")]
+        key = UPSERT_KEYS.get(table)
+        if not key:
+            raise ValueError(f"INSERT OR REPLACE on {table}: no upsert key registered in db.UPSERT_KEYS")
+        sql = re.sub(r"^\s*INSERT\s+OR\s+REPLACE\s+INTO", "INSERT INTO", sql, count=1, flags=re.I)
+        sql += f" ON CONFLICT ({key}) DO UPDATE SET " + ", ".join(f"{c}=EXCLUDED.{c}" for c in cols if c != key)
+    return sql.replace("%", "%%").replace("?", "%s")
+
+
+def ddl(stmt: str) -> str | None:
+    """A migration statement with PostgreSQL types (None: SQLite-only, skipped)."""
+    if stmt.lstrip().upper().startswith("PRAGMA"):
+        return None
+    stmt = re.sub(r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", "BIGSERIAL PRIMARY KEY", stmt, flags=re.I)
+    stmt = re.sub(r"\bREAL\b", "DOUBLE PRECISION", stmt)
+    return re.sub(r"\bINTEGER\b", "BIGINT", stmt)
+
+
+class Row(tuple):
+    """A result row like sqlite3.Row: by position, by column name, and dict(row)."""
+
+    def __new__(cls, values, names):
+        r = super().__new__(cls, values)
+        r._names = names
+        return r
+
+    def keys(self):
+        return list(self._names)
+
+    def __getitem__(self, k):
+        if isinstance(k, str):
+            return tuple.__getitem__(self, self._names.index(k))
+        return tuple.__getitem__(self, k)
+
+
+def _row_factory(cursor):
+    names = [d.name for d in cursor.description or []]
+    return lambda values: Row(values, names)
+
+
+def _params(params):
+    if params is None:
+        return None
+    return tuple(int(v) if isinstance(v, bool) else v for v in params)
+
+
+class _PG:
+    """The psycopg connection with sqlite3's `execute` surface (translated SQL, Row results)."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql: str, params=()):
+        return self.raw.execute(translate(sql), _params(params))
+
+    def commit(self):
+        self.raw.commit()
+
+    def rollback(self):
+        self.raw.rollback()
+
+
+# errors a caller may catch whichever database is configured
+OperationalError: tuple = (sqlite3.OperationalError,)
+IntegrityError: tuple = (sqlite3.IntegrityError,)
+try:                                          # psycopg is optional (only needed with SAI_PLATFORM_DB_URL)
+    import psycopg as _psycopg
+    OperationalError = (sqlite3.OperationalError, _psycopg.errors.UndefinedTable, _psycopg.OperationalError)
+    IntegrityError = (sqlite3.IntegrityError, _psycopg.errors.IntegrityError)
+except ImportError:                           # pragma: no cover
+    _psycopg = None
+
+
 @contextmanager
 def conn():
+    if postgres():
+        if _psycopg is None:
+            raise RuntimeError("SAI_PLATFORM_DB_URL is set but psycopg is not installed (pip install psycopg[binary])")
+        raw = _psycopg.connect(config.DB_URL, row_factory=_row_factory)
+        try:
+            yield _PG(raw)
+            raw.commit()
+        except Exception:
+            raw.rollback()
+            raise
+        finally:
+            raw.close()
+        return
     with _lock:
         c = sqlite3.connect(config.DB_PATH, timeout=30)
         c.row_factory = sqlite3.Row
@@ -153,9 +258,38 @@ def _statements(sql: str) -> list[str]:
     return [x.strip() for x in sql.split(";") if x.strip()]
 
 
+def _init_postgres():
+    raw = _psycopg.connect(config.DB_URL, autocommit=True)     # transaction() below is the real one
+    try:
+        enc = raw.execute("SHOW server_encoding").fetchone()[0]
+        if str(enc).upper() not in ("UTF8", "UTF-8"):
+            raise RuntimeError(f"the PostgreSQL database uses {enc}: create it with ENCODING 'UTF8' "
+                               "(text would come back as bytes)")
+        with raw.transaction():
+            raw.execute("SELECT pg_advisory_xact_lock(461781)")          # concurrent starters wait (any machine)
+            raw.execute("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT)")
+            r = raw.execute("SELECT version FROM schema_version").fetchone()
+            have = r[0] if r else 0
+            if not r:
+                raw.execute("INSERT INTO schema_version VALUES (0)")
+            for v, sql in enumerate(MIGRATIONS, start=1):
+                if v > have:
+                    for stmt in _statements(sql):
+                        st = ddl(stmt)
+                        if st:
+                            raw.execute(st)
+                    raw.execute("UPDATE schema_version SET version=%s", (v,))
+    finally:
+        raw.close()
+
+
 def init():
     """Apply pending migrations under an exclusive lock, each migration and its version bump in one transaction
     (SQLite DDL is transactional): concurrent starters (API + workers) wait, a crash leaves no half schema."""
+    if postgres():
+        if _psycopg is None:
+            raise RuntimeError("SAI_PLATFORM_DB_URL is set but psycopg is not installed (pip install psycopg[binary])")
+        return _init_postgres()
     with _lock:
         c = sqlite3.connect(config.DB_PATH, timeout=60, isolation_level=None)
         try:

@@ -1,0 +1,55 @@
+# Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
+# Several machines: PostgreSQL for metadata, S3-compatible object storage for datasets and job files, and any number
+# of API and worker containers (on one host or many) that share nothing else.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --scale worker=3
+#
+# In the cloud, replace the `postgres` and `minio` services with the managed ones (RDS / Cloud SQL, S3 / GCS) and set
+# SAI_PLATFORM_DB_URL / SAI_PLATFORM_S3_* to them. Backups: python tools/backup.py backup --out ... (docs/OPERATIONS.md).
+x-shared: &shared
+  SAI_PLATFORM_DB_URL: postgresql://sai:${PG_PASSWORD:?set PG_PASSWORD}@postgres:5432/sai
+  SAI_PLATFORM_S3_BUCKET: ${S3_BUCKET:-sai-platform}
+  SAI_PLATFORM_S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+  AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY}
+  AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY}
+  AWS_DEFAULT_REGION: ${S3_REGION:-us-east-1}
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: sai
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?set PG_PASSWORD}
+      POSTGRES_DB: sai
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"          # the platform refuses non-UTF8 databases
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:RELEASE.2024-06-13T22-53-53Z
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?set S3_SECRET_KEY}
+    volumes:
+      - s3-data:/data
+    restart: unless-stopped
+
+  api:
+    environment:
+      <<: *shared
+    depends_on:
+      - postgres
+      - minio
+
+  worker:
+    environment:
+      <<: *shared
+    depends_on:
+      - postgres
+      - minio
+
+volumes:
+  pg-data:
+  s3-data:

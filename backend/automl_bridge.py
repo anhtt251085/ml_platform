@@ -583,6 +583,10 @@ def add_frontend(rep: dict, fe: dict, target: str) -> dict:
         fr["evidence"]["latency_ms"] = (f"calibrated: {cal['runs']} board run(s), "
                                         + ("measured cycles" if cal["evidence"] == "measured"
                                            else "emulated instruction counts (lower bound)"))
+    elif fr["kind"] == "minirocket_stream":
+        cyc = 1.0           # its operation count is already a fitted instruction count (RV32, QEMU)
+        fr["evidence"]["latency_ms"] = ("fitted instruction count x 1 cycle per instruction: a lower bound (no board "
+                                        "run of this front end yet)")
     else:
         cyc = sai_engine.CYCLES_PER_MAC.get((target, "fast"), 3.0)
         fr["evidence"]["latency_ms"] = "operation count x cycles/MAC heuristic (no board run of this front end yet)"

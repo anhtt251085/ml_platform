@@ -295,6 +295,8 @@ def _after(jid: str, kind: str):
     import logging
     from .automl_bridge import package_hook                    # AutoML ensembles -> multi-model package
     st = (get(jid) or {}).get("status")
+    from . import blobstore
+    blobstore.sync_job(jid)                                    # object storage: the job's files for other machines
     for fn in [package_hook] + AFTER_JOB:
         try:
             fn(jid, kind, st)

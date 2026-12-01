@@ -66,6 +66,9 @@ def _job(jid: str, u: dict, log_after: int = 0, metrics_after: int | None = None
     if not j:
         raise HTTPException(404, "unknown job")
     _own(u, j.get("org_id"), "job")
+    if j.get("status") in ("succeeded", "failed", "cancelled"):   # files written by a worker on another machine
+        from . import blobstore
+        blobstore.ensure_job(jid, finished=True)
     return j
 
 def _model_io(d: dict, pcfg: dict):

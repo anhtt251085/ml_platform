@@ -30,6 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import blobstore
 from . import config, features, synth
 
 IGNORED = {"time", "timestamp", "t", "ts", "time_s", "index", "idx", "sample"}
@@ -89,14 +90,23 @@ def _save(X, y, labels, meta: dict, groups=None, template: dict | None = None) -
     meta["quality"] = quality(X, y, groups, meta.get("task", "classification"), meta.pop("_raw_stats", None))
     meta["warnings"] = meta.get("warnings", []) + meta["quality"]["warnings"]
     (d / "meta.json").write_text(json.dumps(meta, indent=1))
+    blobstore.put_dir(d)                           # object storage: other machines fetch it on first use
     return meta
 
 
 save = _save            # public name for other ingest sources (physics, recordings, connectors)
 
 
-def load(did: str):
+def _local(did: str):
+    """The dataset's folder on this machine (fetched from object storage when another machine wrote it)."""
     d = config.DATA_DIR / "datasets" / did
+    if blobstore.enabled() and not (d / "meta.json").exists():
+        blobstore.ensure_dir(d)
+    return d
+
+
+def load(did: str):
+    d = _local(did)
     if not (d / "data.npz").exists():
         raise DataError(f"dataset {did} not found")
     with np.load(d / "data.npz", allow_pickle=False) as z:
@@ -105,14 +115,14 @@ def load(did: str):
 
 def load_meta(did: str) -> dict:
     """meta.json of any dataset (windows or time series)."""
-    f = config.DATA_DIR / "datasets" / did / "meta.json"
+    f = _local(did) / "meta.json"
     if not f.exists():
         raise DataError(f"dataset {did} not found")
     return json.loads(f.read_text())
 
 
 def load_groups(did: str) -> np.ndarray | None:
-    with np.load(config.DATA_DIR / "datasets" / did / "data.npz", allow_pickle=False) as z:
+    with np.load(_local(did) / "data.npz", allow_pickle=False) as z:
         return z["groups"] if "groups" in z else None
 
 
@@ -550,11 +560,12 @@ def save_series(series: np.ndarray, t: np.ndarray, y: np.ndarray, meta: dict, la
             "shape": None, "labels": [], "warnings": meta.get("warnings", []),
             "anomaly_labels": int(label.sum()) if label is not None else None}
     (d / "meta.json").write_text(json.dumps(meta, indent=1))
+    blobstore.put_dir(d)
     return meta
 
 
 def load_series(did: str) -> tuple[dict, dict]:
-    d = config.DATA_DIR / "datasets" / did
+    d = _local(did)
     if not (d / "series.npz").exists():
         raise DataError(f"dataset {did} is not a time-series dataset")
     with np.load(d / "series.npz", allow_pickle=False) as z:

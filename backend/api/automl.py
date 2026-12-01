@@ -228,6 +228,8 @@ def automl_c_package(jid: str, u: dict = Depends(auth.require("research"))):
         "family": r.get("family"), "ram_bytes_per_series": r.get("ram_bytes_per_series"),
         "host_check": r.get("host_check"), "c_dir": r["path"], "deployable": bool(ds.get("commercial_use")),
         "licence": ds.get("licence")}, default=str))
+    from .. import blobstore
+    blobstore.sync_job(jid)                       # the package of record, for the other machines
     auth.audit(u, "automl_c_package", jid, {"family": r.get("family")})
     return {k: r[k] for k in ("family", "ram_bytes_per_series", "host_check")} | {
         "files": sorted(p.name for p in Path(r["path"]).iterdir()),

@@ -11,6 +11,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.environ.get("SAI_PLATFORM_DATA", ROOT / "var")).resolve()
 DB_PATH = DATA_DIR / "platform.sqlite3"
+# PostgreSQL for several API / worker machines (postgresql://user:pass@host/db); empty: SQLite at DB_PATH
+DB_URL = os.environ.get("SAI_PLATFORM_DB_URL", "").strip()
 WORK_DIR = DATA_DIR
 # The SAI compiler is never installed or copied into the platform: it runs in place from its own repository
 # checkout (SAI_REPO) through bin/sai. SAI_BIN overrides the command entirely (e.g. a separately managed install).
