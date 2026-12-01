@@ -125,7 +125,9 @@ def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "floa
             qs = [((q_i + j + 1) * PHI) % 1 for j in range(nb)]
             q_i += nb
             b = np.quantile(out, qs).tolist() if out.size else [0.0] * nb
-            b = [int(np.floor(v)) for v in b] if q else [float(v) for v in b]
+            # integer thresholds sorted within the unit (the same features, permuted): the streaming C front end
+            # then counts one kernel output with a binary search and one histogram increment
+            b = sorted(int(np.floor(v)) for v in b) if q else [float(v) for v in b]
             units.append({"dilation": int(d), "pad": int(pad), "taps": list(taps), "channels": chs, "biases": b})
     out = {"type": "minirocket", "n_features": sum(len(u["biases"]) for u in units), "units": units}
     if q:

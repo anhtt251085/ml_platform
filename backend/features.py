@@ -89,7 +89,7 @@ class _MRStream(ctypes.Structure):
                 ("max_reach", ctypes.c_int), ("units", ctypes.c_void_p), ("thresholds", ctypes.c_void_p),
                 ("qa", ctypes.c_void_p), ("qb", ctypes.c_void_p), ("chans", ctypes.c_void_p),
                 ("feat_a", ctypes.c_void_p), ("feat_b", ctypes.c_void_p), ("ring", ctypes.c_void_p),
-                ("counts", ctypes.c_void_p), ("k", ctypes.c_int)]
+                ("counts", ctypes.c_void_p), ("k", ctypes.c_int), ("sorted", ctypes.c_int)]
 
 
 class _Stream(ctypes.Structure):
@@ -102,6 +102,9 @@ class _Stream(ctypes.Structure):
 
 
 WORK = 2 * 1024 + 64
+# streaming MiniRocket state besides the ring and the counts: sai_minirocket_stream_t (16 words on a 32-bit MCU)
+# and the int8 output quantiser of the generated example (measured in its .bss)
+MR_STREAM_STATE_BYTES = 64 + 8
 KERNEL_TYPES = ("rocket", "minirocket")
 
 
@@ -362,7 +365,7 @@ def resources(fe: dict, channels: int) -> dict:
     work = 4 * work_floats(fe)
     if fe.get("params") and is_stream_minirocket(fe):    # ring of the receptive field + one count per feature
         raw = 2 * C * ring_len(fe)
-        work = 2 * n_feat
+        work = 2 * n_feat + MR_STREAM_STATE_BYTES
     table = 8 * C if (i16 or (fe.get("norm") and fe["type"] in KERNEL_TYPES)) else 0      # per-channel affine
     ops = 0
     if fe["type"] == "logband_stft":
@@ -377,7 +380,12 @@ def resources(fe: dict, channels: int) -> dict:
     elif fe["type"] == "minirocket":
         rows, bs, ch = minirocket_tables(fe)
         table += 14 * len(rows) + 12 * len(bs) + len(ch)          # + the per-feature scaler (always shipped)
-        ops = sum(r[3] * T + max(0, T + 2 * r[1] - 8 * r[0]) * (11 + r[6]) for r in rows)
+        if is_stream_minirocket(fe) and all(bs[r[5]:r[5] + r[6]] == sorted(bs[r[5]:r[5] + r[6]]) for r in rows):
+            # sorted thresholds: one binary search per kernel output instead of one compare per feature
+            per = lambda r: 11 + 2 * max(1, math.ceil(math.log2(r[6] + 1)))   # noqa: E731
+        else:
+            per = lambda r: 11 + r[6]                                          # noqa: E731
+        ops = sum(r[3] * T + max(0, T + 2 * r[1] - 8 * r[0]) * per(r) for r in rows)
     elif fe["type"] == "band_energy":
         nf = int(fe["n_fft"])
         ops = C * (5 * nf * int(math.log2(nf)) + 2 * nf)

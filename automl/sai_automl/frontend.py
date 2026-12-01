@@ -74,7 +74,7 @@ def cost(fe: dict) -> dict:
             reach = (T - 1) / 8 if not md else min((T - 1) / 8, md)
             dmax = max(1, int(np.floor(2.0 ** np.log2(max(1.0, reach)) + 1e-9)))
         raw = 2 * C * (8 * dmax + 1)
-        work = n_feat // 2                          # 2 bytes per feature, counted in floats below
+        work = (2 * n_feat + 72 + 3) // 4           # 2 bytes per feature + the stream state, in floats below
     return {"type": fe["type"], "input": "int16" if i16 else "float32", "raw_bytes": raw, "work_bytes": 4 * work,
             "feature_bytes": feat, "input_bytes": n_feat, "ram_bytes": raw + 4 * work + feat + n_feat,
             "table_bytes": table, "code_bytes": None, "flash_bytes": table, "ops": int(ops),
