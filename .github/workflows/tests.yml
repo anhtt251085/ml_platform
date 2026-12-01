@@ -102,6 +102,8 @@ jobs:
           SAI_TEST_PG_URL: postgresql://sai:sai-ci@127.0.0.1:5432/postgres
         run: |
           export SAI_PLATFORM_DATA="$RUNNER_TEMP/saiplat"
+          # a PostgreSQL install is multi-machine mode: every machine shares one connector-secret key (backend/config.py)
+          export SAI_PLATFORM_SECRET_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
           python -m pytest -q tests -rs
 
   toolchains:
