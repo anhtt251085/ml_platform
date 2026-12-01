@@ -123,7 +123,9 @@ sai_feat_status_t sai_logband_stft(const float *x, int n, int n_fft, int bands, 
 
 static void put(float v, float *out, int8_t *outq, const sai_feat_q8_t *q, int i) {
     if (outq) {
+        if (v != v) v = 0.0f;              /* NaN -> the zero point: a NaN survives the clamp and its int8 cast is UB */
         float r = v * q->a + q->b;
+        if (r != r) r = 0.0f;              /* NaN quantiser constants: same guard */
         r = r < -128.f ? -128.f : r > 127.f ? 127.f : r;
         outq[i] = (int8_t)(r >= 0 ? r + 0.5f : r - 0.5f);
     } else {
@@ -369,7 +371,8 @@ int sai_mfcc_frames(const sai_mfcc_cfg_t *c, int n) {
 sai_feat_status_t sai_mfcc(const float *audio, int n, const sai_mfcc_cfg_t *c, float *work, float *out) {
     if (!audio || !c || !work || !out || !is_pow2(c->n_fft) || c->n_fft > SAI_FEAT_MAX_FFT ||
         c->frame > c->n_fft || c->frame < 2 || c->n_mels < 1 || c->n_mels > SAI_FEAT_MAX_MELS ||
-        c->n_coef < 1 || c->n_coef > c->n_mels || c->sample_rate < 1 || !(c->f_hi > c->f_lo))
+        c->n_coef < 1 || c->n_coef > c->n_mels || c->sample_rate < 1 || !(c->f_hi > c->f_lo) ||
+        c->stride < 1 || !(c->f_lo >= 0.0f) || n < c->frame)
         return SAI_FEAT_BAD_ARG;
     float *re = work, *im = work + SAI_FEAT_MAX_FFT, *mel = work + 2 * SAI_FEAT_MAX_FFT;
     int frames = sai_mfcc_frames(c, n), bins = c->n_fft / 2;

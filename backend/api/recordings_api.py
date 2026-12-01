@@ -163,10 +163,19 @@ async def capture_push(rid: str, request: Request, x_capture_token: str = Header
         raise HTTPException(413, "at most 16 MB per request")
     try:
         arr = recordings.parse_push(body, request.headers.get("content-type", ""), len(r["channels"]))
-        n = recordings.push(r, arr)
+        seq = request.headers.get("x-capture-seq")
+        if seq is None:
+            n, dup = recordings.push(r, arr), False
+        else:                                # retried batch (same session + seq): dropped, not appended twice
+            try:
+                seq = int(seq)
+            except ValueError:
+                raise data.DataError("X-Capture-Seq must be an integer") from None
+            n, added = recordings.push_seq(r, arr, request.headers.get("x-capture-session", ""), seq)
+            dup = not added
     except data.DataError as e:
         _bad(e)
-    return {"received": int(len(arr)), "samples": n}
+    return {"received": 0 if dup else int(len(arr)), "samples": n, **({"duplicate": True} if dup else {})}
 
 
 class MarkIn(BaseModel):

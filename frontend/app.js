@@ -738,6 +738,7 @@ function datasetSummary(d) {
 /* ------------------------------------------------------------------------------------------------ job page */
 route(/^\/architectures$/, async (el) => {
   let kind = "", editing = null;
+  onLeave(() => { el.onclick = null; });          // #main is shared: the next page must not inherit this handler
   async function load() {
     const r = await api("/api/architectures");
     const list = r.architectures.filter((a) => !kind || a.inputs.includes(kind));
@@ -775,11 +776,15 @@ route(/^\/architectures$/, async (el) => {
     el.onclick = async (e) => {
       const t = e.target;
       if (t.dataset.k !== undefined && t.classList.contains("chip")) { kind = t.dataset.k; return load(); }
-      if (t.dataset.ver) { t.disabled = true; t.textContent = "Checking with SAI…"; const j = await api("/api/architectures/verify", { json: { ids: [t.dataset.ver] } });
+      // busy(): a failed request restores the button and shows a toast (no stuck "Checking…" button, no unhandled
+      // rejection); leaving the page ends the poll (api() throws Stale, which busy() swallows)
+      if (t.dataset.ver) return busy(t, "Checking with SAI…", async () => {
+        const j = await api("/api/architectures/verify", { json: { ids: [t.dataset.ver] } });
         for (;;) { const s = await api(`/api/jobs/${j.id}`); if (["succeeded", "failed", "cancelled"].includes(s.status)) { if (s.status !== "succeeded") toast(s.error || s.status); break; } await new Promise((res) => setTimeout(res, 1500)); }
-        return load(); }
+        await load();
+      });
       if (t.dataset.edit) return form(r.architectures.find((a) => a.id === t.dataset.edit));
-      if (t.dataset.del && confirm("Delete this architecture from the library?")) { await api(`/api/architectures/${t.dataset.del}`, { method: "DELETE" }); toast("Deleted"); load(); }
+      if (t.dataset.del && confirm("Delete this architecture from the library?")) return busy(t, "Deleting…", async () => { await api(`/api/architectures/${t.dataset.del}`, { method: "DELETE" }); toast("Deleted"); await load(); });
     };
   }
   load();
@@ -820,6 +825,7 @@ async function refreshPending() {
 
 route(/^\/packages$/, async (el) => {
   let status = "";
+  onLeave(() => { el.onclick = null; });          // #main is shared: the next page must not inherit this handler
   const ST = { not_requested: ["not requested", ""], pending: ["pending approval", "b-pend"], approved: ["approved", "b-ok"], rejected: ["rejected", "b-bad"], revoked: ["revoked", "b-bad"] };
   el.innerHTML = `<div class="page-h"><div><h1>Compiled packages</h1><p class="muted">Every compiled package the backend has produced (SAI-generated C sources, runtime, headers, manifest, memory certificate, signature) with its model and report. These files leave only with a manager's approval; every request, decision and download is audited.</p></div></div>
     <div class="kpis" id="pk"></div><div class="chips" id="pf" style="margin:14px 0">${[["", "All"], ["pending", "Pending"], ["approved", "Approved"], ["not_requested", "Not requested"], ["rejected", "Rejected"], ["revoked", "Revoked"]].map(([k, v]) => `<button class="chip ${k === status ? "on" : ""}" data-s="${k}">${v}</button>`).join("")}</div>

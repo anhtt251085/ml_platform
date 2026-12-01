@@ -13,21 +13,31 @@ token. Then, on the machine the sensor is attached to:
     my_logger | python tools/capture_client.py --server ... --id rec_ab12 --token cap_...
 
 Lines that are not numbers (boot messages, prompts) are skipped; lines with the wrong number of values are
-dropped by the server. Samples are sent in batches (--batch lines or every --interval seconds). Standard library
-only (pyserial for --serial)."""
+dropped by the server. Samples are sent in batches (--batch lines or every --interval seconds); each batch carries a
+sequence number, so a retried batch is never appended twice. Standard library only (pyserial for --serial)."""
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 
-def send(server: str, rid: str, token: str, lines: list[str]) -> int:
+SESSION = uuid.uuid4().hex                     # this client run; with the batch number it makes retries idempotent
+_seq = itertools.count()
+
+
+def send(server: str, rid: str, token: str, lines: list[str], seq: int | None = None) -> int:
+    """One batch. It carries (session, seq): when a request reached the server but its answer was lost, the retry is
+    recognised and dropped instead of appending the samples twice."""
+    seq = next(_seq) if seq is None else seq
     req = urllib.request.Request(f"{server.rstrip('/')}/api/capture/{rid}/push", data="\n".join(lines).encode(),
-                                 method="POST", headers={"X-Capture-Token": token, "Content-Type": "text/plain"})
+                                 method="POST", headers={"X-Capture-Token": token, "Content-Type": "text/plain",
+                                                         "X-Capture-Session": SESSION, "X-Capture-Seq": str(seq)})
     for attempt in range(5):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:

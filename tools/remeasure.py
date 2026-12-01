@@ -3,6 +3,10 @@
 
     SAI_REPO=... SAI_MD6605_GCC=... python tools/remeasure.py --out docs/REMEASURE.md [--only spectrogram_int16]
 
+`--only` re-measures some scenarios and keeps the other rows of the previous run (`--no-merge` drops them). The
+platform runs on a scratch data directory with SQLite even when SAI_PLATFORM_DATA / SAI_PLATFORM_DB_URL are exported
+(`--use-platform-data` to use them).
+
 Each scenario is pinned (fixed configuration, fixed seed, the same demo data), so the numbers are reproducible:
 AutoML study (one pinned trial) -> freeze -> SAI project (train, compile, bit-exact evaluation, package) ->
 firmware on the emulated MCU over the whole test split -> a front-end board run (front end and model timed apart).
@@ -14,13 +18,15 @@ import argparse
 import json
 import os
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-os.environ.setdefault("SAI_PLATFORM_DATA", tempfile.mkdtemp(prefix="remeasure-"))
+sys.path.insert(0, str(ROOT / "tools"))
+import _toolenv  # noqa: E402
+
+_toolenv.isolate("remeasure-")              # scratch data + SQLite unless --use-platform-data
 os.environ.setdefault("SAI_PLATFORM_ADMIN_EMAIL", "admin@remeasure.local")
 os.environ.setdefault("SAI_PLATFORM_ADMIN_PASSWORD", "remeasure-pass-123")
 
@@ -177,7 +183,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", default=str(ROOT / "docs" / "REMEASURE.md"))
     ap.add_argument("--only", nargs="*", choices=list(SCENARIOS))
-    ap.add_argument("--merge", action="store_true", help="keep the other scenarios' rows from the previous run")
+    ap.add_argument("--merge", action="store_true", help=argparse.SUPPRESS)        # the default now; kept for scripts
+    ap.add_argument("--no-merge", action="store_true",
+                    help="with --only: write only these scenarios (default: keep the other rows of the previous run)")
+    ap.add_argument(_toolenv.USE_PLATFORM_DATA, action="store_true", help=_toolenv.HELP)
     a = ap.parse_args()
     from fastapi.testclient import TestClient
 
@@ -199,7 +208,7 @@ def main():
             row = {"scenario": name, "title": SCENARIOS[name]["title"], "target": SCENARIOS[name]["target"], **row}
             print(json.dumps(row, default=str)[:600], flush=True)
             rows.append(row)
-    if a.merge and Path(a.out).with_suffix(".json").exists():
+    if not a.no_merge and Path(a.out).with_suffix(".json").exists():
         old = {r["scenario"]: r for r in json.loads(Path(a.out).with_suffix(".json").read_text()) if r.get("scenario")}
         old.update({r["scenario"]: r for r in rows})
         rows = [old[k] for k in SCENARIOS if k in old]

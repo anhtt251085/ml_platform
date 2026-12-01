@@ -350,6 +350,26 @@ def push(rec: dict, arr: np.ndarray) -> int:
     return samples(rec)
 
 
+def push_seq(rec: dict, arr: np.ndarray, session: str, seq: int) -> tuple[int, bool]:
+    """Idempotent push for clients that retry (tools/capture_client.py): a batch whose (session, seq) was already
+    appended is dropped. Returns (samples, appended). The check and the append hold one file lock."""
+    import fcntl
+    if not (session and len(session) <= 64 and session.replace("-", "").isalnum()) or seq < 0:
+        raise data.DataError("X-Capture-Session must be 1-64 letters / digits and X-Capture-Seq >= 0")
+    seqf = _part(rec["id"]).with_suffix(".seq")
+    with open(_part(rec["id"]), "ab") as lockf:
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        try:
+            last = json.loads(seqf.read_text()) if seqf.exists() else {}
+            if seq <= last.get(session, -1):
+                return samples(rec), False
+            n = push(rec, arr)
+            seqf.write_text(json.dumps({**last, session: seq}))
+            return n, True
+        finally:
+            fcntl.flock(lockf, fcntl.LOCK_UN)
+
+
 def mark(rid: str, label: str | None) -> dict:
     """Live labelling: from now on the incoming samples are `label` (None = unlabelled). Closes the open span."""
     rec = get(rid)
@@ -374,6 +394,7 @@ def stop_capture(rid: str) -> dict:
     arr = np.array(signal(rec))
     np.save(_npy(rid), arr)
     _part(rid).unlink(missing_ok=True)
+    _part(rid).with_suffix(".seq").unlink(missing_ok=True)
     rec.pop("live", None)
     _save_meta(rid, rec, status="ready")
     with db.conn() as c:
