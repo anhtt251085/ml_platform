@@ -186,7 +186,8 @@ def test_vpc_worker_end_to_end_with_private_endpoint(client, monkeypatch, tmp_pa
             break
         time.sleep(0.1)
     try:
-        (tmp_path / "secrets.json").write_text(json.dumps({"plant MinIO": {"secret_key": "local-only"}}))
+        (tmp_path / "secrets.json").write_text(json.dumps({"plant MinIO": {    # pinned to its endpoint
+            "endpoint": f"http://127.0.0.1:{s3.server_port}", "bucket": "sensors", "secret_key": "local-only"}}))
         env = {**os.environ, "SAI_VPC_TOKEN": w["token"], "SAI_PLATFORM_DATA": str(tmp_path / "w")}
         import subprocess
         p = subprocess.run([sys.executable, str(ROOT / "tools" / "vpc_worker.py"), "--server", f"http://127.0.0.1:{port}",

@@ -30,7 +30,7 @@ def _secure(request: Request) -> bool:
 @app.post("/api/auth/login")
 def login(body: LoginIn, response: Response, request: Request):
     try:
-        token, u = auth.login(body.email, body.password)
+        token, u = auth.login(body.email, body.password, request.client.host if request.client else None)
     except PermissionError as e:
         auth.audit(None, "login_failed", body.email.lower())
         raise HTTPException(401, str(e)) from None
@@ -62,9 +62,9 @@ class PasswordIn(BaseModel):
 
 
 @app.post("/api/me/password")
-def change_password(body: PasswordIn, u: dict = Depends(auth.current)):
+def change_password(body: PasswordIn, request: Request, u: dict = Depends(auth.current)):
     try:
-        auth.verify_password(u["email"], body.old)
+        auth.verify_password(u["email"], body.old, request.client.host if request.client else None)
         if len(body.new) < 8:
             raise ValueError("password must have at least 8 characters")
     except (PermissionError, ValueError) as e:

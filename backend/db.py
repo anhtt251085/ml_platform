@@ -152,6 +152,14 @@ MIGRATIONS: list[str] = [
     """,
 ]
 
+# security / data review (2026-12-01): sign-in throttle shared by every process and machine (failures per account
+# and per client address), and the audit index the package history reads
+MIGRATIONS.append("""
+    CREATE TABLE login_failures (key TEXT, ts REAL);
+    CREATE INDEX login_failures_i ON login_failures(key, ts);
+    CREATE INDEX audit_target_i ON audit(target, ts);
+    """)
+
 
 def postgres() -> bool:
     return bool(config.DB_URL)

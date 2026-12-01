@@ -88,7 +88,8 @@ def whatif_grid(res: dict, tpl: dict) -> dict:
     sel, v = _selected(res)
     pre = res.get("preprocessing") or {}
     raw = pre.get("raw_shape") or v["spec"]["input"] and [v["spec"]["input"]["channels"], 1, v["spec"]["input"]["width"]]
-    W, C = int(raw[-1]), int(raw[0])
+    from .inference import raw_channels
+    W, C = int(raw[-1]), raw_channels(raw, pre.get("frontend"))
     if (pre.get("preprocess") or {}).get("channels"):
         C_used = len(pre["preprocess"]["channels"])
     else:
@@ -286,7 +287,7 @@ def check(job: dict, X: np.ndarray, source: str, channel_names: list[str] | None
            "input_psi": round(max(r["psi"] for r in rows), 4)}
     if ref.get("pred_mix"):
         m = _model(job["id"])
-        pr = m.predict_proba(X[:2000])
+        pr = m.predict_proba(X[:2000], features_ready=True)   # X is in the stored layout: front-end features
         k = len(ref["labels"])
         mix = (np.bincount(pr.argmax(1), minlength=k) + 0.5) / (len(pr) + 0.5 * k)
         out["predictions"] = {"labels": ref["labels"], "reference": ref["pred_mix"], "current": mix.round(4).tolist(),
@@ -310,7 +311,8 @@ def check(job: dict, X: np.ndarray, source: str, channel_names: list[str] | None
 def windows_from_recording(rec: dict, raw_shape: list, frontend: dict | None = None) -> np.ndarray:
     """Windows in the layout the training data was stored in (front-end features for MFCC / band-energy types)."""
     from . import features, recordings
-    C, T = int(raw_shape[0]), int(frontend["raw_length"]) if frontend else int(raw_shape[-1])
+    from .inference import raw_channels
+    C, T = raw_channels(raw_shape, frontend), int(frontend["raw_length"]) if frontend else int(raw_shape[-1])
     if len(rec["channels"]) != C:
         raise ValueError(f"the project reads {C} channels; the recording has {len(rec['channels'])}")
     sig = np.asarray(recordings.signal(rec), np.float32)

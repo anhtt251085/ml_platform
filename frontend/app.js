@@ -181,7 +181,7 @@ function projectsTable(rows) {
   ${rows.map((p) => `<tr><td><a href="#/job/${esc(p.job_id)}">${esc(p.name)}</a></td><td>${esc(p.template_id)}</td><td>${esc(GOAL_LABEL[p.config.goal] || p.config.goal)}</td>
     <td>${statusBadge(p.job_status, p.job_progress)}</td><td class="muted">${ago(p.created)}</td></tr>`).join("")}</tbody></table></div>`;
 }
-const GATED = ["package.zip", "model.onnx", "report.json"];
+const GATED = ["package.zip", "model.onnx"];      // report.json is free to view (approvals.GATED)
 const LAYER_PARAMS = { conv: ["out", "k", "stride", "dilation", "relu"], dwconv: ["k", "stride", "dilation", "relu"], pwconv: ["out", "relu"], maxpool: ["k"], avgpool: ["k"], gap: [], fc: ["out", "relu"], residual: ["k"], dropout: ["p"],
   lstm: ["units", "bidirectional", "sequences"], gru: ["units", "bidirectional", "sequences"], rnn: ["units", "bidirectional", "sequences"], attention: ["heads"], layernorm: [] };
 const LAYER_DEF = { conv: { out: 16, k: 3, stride: 1, relu: true }, dwconv: { k: 3, stride: 1, relu: true }, pwconv: { out: 16, relu: true }, maxpool: { k: 2 }, avgpool: { k: 2 }, gap: {}, fc: { out: 16, relu: true }, residual: { k: 3 }, dropout: { p: 0.1 },
@@ -2111,7 +2111,7 @@ route(/^\/connectors$/, async (el) => {
           <div><b class="small">Selected:</b> <span id="csel" class="mono small">${store ? "click an object" : "the query"}</span></div>
           <button class="btn primary" id="cimp">Import</button><div id="cires" class="small"></div></div></div>`;
     let key = null;
-    $("#ctest").onclick = () => busy($("#ctest"), "Testing…", async () => { const t = await api(`/api/connectors/${cid}/test`, { method: "POST" }); $("#ctres").innerHTML = `<span class="badge ${t.ok ? "b-ok" : "b-bad"}">${t.ok ? "ok" : "failed"}</span> ${esc(t.detail)}`; });
+    $("#ctest").onclick = () => busy($("#ctest"), "Testing…", async () => { const t = await settle(await api(`/api/connectors/${cid}/test`, { method: "POST" }), "Test"); $("#ctres").innerHTML = `<span class="badge ${t.ok ? "b-ok" : "b-bad"}">${t.ok ? "ok" : "failed"}</span> ${esc(t.detail)}`; });
     $("#cdel").onclick = () => { if (!confirm(`Delete connection "${c.name}"?`)) return; busy($("#cdel"), "…", async () => { await api(`/api/connectors/${cid}`, { method: "DELETE" }); r.connections = r.connections.filter((x) => x.id !== cid); box.hidden = true; drawList(); }); };
     if (store) $("#cbr").onclick = () => busy($("#cbr"), "Listing…", async () => {
       const { items } = await settle(await api(`/api/connectors/${cid}/browse?prefix=${encodeURIComponent($("#cpre").value)}`), "Listing");
@@ -2123,7 +2123,7 @@ route(/^\/connectors$/, async (el) => {
       if (store && !key) return toast("Pick an object first");
       const body = { as, template_id: $("#cimt").value, licence: $("#cil").value, name: $("#cin").value || null, ...(store ? { key } : { query: $("#cq").value }) };
       const out = await settle(await api(`/api/connectors/${cid}/import`, { json: body }), "Import");
-      $("#cires").innerHTML = out.dataset ? `<div class="callout ok">Dataset <a href="#/data/${esc(out.dataset.id)}">${esc(out.dataset.name)}</a>: ${fmt(out.dataset.n)} windows.</div>` : `<div class="callout ok">Recording <a href="#/recording/${esc(out.recording.id)}">${esc(out.recording.name)}</a> ready to label.</div>`;
+      $("#cires").innerHTML = out.job ? `<div class="callout ok">Large object: a worker is importing it (<a href="#/job/${esc(out.job.id)}">job ${esc(out.job.id)}</a>); the dataset appears under Data when it is done.</div>` : out.dataset ? `<div class="callout ok">Dataset <a href="#/data/${esc(out.dataset.id)}">${esc(out.dataset.name)}</a>: ${fmt(out.dataset.n)} windows.</div>` : `<div class="callout ok">Recording <a href="#/recording/${esc(out.recording.id)}">${esc(out.recording.name)}</a> ready to label.</div>`;
     });
   };
   drawList(); drawForm();
@@ -2213,7 +2213,7 @@ route(/^\/admin$/, async (el) => {
         <div class="row" style="margin-top:12px"><input id="wn" placeholder="e.g. Plant 3 data gateway"><button class="btn primary" id="wc">Create worker token</button></div><div id="wtok"></div></div>`;
       $$("[data-wd]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Disable this worker? Its token stops working.")) return; await api(`/api/admin/vpc-workers/${b.dataset.wd}/disable`, { method: "POST" }); draw(); }));
       $("#wc").onclick = () => busy($("#wc"), "Creating…", async () => { const w = await api("/api/admin/vpc-workers", { json: { name: $("#wn").value } }); $("#wtok").innerHTML = `<div class="callout ok" style="margin-top:10px">Token for <b>${esc(w.name)}</b> (copy now, it will not be shown again):<div class="log" style="margin-top:6px">export SAI_VPC_TOKEN=${esc(w.token)}
-python tools/vpc_worker.py --server ${esc(location.origin)} --secrets vpc-secrets.json</div><p class="small muted">vpc-secrets.json maps each connection name to its secrets, e.g. {"plant MinIO": {"secret_key": "…"}}.</p></div>`; });
+python tools/vpc_worker.py --server ${esc(location.origin)} --secrets vpc-secrets.json</div><p class="small muted">vpc-secrets.json maps each connection name to its secrets, pinned to the endpoint they belong to, e.g. {"plant MinIO": {"endpoint": "http://minio.plant:9000", "bucket": "sensors", "secret_key": "…"}} (S3: endpoint + bucket, Azure: account, InfluxDB: url, PostgreSQL: host + port).</p></div>`; });
     }
     if (tab === "opgaps") {
       const g = await api("/api/admin/operator-gaps");

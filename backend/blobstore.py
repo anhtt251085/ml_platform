@@ -20,7 +20,8 @@ from pathlib import Path
 
 from . import config
 
-SYNCED = ".synced"                       # marker: this local copy has every remote file of a finished job
+SYNCED = ".synced"                       # marker: this local copy has the remote files of a finished job up to a version
+VERSIONS = "_versions"                   # one small object per job folder, rewritten by every upload (sync_job)
 log = logging.getLogger(__name__)
 
 
@@ -71,23 +72,55 @@ def put_dir(local: Path) -> int:
     return n
 
 
+def _version_key(local: Path) -> str:
+    return _key(VERSIONS + "/" + _rel(local))
+
+
+def _remote_version(s3, local: Path) -> str | None:
+    """The folder's version token (None: never written by sync_job, e.g. a dataset or an older platform)."""
+    try:
+        return s3.get_object(Bucket=_bucket(), Key=_version_key(local))["Body"].read().decode()
+    except Exception:                    # noqa: BLE001 - NoSuchKey
+        return None
+
+
 def ensure_dir(local: Path, marker: bool = False) -> int:
-    """Download the files of a data-directory folder that are missing locally. With marker, a finished folder is
-    fetched once (later calls only check the marker). Returns the number of files fetched."""
+    """Download the files of a data-directory folder that are missing (or changed) locally. With marker, a finished
+    folder is fetched once per version: later calls read one small version object and compare it with the local
+    marker, so files written to a finished job afterwards (a forecaster package) still reach every machine.
+    Returns the number of files fetched."""
+    import json
     local = Path(local)
-    if not enabled() or (marker and (local / SYNCED).exists()):
+    if not enabled():
         return 0
     s3, n = _client(), 0
+    mk = local / SYNCED
+    seen: dict = {}
+    version = None
+    if marker:
+        version = _remote_version(s3, local)
+        if mk.exists():
+            try:
+                seen = json.loads(mk.read_text() or "{}")
+            except ValueError:
+                seen = {}
+            if version is None or seen.get("version") == version:
+                return 0
+    etags = dict(seen.get("etags") or {})
     prefix = _key(_rel(local)) + "/"
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=_bucket(), Prefix=prefix):
         for o in page.get("Contents", []):
-            dest = local / o["Key"][len(prefix):]
-            if not dest.exists():
+            rel = o["Key"][len(prefix):]
+            dest = local / rel
+            etag = o.get("ETag")
+            stale = dest.exists() and rel in etags and etags[rel] != etag
+            if not dest.exists() or stale:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 s3.download_file(_bucket(), o["Key"], str(dest))
                 n += 1
+            etags[rel] = etag
     if marker and local.is_dir():
-        (local / SYNCED).write_text("")
+        mk.write_text(json.dumps({"version": version, "etags": etags}))
     return n
 
 
@@ -102,6 +135,10 @@ def delete_dir(local: Path) -> int:
         if keys:
             s3.delete_objects(Bucket=_bucket(), Delete={"Objects": keys})
             n += len(keys)
+    try:
+        s3.delete_object(Bucket=_bucket(), Key=_version_key(Path(local)))
+    except Exception:                    # noqa: BLE001 - none written
+        pass
     return n
 
 
@@ -114,9 +151,15 @@ def sync_job(jid: str) -> int:
     if not enabled():
         return 0
     try:
-        n = sum(put_dir(d) for d in job_dirs(jid))
+        import uuid
+        n = 0
+        s3 = _client()
         for d in job_dirs(jid):
-            (d / SYNCED).unlink(missing_ok=True)       # other machines re-check what changed
+            k = put_dir(d)
+            n += k
+            if k:                                      # a new version: other machines re-check what changed
+                s3.put_object(Bucket=_bucket(), Key=_version_key(d), Body=uuid.uuid4().hex.encode())
+            (d / SYNCED).unlink(missing_ok=True)
         return n
     except Exception as e:                             # noqa: BLE001 - storage outages are logged, retried next time
         log.warning("object storage: uploading job %s failed: %s", jid, e)

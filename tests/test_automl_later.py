@@ -234,7 +234,8 @@ def test_on_site_study_through_the_vpc_worker(tmp_path, monkeypatch):
                 break
             time.sleep(0.1)
         try:
-            (tmp_path / "sec.json").write_text(json.dumps({"plant store": {"secret_key": "s"}}))
+            (tmp_path / "sec.json").write_text(json.dumps({"plant store": {           # pinned to its endpoint
+                "endpoint": f"http://127.0.0.1:{store.server_port}", "bucket": "b", "secret_key": "s"}}))
             env = {**os.environ, "SAI_VPC_TOKEN": w["token"], "SAI_PLATFORM_DATA": str(tmp_path / "w")}
             p = subprocess.run([sys.executable, str(ROOT / "tools" / "vpc_worker.py"), "--server",
                                 f"http://127.0.0.1:{port}", "--secrets", str(tmp_path / "sec.json"), "--once"],

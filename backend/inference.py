@@ -17,6 +17,14 @@ import numpy as np
 from . import config, features, preprocess, qexport
 
 
+def raw_channels(raw_shape, frontend: dict | None) -> int:
+    """Sensor channels a project reads. With a front end, `raw_shape` is the stored *feature* shape (MFCC and the
+    ROCKET kinds put every channel into one feature plane), so the front end's own channel count wins."""
+    if frontend and frontend.get("channels"):
+        return int(frontend["channels"])
+    return int(raw_shape[0])
+
+
 class ProjectModel:
     def __init__(self, job_id: str):
         d = config.DATA_DIR / "jobs" / job_id
@@ -31,7 +39,7 @@ class ProjectModel:
         self.labels = list(self.pre.get("labels") or [])
         fe = self.pre.get("frontend")
         shape = self.pre["raw_shape"]
-        self.raw_channels = int(shape[0])
+        self.raw_channels = raw_channels(shape, fe)
         self.raw_window = int(fe["raw_length"]) if fe else int(shape[-1])
 
     def quantized(self, X: np.ndarray, features_ready: bool = False) -> np.ndarray:

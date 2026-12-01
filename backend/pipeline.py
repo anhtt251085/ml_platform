@@ -1028,6 +1028,10 @@ def run_ingest(ctx: Ctx, p: dict):
                                  mapping=p.get("mapping"), licence=p.get("licence") or "unknown")
     finally:
         path.unlink(missing_ok=True)
+    if p.get("source"):                       # a large object imported from a connection or a URL
+        meta["source"] = p["source"]
+    if p.get("name"):
+        meta["name"] = str(p["name"])[:120]
     ctx.log(f"{meta['n']:,} windows, input {meta['shape']}, {len(meta.get('warnings', []))} warning(s)")
     ctx.stage("ingest", "done")
     ctx.stage("store")

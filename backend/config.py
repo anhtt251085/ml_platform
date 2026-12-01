@@ -46,6 +46,12 @@ BRAND_NAME = os.environ.get("SAI_PLATFORM_BRAND", "SAI Platform")         # whit
 SIGNING_KEY = os.environ.get("SAI_PLATFORM_SIGNING_KEY", "")                # Ed25519 PEM; generated when unset
 
 
+def multi_machine() -> bool:
+    """Several API / worker machines (a shared database or object storage): keys generated per machine would differ,
+    so the connector secret key and the package signing key must come from the environment."""
+    return bool(os.environ.get("SAI_PLATFORM_DB_URL", "").strip() or os.environ.get("SAI_PLATFORM_S3_BUCKET"))
+
+
 def _git_sha() -> str:
     try:
         return subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True,

@@ -7,7 +7,7 @@ import uuid
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from .. import archspec, auth, baselines, boards, data, db, devboard, insight, mlperf, pipeline, sai_engine, store
-from ..web import _bad, _busy, _job, app
+from ..web import _bad, _busy, _job, _strip_paths, app
 from .datasets import _ds, _tpl
 from .recordings_api import _rec
 
@@ -16,7 +16,7 @@ from .recordings_api import _rec
 
 @app.get("/api/jobs")
 def job_list(kind: str | None = None, u: dict = Depends(auth.current)):
-    return pipeline.list_jobs(kind, org_id=auth.scope(u))
+    return [_strip_paths(j) for j in pipeline.list_jobs(kind, org_id=auth.scope(u))]
 
 
 def _done_project(jid: str, u: dict) -> dict:

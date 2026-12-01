@@ -7,7 +7,10 @@ Also: connectors.py (S3 / Azure / InfluxDB / PostgreSQL), recordings.py (labelli
 CSV (time series): one row per sample. Columns are mapped explicitly (`mapping`: channels, label, segment, time)
 or guessed (numeric columns = channels, `label`, `segment`/`file`/`recording`, `time`). Windows of `window`
 samples every `hop` samples never cross a segment; a window's label is its majority label (classification) or
-mean (regression); its group is its segment, so train/val/test splits are by recording, never by window.
+mean (regression); its group is its segment, so train/val/test splits are by recording, never by window. Without a
+segment column the file is one recording: windows are grouped in contiguous blocks (block_groups), so overlapping
+windows never land on both sides of a split, and the dataset carries a warning. hop >= window/8, and the windows'
+total size is checked against MAX_VALUES before any is built.
 
 Templates with a `frontend` (MFCC, band energies) receive raw signals here and store the C front end's features.
 
@@ -86,7 +89,9 @@ def _save(X, y, labels, meta: dict, groups=None, template: dict | None = None) -
     d = config.DATA_DIR / "datasets" / did
     d.mkdir(parents=True)
     np.savez_compressed(d / "data.npz", X=X, y=y, labels=np.array(labels), groups=groups)
+    prior = list(meta.get("warnings") or [])        # the source's own warnings (describe() would replace them)
     meta = {**meta, "id": did, **describe(X, y, labels, meta.get("task", "classification"), groups)}
+    meta["warnings"] = prior + [w for w in meta.get("warnings", []) if w not in prior]
     meta["quality"] = quality(X, y, groups, meta.get("task", "classification"), meta.pop("_raw_stats", None))
     meta["warnings"] = meta.get("warnings", []) + meta["quality"]["warnings"]
     (d / "meta.json").write_text(json.dumps(meta, indent=1))
@@ -198,20 +203,57 @@ def from_synthetic(template: dict, n_per_class: int = 300, seed: int = 7) -> dic
                                 "licence": "synthetic"}, groups, template)
 
 
-def _windows(arr, lab, seg, window, hop, regression):
-    Xs, ys, gs = [], [], []
+def min_hop(window: int) -> int:
+    """The smallest hop accepted: windows overlap at most 7/8 (bounds the number of windows a file can make)."""
+    return max(1, int(window) // 8)
+
+
+def _bounds(seg) -> list[tuple[int, int]]:
     bounds, start = [], 0
     for i in range(1, len(seg) + 1):
         if i == len(seg) or seg[i] != seg[start]:
             bounds.append((start, i))
             start = i
+    return bounds
+
+
+def _check_windowing(bounds, channels: int, window: int, hop: int):
+    """Before any window is built: hop lower bound and the decoded size (windows x channels x window values)."""
+    if window < 1:
+        raise DataError("window must be at least 1 sample")
+    if hop < min_hop(window):
+        raise DataError(f"hop must be at least {min_hop(window)} samples for windows of {window} (at most 7/8 overlap)")
+    n = sum(max(0, (b - a - window) // hop + 1) for a, b in bounds)
+    if n * channels * window > MAX_VALUES:
+        raise DataError(f"{n:,} windows x {channels} channels x {window} samples is more than {MAX_VALUES:,} values: "
+                        "use a larger hop, a shorter window or fewer channels")
+
+
+def _windows(arr, lab, seg, window, hop, regression):
+    """Windows of `window` samples every `hop` samples, never crossing a segment. Returns the windows, their labels,
+    their segment and their start sample."""
+    Xs, ys, gs, starts = [], [], [], []
+    bounds = _bounds(seg)
+    _check_windowing(bounds, arr.shape[1] if arr.ndim > 1 else 1, window, hop)
     for a, b in bounds:
         for s in range(a, b - window + 1, hop):
             Xs.append(arr[s:s + window].T)
             w = lab[s:s + window]
             ys.append(float(np.mean(np.asarray(w, dtype=float))) if regression else Counter(w).most_common(1)[0][0])
             gs.append(seg[a])
-    return Xs, ys, gs
+            starts.append(s)
+    return Xs, ys, gs, starts
+
+
+BLOCK_WINDOWS = 4          # a file without a segment column: one group per block of 4 windows' length of samples
+
+
+def block_groups(starts, window: int, prefix: str = "block") -> np.ndarray:
+    """Groups for windows of one continuous signal: contiguous blocks of BLOCK_WINDOWS * window samples (block >=
+    window), so windows that overlap share a group (except the few that straddle a block edge) and train / test
+    splits by group never put the same samples on both sides."""
+    block = BLOCK_WINDOWS * int(window)
+    return np.asarray([f"{prefix}{int(s) // block}" for s in starts])
 
 
 def csv_preview(raw: bytes, rows: int = 12) -> dict:
@@ -283,7 +325,7 @@ def from_csv_bytes(raw: bytes, template: dict, name: str, window: int | None = N
             raise DataError("regression labels must be numeric") from None
     if not np.isfinite(data).all():
         raise DataError("some channel values are NaN or infinite: clean the recording")
-    Xs, ys, gs = _windows(data, labs, segs, window, hop, regression)
+    Xs, ys, gs, starts = _windows(data, labs, segs, window, hop, regression)
     if len(Xs) < 10:
         raise DataError(f"only {len(Xs)} windows of {window} samples; provide longer recordings or a shorter window")
     raw_stats = None
@@ -302,10 +344,17 @@ def from_csv_bytes(raw: bytes, template: dict, name: str, window: int | None = N
     expected = (template.get("input") or {}).get("channels")
     warn = [f"{len(m['channels'])} channel columns mapped, the model type was designed for {expected}"] \
         if expected and not fe and len(m["channels"]) != expected else []
+    if si is not None:
+        groups = np.array(gs)
+    else:                  # one continuous recording: overlapping windows must not land in both train and test
+        groups = block_groups(starts, window)
+        warn.append(f"no segment column: the file is treated as one recording and split in contiguous blocks of "
+                    f"{BLOCK_WINDOWS * window} samples (overlapping windows stay together); map a segment / recording "
+                    "column if it holds several recordings")
     meta = {"source": "csv", "name": name, "template": template["id"], "task": task, "warnings": warn,
             "channel_names": list(m["channels"]), "window": window, "hop": hop, "mapping": m,
             "licence": licence, "_raw_stats": raw_stats}
-    return _save(X, y, labels, meta, np.array(gs) if si is not None else None, template)
+    return _save(X, y, labels, meta, groups, template)
 
 
 def _npz_guard(raw: bytes):
@@ -315,10 +364,10 @@ def _npz_guard(raw: bytes):
         zf = zipfile.ZipFile(io.BytesIO(raw))
     except zipfile.BadZipFile:
         raise DataError("not a readable .npz") from None
-    total = 0
+    total, values = 0, 0
     for info in zf.infolist():
         total += info.file_size
-        if total > MAX_VALUES * 8:
+        if total > MAX_VALUES * 4 + 4096 * len(zf.infolist()):   # decoded bytes: the float32 budget (+ headers)
             raise DataError("the arrays in this .npz are too large to import here (ask for a worker import)")
         if info.filename.endswith(".npy"):
             with zf.open(info) as f:
@@ -330,6 +379,9 @@ def _npz_guard(raw: bytes):
                     raise DataError(f"{info.filename}: {e}") from None
             if int(np.prod(shape, dtype=np.int64)) > MAX_VALUES:
                 raise DataError(f"{info.filename} has {int(np.prod(shape, dtype=np.int64)):,} values: too large")
+            values += int(np.prod(shape, dtype=np.int64))
+            if values > MAX_VALUES:
+                raise DataError(f"the arrays hold more than {MAX_VALUES:,} values: too large to import here")
 
 
 def from_npz_bytes(raw: bytes, template: dict, name: str, licence: str | None = None) -> dict:
@@ -395,6 +447,10 @@ def from_wav_zip(raw: bytes, template: dict, name: str, licence: str | None = No
     except zipfile.BadZipFile:
         raise DataError("not a readable .zip") from None
     L = int(fe["raw_length"])
+    n_wav = sum(1 for i in zf.infolist() if not i.is_dir() and i.filename.lower().endswith(".wav"))
+    if n_wav * L > MAX_VALUES:                        # every clip becomes L float32 samples
+        raise DataError(f"{n_wav:,} WAV files x {L} samples is more than {MAX_VALUES:,} values: too large to import "
+                        "here (split the archive)")
     Xs, labs, gs, rates = [], [], [], set()
     for info in zf.infolist():
         if info.is_dir() or not info.filename.lower().endswith(".wav") or "/" not in info.filename.strip("/"):
@@ -443,9 +499,10 @@ def ingest_bytes(raw: bytes, filename: str, template: dict, **kw) -> dict:
     raise DataError("supported files: .csv (time series), .npz (arrays), .zip (label folders of WAV files)")
 
 
-def safe_fetch(url: str, limit: int) -> bytes:
+def safe_fetch(url: str, limit: int, dest: Path | None = None):
     """HTTPS GET that cannot reach internal services: the host must resolve only to public addresses, the
-    connection goes to the address that was checked (no DNS rebinding), redirects are refused."""
+    connection goes to the address that was checked (no DNS rebinding), redirects are refused. The body is
+    streamed to `dest` (a file, constant memory; returns dest) or, without it, returned as bytes."""
     import http.client
     import ipaddress
     import socket
@@ -483,20 +540,56 @@ def safe_fetch(url: str, limit: int) -> bytes:
             raise DataError("the URL redirects; give the final https:// address of the file")
         if resp.status != 200:
             raise DataError(f"download failed: HTTP {resp.status}")
-        raw = resp.read(limit + 1)
+        if dest is None:
+            raw = resp.read(limit + 1)
+            total = len(raw)
+        else:
+            total = 0
+            with open(dest, "wb") as f:
+                while total <= limit:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    f.write(chunk)
     except (OSError, http.client.HTTPException) as e:
+        if dest is not None:
+            Path(dest).unlink(missing_ok=True)
         raise DataError(f"download failed: {type(e).__name__}") from None
+    except DataError:
+        if dest is not None:
+            Path(dest).unlink(missing_ok=True)
+        raise
     finally:
         conn.close()
-    if len(raw) > limit:
+    if total > limit:
+        if dest is not None:
+            Path(dest).unlink(missing_ok=True)
         raise DataError("file too large")
-    return raw
+    return raw if dest is None else dest
+
+
+def url_name(url: str) -> str:
+    return url.rstrip("/").rsplit("/", 1)[-1].split("?")[0] or "download.csv"
+
+
+def stage_url(url: str) -> Path:
+    """Download a URL into uploads/ (streamed: constant memory). The caller ingests it inline when small, else
+    hands it to an `ingest` job, and removes it."""
+    dst = config.DATA_DIR / "uploads" / f"ingest_{uuid.uuid4().hex}"
+    return safe_fetch(url, config.MAX_UPLOAD_BYTES, dst)
 
 
 def ingest_url(url: str, template: dict, **kw) -> dict:
-    raw = safe_fetch(url, config.MAX_UPLOAD_BYTES)
-    name = url.rstrip("/").rsplit("/", 1)[-1].split("?")[0] or "download.csv"
-    return ingest_bytes(raw, name, template, **kw)
+    """Small files only (up to config.INLINE_INGEST_BYTES); larger ones go through stage_url + an ingest job."""
+    staged = stage_url(url)
+    try:
+        if staged.stat().st_size > config.INLINE_INGEST_BYTES:
+            raise DataError("file too large to parse inline; it is imported by a worker job")
+        raw = staged.read_bytes()
+    finally:
+        staged.unlink(missing_ok=True)
+    return ingest_bytes(raw, url_name(url), template, **kw)
 
 
 # ---- time series for forecasting -------------------------------------------------------------------------------
@@ -539,12 +632,13 @@ def save_series(series: np.ndarray, t: np.ndarray, y: np.ndarray, meta: dict, la
     series, t, y = series[order], t[order], y[order]
     if label is not None:
         label = (np.asarray(label, np.float64) > 0).astype(np.int8)[order]
-    ids, counts = np.unique(series, return_counts=True)
-    dup = sum(int((np.diff(t[series == s]) == 0).any()) for s in ids)
-    if dup:
-        raise DataError(f"{dup} series have repeated time stamps: one value per (series, time)")
+    ids, first, counts = np.unique(series, return_index=True, return_counts=True)
     if counts.min() < 8:
         raise DataError(f"series {ids[counts.argmin()]!r} has only {counts.min()} points: at least 8 per series")
+    same = (series[1:] == series[:-1]) & (t[1:] == t[:-1])       # sorted by (series, time): one vectorised pass
+    dup = int(len(np.unique(series[1:][same]))) if same.any() else 0
+    if dup:
+        raise DataError(f"{dup} series have repeated time stamps: one value per (series, time)")
     lic = meta.get("licence") or ("synthetic" if meta.get("synthetic") else "unknown")
     if lic not in LICENCES:
         raise DataError(f"licence must be one of {', '.join(LICENCES)}")
@@ -553,7 +647,7 @@ def save_series(series: np.ndarray, t: np.ndarray, y: np.ndarray, meta: dict, la
     d.mkdir(parents=True)
     np.savez_compressed(d / "series.npz", series=series, t=t, y=y,
                         **({"label": label} if label is not None else {}))
-    steps = [float(np.median(np.diff(t[series == s]))) for s in ids[:50]]
+    steps = [float(np.median(np.diff(t[a:a + n]))) for a, n in zip(first[:50], counts[:50])]
     meta = {**meta, "id": did, "kind": "series", "task": "forecasting", "licence": lic,
             "commercial_use": LICENCES[lic]["commercial"], "n": int(len(y)), "n_series": int(len(ids)),
             "min_length": int(counts.min()), "max_length": int(counts.max()), "median_step": float(np.median(steps)),
@@ -625,7 +719,11 @@ def from_series_csv(raw: bytes, name: str, licence: str = "unknown", series_col:
 def series_demo(n_series: int = 12, length: int = 144, season: int = 12, seed: int = 7,
                 anomalies: bool = True) -> dict:
     """Synthetic monthly-like series: level, trend, season and noise differing per series (some with no season).
-    anomalies: one labelled spike in the last 12 samples of every other series (to try the alarms)."""
+    anomalies: one labelled spike in the last 12 samples of every other series (to try the alarms).
+    Sizes are clamped before anything is generated: series x length <= MAX_SERIES_POINTS, season >= 1."""
+    n_series = max(1, min(int(n_series), 1000))
+    length = max(16, min(int(length), MAX_SERIES_POINTS // n_series))
+    season = max(1, min(int(season), length))
     rng = np.random.default_rng(seed)
     s, t, y, lab = [], [], [], []
     for k in range(n_series):

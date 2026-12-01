@@ -23,13 +23,17 @@ from . import config, db
 PLANS = {
     "free": {"label": "Free", "summary": "Explore the pool, fit-check models, see SAI's plans and estimates.",
              "projects_per_month": 3, "packages": False, "farm": "none", "farm_runs_per_month": 0,
-             "explorer": True, "priority": 0, "support": "community"},
+             "explorer": True, "priority": 0, "support": "community",
+             "automl_per_month": 3, "automl_max_trials": 20, "automl_max_minutes": 15, "automl_max_seeds": 1},
     "standard": {"label": "Standard", "summary": "Train and download verified packages; emulated board farm.",
                  "projects_per_month": 50, "packages": True, "farm": "emulated", "farm_runs_per_month": 200,
-                 "explorer": True, "priority": 0, "support": "email"},
+                 "explorer": True, "priority": 0, "support": "email",
+                 "automl_per_month": 30, "automl_max_trials": 200, "automl_max_minutes": 240, "automl_max_seeds": 3},
     "professional": {"label": "Professional", "summary": "Everything, physical boards with measured latency, "
                      "priority queue.", "projects_per_month": None, "packages": True, "farm": "all",
-                     "farm_runs_per_month": 2000, "explorer": True, "priority": 1, "support": "SLA"},
+                     "farm_runs_per_month": 2000, "explorer": True, "priority": 1, "support": "SLA",
+                     "automl_per_month": None, "automl_max_trials": None, "automl_max_minutes": None,
+                     "automl_max_seeds": None},
 }
 DEPLOYMENT_MODELS = ("none", "royalty", "buyout")
 
@@ -52,6 +56,36 @@ def counts(org_id: str) -> dict:
                              (org_id, since)).fetchone()[0]
         runs = c.execute("SELECT COUNT(*) FROM hil_runs WHERE org_id=? AND created>=?", (org_id, since)).fetchone()[0]
     return {"projects": projects, "farm_runs": runs, "since": since}
+
+
+def check_automl(u: dict) -> dict:
+    """AutoML studies per month of the plan (staff and unlimited plans pass). Returns the plan, whose
+    automl_max_trials / automl_max_minutes / automl_max_seeds bound each study (None: unbounded)."""
+    plan = plan_of(u)
+    if plan["automl_per_month"] is None or u.get("staff"):
+        return plan
+    with db.conn() as c:
+        n = c.execute("SELECT COUNT(*) FROM jobs WHERE org_id=? AND kind='automl' AND created>=?",
+                      (u["org_id"], _month_start())).fetchone()[0]
+    if n >= plan["automl_per_month"]:
+        raise HTTPException(402, f"the {plan['label']} plan includes {plan['automl_per_month']} AutoML studies per "
+                                 "month; ask your SAI contact to upgrade")
+    return plan
+
+
+def automl_bounds(u: dict, max_trials: int | None, max_minutes: float | None, seeds: list | None):
+    """One study's search budget clamped to the plan (unset values become the plan's bound)."""
+    plan = plan_of(u)
+    if u.get("staff"):
+        return max_trials, max_minutes, seeds
+    cap_t, cap_m, cap_s = plan["automl_max_trials"], plan["automl_max_minutes"], plan["automl_max_seeds"]
+    if cap_t:
+        max_trials = min(int(max_trials or cap_t), cap_t)
+    if cap_m:
+        max_minutes = min(float(max_minutes or cap_m), float(cap_m))
+    if cap_s:
+        seeds = list(seeds or [17])[:cap_s]
+    return max_trials, max_minutes, seeds
 
 
 def check_project(u: dict):
@@ -127,6 +161,10 @@ def set_brand(org_id: str, brand: dict):
 def _key():
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    if not config.SIGNING_KEY and config.multi_machine():
+        raise RuntimeError("several machines share this platform (SAI_PLATFORM_DB_URL / SAI_PLATFORM_S3_BUCKET): set "
+                           "SAI_PLATFORM_SIGNING_KEY to the path of one Ed25519 PEM key mounted on every machine, "
+                           "or packages signed on one machine would not verify against another's public key")
     d = config.DATA_DIR / "signing"
     d.mkdir(parents=True, exist_ok=True)
     path = Path(config.SIGNING_KEY) if config.SIGNING_KEY else d / "platform_ed25519.pem"
