@@ -270,7 +270,7 @@ from fastapi.testclient import TestClient
 from backend.app import app
 from backend import commercial, config, connectors, db
 out = {}
-with TestClient(app) as c:
+with TestClient(app, raise_server_exceptions=False) as c:          # a 500 is a finding, not a crash
     r = c.post("/api/auth/login", json={"email": os.environ["SAI_PLATFORM_ADMIN_EMAIL"],
                                         "password": os.environ["SAI_PLATFORM_ADMIN_PASSWORD"]})
     out["login"] = r.status_code

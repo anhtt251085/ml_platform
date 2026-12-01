@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import os
 import subprocess
 import threading
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -102,9 +104,10 @@ class _Stream(ctypes.Structure):
 
 
 WORK = 2 * 1024 + 64
-# streaming MiniRocket state besides the ring and the counts: sai_minirocket_stream_t (16 words on a 32-bit MCU)
-# and the int8 output quantiser of the generated example (measured in its .bss)
-MR_STREAM_STATE_BYTES = 64 + 8
+# streaming MiniRocket state besides the ring and the counts: sai_minirocket_stream_t (17 words on a 32-bit MCU:
+# 6 ints, 9 pointers, k, sorted = 68 bytes, checked against sizeof by the tests) and the int8 output quantiser of
+# the generated example (measured in its .bss)
+MR_STREAM_STATE_BYTES = 68 + 8
 KERNEL_TYPES = ("rocket", "minirocket")
 
 
@@ -170,6 +173,8 @@ def q15_affine(fe: dict, channels: int) -> tuple[np.ndarray, np.ndarray]:
     round(normalised value * q) with the training normalisation and the int16 input scale folded in."""
     a, b = input_affine(fe, channels)
     q = float(fe["params"]["q"])
+    if not (np.isfinite(q) and q > 0):
+        raise ValueError(f"integer MiniRocket: the input quantiser q must be a positive finite number, got {q!r}")
     qa = np.round(a.astype(np.float64) * q * 32768).astype(np.int64)
     qb = np.round(b.astype(np.float64) * q * 32768 + 16384).astype(np.int64)
     if np.abs(qa).max() >= 2 ** 31 or np.abs(qb).max() >= 2 ** 31:
@@ -185,19 +190,30 @@ def input_affine(fe: dict, channels: int) -> tuple[np.ndarray, np.ndarray]:
     """Per-channel (a, b) with model value = input * a + b: the int16 scale and, for the kernel front ends, the
     normalisation the engine trained on (the spectrogram's normalisation follows the features instead)."""
     sc = float(fe.get("input_scale") or 1.0) if int16_input(fe) else 1.0
+    if not (np.isfinite(sc) and sc > 0):
+        raise ValueError(f"input_scale must be a positive finite number (sensor units per count), got {sc!r}")
     a, b = np.full(channels, sc, np.float32), np.zeros(channels, np.float32)
     nm = fe.get("norm")
     if nm and fe["type"] in KERNEL_TYPES:
         sd = np.asarray(nm["std"], np.float64)
         mu = np.asarray(nm["mean"], np.float64)
+        if not (np.all(np.isfinite(sd)) and np.all(np.isfinite(mu))):
+            raise ValueError("front-end normalisation has NaN or infinite mean / std (re-fit it on finite data)")
+        if np.any(sd <= 0):
+            raise ValueError(f"front-end normalisation std must be > 0 for every channel, got {sd.tolist()}")
         a = (sc / sd).astype(np.float32)
         b = (-mu / sd).astype(np.float32)
+        if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+            raise ValueError("front-end normalisation overflows float32 (std too small for the input scale)")
     return a, b
 
 
 def quantize_input(fe: dict, raw: np.ndarray) -> np.ndarray:
-    """Raw windows in sensor units -> the int16 counts the MCU would read (round, saturate)."""
-    return np.clip(np.round(np.asarray(raw, np.float64) / float(fe["input_scale"])), -32768, 32767).astype(np.int16)
+    """Raw windows in sensor units -> the int16 counts the MCU would read (round, saturate). Rounds half away from
+    zero like the generated C (sai_app_quantize_f: q >= 0 ? q + 0.5 : q - 0.5), not numpy's half-to-even; NaN -> 0."""
+    v = np.asarray(raw, np.float64) / float(fe["input_scale"])
+    r = np.where(v >= 0, np.floor(v + 0.5), np.ceil(v - 0.5))
+    return np.clip(np.nan_to_num(r, nan=0.0), -32768, 32767).astype(np.int16)
 
 
 def choose_input_scale(raw: np.ndarray, headroom: float = 1.25) -> float:
@@ -235,14 +251,15 @@ def lib():
             c, h = (SRC / "sai_features.c").read_bytes(), (SRC / "sai_features.h").read_bytes()
             tag = hashlib.sha256(c + h).hexdigest()[:12]
             so = config.DATA_DIR / f"libsai_features_{tag}.so"
-            if not so.exists():
-                tmp = so.with_suffix(".tmp.so")
+            if not so.exists():          # unique per process / thread: concurrent builds never share a file
+                tmp = so.with_name(f"{so.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.so")
                 proc = subprocess.run([config.HOST_CC, "-O2", "-std=c11", "-fPIC", "-shared", "-ffp-contract=off",
                                        "-I", str(SRC), str(SRC / "sai_features.c"), "-o", str(tmp), "-lm"],
                                       capture_output=True, text=True)
                 if proc.returncode:
+                    tmp.unlink(missing_ok=True)
                     raise RuntimeError("feature front end build failed: " + proc.stderr[-800:])
-                tmp.replace(so)
+                os.replace(tmp, so)       # atomic: a reader sees no library or the whole one
             L = ctypes.CDLL(str(so))
             fp = ctypes.POINTER(ctypes.c_float)
             L.sai_band_energy.argtypes = [fp, ctypes.c_int, ctypes.c_int, ctypes.c_int, fp, fp]
@@ -419,7 +436,9 @@ def resources(fe: dict, channels: int) -> dict:
     if fe["type"] == "logband_stft":
         nf = int(fe["n_fft"])
         frames = shape[2]
-        table += 4 * (shape[1] + 1)
+        # band edges (ints) + the FFT tables config_header emits: Hann window (n_fft floats), cos and sin twiddles
+        # (n_fft / 2 floats each) = 8 * n_fft bytes, and the sai_fft_tables_t pointing at them (3 pointers)
+        table += 4 * (shape[1] + 1) + 8 * nf + 12
         ops = C * frames * (5 * nf * int(math.log2(nf)) + 4 * nf)
     elif fe["type"] == "rocket":
         rows, w, ch = rocket_tables({**fe, "channels": C})

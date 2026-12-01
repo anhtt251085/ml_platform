@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import os
 import subprocess
 import threading
+import uuid
 
 import numpy as np
 
@@ -99,14 +101,15 @@ def lib():
         if _lib is None:
             c, h = (SRC / "sai_prep.c").read_bytes(), (SRC / "sai_prep.h").read_bytes()
             so = config.DATA_DIR / f"libsai_prep_{hashlib.sha256(c + h).hexdigest()[:12]}.so"
-            if not so.exists():
-                tmp = so.with_suffix(".tmp.so")
+            if not so.exists():          # unique per process / thread: concurrent builds never share a file
+                tmp = so.with_name(f"{so.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.so")
                 proc = subprocess.run([config.HOST_CC, "-O2", "-std=c11", "-fPIC", "-shared", "-ffp-contract=off",
                                        "-I", str(SRC), str(SRC / "sai_prep.c"), "-o", str(tmp)],
                                       capture_output=True, text=True)
                 if proc.returncode:
+                    tmp.unlink(missing_ok=True)
                     raise RuntimeError("preprocessing build failed: " + proc.stderr[-800:])
-                tmp.replace(so)
+                os.replace(tmp, so)       # atomic: a reader sees no library or the whole one
             L = ctypes.CDLL(str(so))
             fp, ip = ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int)
             L.sai_prep_window.argtypes = [fp, ctypes.c_int, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ctypes.c_int, fp]
@@ -139,7 +142,8 @@ def window_ops(X: np.ndarray, cfg: dict) -> np.ndarray:
 # ---- normalization ------------------------------------------------------------------------------------------------
 def fit_norm(X: np.ndarray, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
     """Per-channel offset and scale (float32) such that xn = (x - offset) / scale. A constant channel gets scale 1
-    (it carries no information; dividing by ~0 would explode it)."""
+    (it carries no information; dividing by ~0 would explode it). "Constant" is relative to the channel's magnitude:
+    a spread below 1e-6 of its mean absolute value (at least 1e-6) is float rounding noise, not signal."""
     C = X.shape[1]
     flat = np.moveaxis(X, 1, 0).reshape(C, -1).astype(np.float64)
     kind = cfg["normalization"]
@@ -153,7 +157,8 @@ def fit_norm(X: np.ndarray, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
         off, sc = q50, (q75 - q25) / 1.349
     else:
         off, sc = np.zeros(C), np.ones(C)
-    sc = np.where(np.abs(sc) < 1e-6, 1.0, sc)
+    floor = 1e-6 * np.maximum(1.0, np.abs(flat).mean(1)) if flat.shape[1] else np.full(C, 1e-6)
+    sc = np.where(~np.isfinite(sc) | (np.abs(sc) < floor), 1.0, sc)
     return off.astype(np.float32), sc.astype(np.float32)
 
 

@@ -238,19 +238,32 @@ def test_auth_roles_and_org_isolation():
 
 
 def test_queue_claim_is_exclusive_and_cancellable():
+    """No sleeps and no assumption about other queued jobs: the test's own jobs outrank everything (priority), the
+    workers are paused before they exist, and each claim is called once."""
     from backend import db, pipeline
     db.init()
     pipeline.pause_workers(True)
+    top = 10 ** 9                                          # above any other queued job's priority
+    a = b = None
     try:
-        time.sleep(1.2)                                    # let in-process workers notice the pause
-        a = pipeline.create("analyze", {"model_path": "/nonexistent.onnx"}, priority=5)["id"]
-        b = pipeline.create("analyze", {"model_path": "/nonexistent.onnx"}, priority=5)["id"]
+        a = pipeline.create("analyze", {"model_path": "/nonexistent.onnx"}, priority=top)["id"]
+        b = pipeline.create("analyze", {"model_path": "/nonexistent.onnx"}, priority=top)["id"]
         pipeline.cancel(b)
         assert pipeline.get(b)["status"] == "cancelled"
         first = pipeline.claim("w1", ["analyze"])
-        assert first["id"] == a and first["status"] == "running" and first["worker"] == "w1"
-        assert pipeline.claim("w2", ["analyze"]) is None or pipeline.claim("w2", ["analyze"])["id"] not in (a, b)
+        assert first is not None and first["id"] == a, first
+        assert first["status"] == "running" and first["worker"] == "w1"
+        second = pipeline.claim("w2", ["analyze"])
+        assert second is None or second["id"] not in (a, b)
+        if second is not None:                             # someone else's job: back to the queue untouched
+            with db.conn() as c:
+                c.execute("UPDATE jobs SET status='queued', worker=NULL, attempts=attempts-1 WHERE id=?",
+                          (second["id"],))
+        assert pipeline.get(a)["worker"] == "w1" and pipeline.get(b)["status"] == "cancelled"
     finally:
+        if a:
+            with db.conn() as c:                          # don't leave a fake running job for other tests
+                c.execute("UPDATE jobs SET status='cancelled', error='test' WHERE id=?", (a,))
         pipeline.pause_workers(False)
 
 
