@@ -290,7 +290,9 @@ def init():
         if _psycopg is None:
             raise RuntimeError("SAI_PLATFORM_DB_URL is set but psycopg is not installed (pip install psycopg[binary])")
         return _init_postgres()
-    with _lock:
+    # the journal-mode switch below takes a lock SQLite's busy timeout does not wait for: processes starting together
+    # (API + workers, several API processes) would see "database is locked", so they migrate one at a time
+    with _lock, exclusive("migrate"):
         c = sqlite3.connect(config.DB_PATH, timeout=60, isolation_level=None)
         try:
             c.execute("PRAGMA journal_mode=WAL")
