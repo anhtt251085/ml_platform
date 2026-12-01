@@ -12,7 +12,12 @@ Kinds
 
 Security
   * Secrets (keys, SAS tokens, passwords) are encrypted at rest with Fernet; the key is SAI_PLATFORM_SECRET_KEY or
-    a key file generated in the data directory (0600). They are never returned by the API: the UI sees "set".
+    a key file generated in the data directory (0600, created exclusively). With several machines (a database URL
+    or an object-storage bucket configured) SAI_PLATFORM_SECRET_KEY is required: per-machine key files would make
+    connections undecryptable elsewhere. They are never returned by the API: the UI sees "set".
+  * Stored secrets are bound to their endpoint: changing an endpoint field (URL, host, port, account, bucket,
+    database ...) drops them and they must be entered again, so a token is never sent to a new host. Editing or
+    deleting a connection needs an organisation admin (or the person who created it).
   * The platform only connects to public addresses (the address that was checked is the one connected to, no
     redirects), like URL import. Private endpoints (a MinIO in the customer's network, an internal database) need
     a single-customer install inside that network (SAI_PLATFORM_MODE=single) or SAI_PLATFORM_ALLOW_PRIVATE_CONNECTORS=1.
@@ -32,6 +37,7 @@ import re
 import socket
 import uuid
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from . import config, data, db
@@ -56,6 +62,11 @@ KINDS = {
 }
 MAX_LIST = 500
 MAX_ROWS = 2_000_000
+# fields that say where the secrets are sent: changing one drops the stored secrets (they must be entered again)
+ENDPOINT_FIELDS = {"s3": ("endpoint", "region", "bucket", "path_style"), "azure": ("account", "container"),
+                   "influxdb": ("url",), "postgres": ("host", "port", "database", "user", "sslmode")}
+# responses read into memory (listings, query results); objects to import are streamed to a file instead
+MEM_LIMIT = 256 * 1024 * 1024
 
 
 class ConnectorError(data.DataError):
@@ -67,11 +78,23 @@ def _fernet():
     from cryptography.fernet import Fernet
     key = os.environ.get("SAI_PLATFORM_SECRET_KEY", "").encode()
     if not key:
+        if config.multi_machine():
+            raise ConnectorError("several machines share this platform (SAI_PLATFORM_DB_URL / SAI_PLATFORM_S3_BUCKET): "
+                                 "set SAI_PLATFORM_SECRET_KEY (a Fernet key) on every machine to use data connections")
         f = config.DATA_DIR / "secret.key"
         if not f.exists():
-            f.write_bytes(Fernet.generate_key())
-            os.chmod(f, 0o600)
-        key = f.read_bytes().strip()
+            try:            # O_EXCL: two processes starting together keep one key; 0600 from the first byte
+                fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(Fernet.generate_key())
+            except FileExistsError:
+                pass
+        import time
+        for _ in range(100):                 # another process may be writing it right now
+            key = f.read_bytes().strip()
+            if len(key) == 44:
+                break
+            time.sleep(0.02)
     return Fernet(key)
 
 
@@ -110,6 +133,10 @@ def _clean(kind: str, cfg: dict, secrets_in: dict | None, old_secret: dict | Non
         sec = {}             # the customer-VPC worker holds the credentials; the platform never sees them
     if kind == "s3" and not out["bucket"]:
         raise ConnectorError("bucket is required")
+    if kind == "s3" and not re.fullmatch(r"[A-Za-z0-9._-]{1,255}", out["bucket"]):
+        raise ConnectorError("bucket: letters, digits, '.', '-' and '_' only")     # it becomes part of the host name
+    if kind == "s3" and not re.fullmatch(r"[A-Za-z0-9-]{0,40}", out["region"]):
+        raise ConnectorError("region: letters, digits and '-' only")
     if kind == "azure" and not (re.fullmatch(r"[a-z0-9]{3,24}", out["account"]) and out["container"]):
         raise ConnectorError("give the storage account (3-24 lowercase letters/digits) and the container")
     if kind == "influxdb" and not ((out["url"].startswith("https://") or cfg.get("via_worker")) and out["org"]):
@@ -121,7 +148,10 @@ def _clean(kind: str, cfg: dict, secrets_in: dict | None, old_secret: dict | Non
 
 def _public(r) -> dict:
     r = db.row(r)
-    sec = _dec(r.pop("secret"))
+    try:
+        sec = _dec(r.pop("secret"))
+    except ConnectorError as e:              # no shared key on a multi-machine install: say so, keep the list usable
+        sec, r["secrets_error"] = {}, str(e)
     r["config"] = db.uj(r["config"], {})
     r["secrets_set"] = sorted(k for k, v in sec.items() if v)
     return r
@@ -137,10 +167,24 @@ def create(org_id: str, user_id: str, kind: str, name: str, cfg: dict, secrets_i
     return get(cid)
 
 
+def endpoint_changed(kind: str, old_cfg: dict, new_cfg: dict) -> list[str]:
+    """The endpoint-identifying fields that differ (where the stored secrets would be sent)."""
+    return [k for k in ENDPOINT_FIELDS.get(kind, ()) if old_cfg.get(k) != new_cfg.get(k)]
+
+
 def update(cid: str, name: str | None, cfg: dict, secrets_in: dict) -> dict:
     with db.conn() as c:
-        r = c.execute("SELECT kind, secret, name FROM connections WHERE id=?", (cid,)).fetchone()
-    cfg, sec = _clean(r[0], cfg, secrets_in, _dec(r[1]))
+        r = c.execute("SELECT kind, secret, name, config FROM connections WHERE id=?", (cid,)).fetchone()
+    old_sec = _dec(r[1])
+    new_cfg, _ = _clean(r[0], cfg, {})
+    changed = endpoint_changed(r[0], db.uj(r[3], {}), new_cfg)
+    if changed:                # never send a stored secret to a new endpoint: it has to be entered again
+        missing = sorted(k for k, v in old_sec.items() if v and not (secrets_in or {}).get(k))
+        if missing and not new_cfg["via_worker"]:
+            raise ConnectorError(f"the endpoint changed ({', '.join(changed)}): enter the secrets again "
+                                 f"({', '.join(missing)}); stored secrets are never sent to a new endpoint")
+        old_sec = {}
+    cfg, sec = _clean(r[0], cfg, secrets_in, old_sec)
     with db.conn() as c:
         c.execute("UPDATE connections SET name=?, config=?, secret=? WHERE id=?",
                   ((name or r[2])[:80], db.j(cfg), _enc(sec), cid))
@@ -195,11 +239,15 @@ def _resolve(host: str, port: int) -> str:
 
 
 def https(method: str, url: str, headers: dict | None = None, body: bytes | None = None,
-          limit: int = config.MAX_UPLOAD_BYTES) -> tuple[int, dict, bytes]:
-    """One HTTPS request to the checked address (no redirects). Returns (status, headers, body)."""
+          limit: int | None = None, dest=None) -> tuple[int, dict, bytes]:
+    """One HTTPS request to the checked address (no redirects). Returns (status, headers, body). With `dest` (a
+    path), a successful response body is streamed to that file in constant memory (up to `limit`, default the
+    upload limit) and the returned body is empty; without it at most `limit` (default MEM_LIMIT) bytes are read."""
     import http.client
     import ssl
 
+    if limit is None:
+        limit = config.MAX_UPLOAD_BYTES if dest is not None else min(MEM_LIMIT, config.MAX_UPLOAD_BYTES)
     u = urlsplit(url)
     plain = u.scheme == "http" and private_allowed()          # inside the customer's network (MinIO on http)
     if (u.scheme != "https" and not plain) or not u.hostname:
@@ -217,17 +265,34 @@ def https(method: str, url: str, headers: dict | None = None, body: bytes | None
             self.sock = socket.create_connection((ip, port), timeout=60)
 
     conn = _PinnedPlain(u.hostname, port, timeout=120) if plain else _Pinned(u.hostname, port, timeout=120, context=ctx)
+    too_large = False
     try:
         conn.request(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body=body,
                      headers={"User-Agent": "sai-platform-connector/0.3", **(headers or {})})
         resp = conn.getresponse()
-        raw = resp.read(limit + 1)
         hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        if dest is not None and resp.status < 300:
+            raw, total = b"", 0
+            with open(dest, "wb") as f:
+                while not too_large:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    too_large = total > limit
+                    f.write(chunk)
+        else:
+            raw = resp.read(limit + 1 if dest is None else 65536)      # an error answer: its message only
+            too_large = dest is None and len(raw) > limit
     except (OSError, http.client.HTTPException) as e:
+        if dest is not None:
+            Path(dest).unlink(missing_ok=True)
         raise ConnectorError(f"{u.hostname}: {type(e).__name__}") from None
     finally:
         conn.close()
-    if len(raw) > limit:
+    if too_large:
+        if dest is not None:
+            Path(dest).unlink(missing_ok=True)
         raise ConnectorError("object too large")
     return resp.status, hdrs, raw
 
@@ -282,10 +347,10 @@ def _s3_url(cfg: dict, key: str = "", query: str = "") -> str:
     return base + (f"?{query}" if query else "")
 
 
-def _s3(cfg, sec, key="", query="", method="GET"):
+def _s3(cfg, sec, key="", query="", method="GET", dest=None):
     url = _s3_url(cfg, key, query)
-    st, h, raw = https(method, url, sigv4(method, url, cfg["region"] or "us-east-1", cfg["access_key"],
-                                          sec.get("secret_key", "")))
+    hd = sigv4(method, url, cfg["region"] or "us-east-1", cfg["access_key"], sec.get("secret_key", ""))
+    st, h, raw = https(method, url, hd, dest=dest) if dest is not None else https(method, url, hd)
     _check(st, raw, "S3")
     return raw
 
@@ -330,26 +395,29 @@ def browse_with(kind: str, cfg: dict, sec: dict, prefix: str = "") -> list[dict]
     raise ConnectorError("databases have no objects to browse: run a query")
 
 
-def fetch(cid: str, key: str) -> tuple[bytes, str]:
-    return fetch_with(*_full(cid), key)
+def fetch(cid: str, key: str, dest=None) -> tuple:
+    return fetch_with(*_full(cid), key, dest=dest)
 
 
-def fetch_with(kind: str, cfg: dict, sec: dict, key: str) -> tuple[bytes, str]:
+def fetch_with(kind: str, cfg: dict, sec: dict, key: str, dest=None) -> tuple:
+    """(bytes, name); with `dest` (a path) the object is streamed to that file instead: (dest, name)."""
     if not key or ".." in key.split("/"):
         raise ConnectorError("give an object key")
     name = key.rsplit("/", 1)[-1]
     if kind == "s3":
-        return _s3(cfg, sec, key), name
+        raw = _s3(cfg, sec, key, dest=dest)
+        return (dest if dest is not None else raw), name
     if kind == "azure":
         url = (f"https://{cfg['account']}.blob.core.windows.net/{cfg['container']}/{quote(key, safe='/-_.~')}"
                f"?{sec.get('sas', '').lstrip('?')}")
-        st, _, raw = https("GET", url, {"x-ms-version": "2021-08-06"})
+        hd = {"x-ms-version": "2021-08-06"}
+        st, _, raw = https("GET", url, hd, dest=dest) if dest is not None else https("GET", url, hd)
         _check(st, raw, "Azure")
-        return raw, name
+        return (dest if dest is not None else raw), name
     raise ConnectorError("this connection is queried, not browsed")
 
 
-def _influx(cfg, sec, flux: str, limit: int = config.MAX_UPLOAD_BYTES) -> bytes:
+def _influx(cfg, sec, flux: str, limit: int = MEM_LIMIT) -> bytes:
     url = f"{cfg['url'].rstrip('/')}/api/v2/query?org={quote(cfg['org'], safe='')}"
     st, _, raw = https("POST", url, {"Authorization": f"Token {sec.get('token', '')}",
                                      "Content-Type": "application/vnd.flux", "Accept": "application/csv"},
@@ -409,9 +477,10 @@ def _pg(cfg, sec, q, max_rows):
     except ImportError:
         raise ConnectorError("the PostgreSQL connector needs the psycopg package on the server "
                              "(pip install 'psycopg[binary]')") from None
-    _resolve(cfg["host"], int(cfg["port"]))
-    try:
-        with psycopg.connect(host=cfg["host"], port=int(cfg["port"]), dbname=cfg["database"], user=cfg["user"],
+    ip = _resolve(cfg["host"], int(cfg["port"]))
+    try:      # hostaddr: libpq connects to the address that was checked (no second lookup, no DNS rebinding);
+        # host stays the name, for TLS certificate verification
+        with psycopg.connect(host=cfg["host"], hostaddr=ip, port=int(cfg["port"]), dbname=cfg["database"], user=cfg["user"],
                              password=sec.get("password", ""), sslmode=cfg.get("sslmode") or "require",
                              connect_timeout=15, options="-c statement_timeout=60000") as con:
             con.read_only = True

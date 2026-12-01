@@ -132,8 +132,9 @@ def test_package_download_needs_a_managers_approval():
 
         r = dl(eng)
         assert r.status_code == 403 and "approval" in r.text
-        for name in ("model.onnx", "report.json"):              # the model and the report need the approval too
-            assert c.get(f"/api/jobs/{jid}/download/{name}", headers=eng).status_code == 403
+        assert c.get(f"/api/jobs/{jid}/download/model.onnx", headers=eng).status_code == 403   # the model too
+        # the report is free to view: its content is GET /api/jobs/{id} (approvals.GATED, review M3)
+        assert c.get(f"/api/jobs/{jid}/download/report.json", headers=eng).status_code == 200
         row = next(p for p in c.get("/api/packages", headers=eng).json()["packages"] if p["job_id"] == jid)
         assert row["approval"]["status"] == "not_requested" and row["ram"] == 572 and row["plan"] == "row-stream-t16"
 
@@ -155,7 +156,7 @@ def test_package_download_needs_a_managers_approval():
         for name in ("model.onnx", "report.json"):
             assert c.get(f"/api/jobs/{jid}/download/{name}", headers=eng).status_code == 200
         assert c.get(f"/api/jobs/{jid}/download/MODEL_CARD.md", headers=eng).status_code == 200   # documentation
-        assert c.get(f"/api/packages/{jid}", headers=eng).json()["downloads"] == 4
+        assert c.get(f"/api/packages/{jid}", headers=eng).json()["downloads"] == 3     # report.json is not counted
 
         # revoke (reason required) stops downloads; a new request starts over
         assert c.post(f"/api/packages/{jid}/revoke", headers=mgr, json={}).status_code == 400

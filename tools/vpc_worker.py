@@ -14,9 +14,16 @@ sent to the platform.
          export SAI_VPC_TOKEN=sai_vpc_...
          python tools/vpc_worker.py --server https://platform.example.com --secrets vpc-secrets.json
 
-       vpc-secrets.json maps a connection *name* to its secrets, e.g.
-         {"plant MinIO": {"secret_key": "..."}, "historian": {"password": "..."}}
-       (or set SAI_VPC_SECRET_<NAME> to a JSON object, NAME upper-cased with non-alphanumerics as _).
+       vpc-secrets.json maps a connection *name* to its secrets, pinned to the endpoint they belong to, e.g.
+         {"plant MinIO": {"endpoint": "http://minio.plant:9000", "bucket": "sensors", "secret_key": "..."},
+          "historian": {"host": "db.plant", "port": 5432, "password": "..."},
+          "line influx": {"url": "http://influx.plant:8086", "token": "..."},
+          "blob": {"account": "plantstore", "sas": "..."}}
+       (or set SAI_VPC_SECRET_<NAME> to such a JSON object, NAME upper-cased with non-alphanumerics as _).
+       The pin fields (PIN_FIELDS below: S3 endpoint + bucket, Azure account, InfluxDB url, PostgreSQL host + port)
+       are required: the worker refuses a task whose connection does not point at the pinned endpoint, so someone
+       who edits the connection on the platform cannot redirect your local credentials to another host. Entries
+       written before pins existed are refused with a message naming the fields to add.
 
     On-site AutoML (Research > AutoML > "on your site"): the worker also runs whole studies here, with the AutoML
     engine from this repository (automl/). The data, predictions and models never leave this machine; only the
@@ -61,11 +68,44 @@ class Platform:
             return r.status, (json.loads(raw) if raw else None)
 
 
-def secrets_for(name: str, table: dict) -> dict:
+PIN_FIELDS = {"s3": ("endpoint", "bucket"), "azure": ("account",), "influxdb": ("url",), "postgres": ("host", "port")}
+
+
+class PinError(Exception):
+    pass
+
+
+def _norm(field: str, v) -> str:
+    v = str(v if v is not None else "").strip()
+    if field in ("endpoint", "url"):
+        v = v.rstrip("/").lower()
+    if field in ("host", "account"):
+        v = v.lower()
+    return v
+
+
+def secrets_for(name: str, table: dict, kind: str | None = None, cfg: dict | None = None) -> dict:
+    """The local secrets of a connection, only if the connection still points at the endpoint they are pinned to."""
     env = os.environ.get("SAI_VPC_SECRET_" + re.sub(r"[^A-Za-z0-9]", "_", name).upper())
-    if env:
-        return json.loads(env)
-    return table.get(name, {})
+    entry = json.loads(env) if env else table.get(name, {})
+    if kind is None:
+        return entry
+    pins = PIN_FIELDS.get(kind, ())
+    sec = {k: v for k, v in entry.items() if k not in pins}
+    if not any(v for v in sec.values()):
+        return {}                                   # nothing secret to protect
+    missing = [f for f in pins if f not in entry]
+    if missing:
+        raise PinError(f"the local secrets of '{name}' are not pinned to an endpoint: add "
+                       + ", ".join(f'"{f}": {json.dumps((cfg or {}).get(f))}' for f in missing)
+                       + " to its entry in the secrets file (after checking that this is your endpoint)")
+    bad = [f for f in pins if _norm(f, entry[f]) != _norm(f, (cfg or {}).get(f))]
+    if bad:
+        raise PinError(f"connection '{name}' now points to "
+                       + ", ".join(f"{f}={(cfg or {}).get(f)!r}" for f in bad)
+                       + "; its local secrets are pinned to "
+                       + ", ".join(f"{f}={entry[f]!r}" for f in bad) + ": refused (the credentials stay here)")
+    return sec
 
 
 def run_site_study(task: dict, raw: bytes, name: str, pf) -> dict:
@@ -112,7 +152,8 @@ def run_site_study(task: dict, raw: bytes, name: str, pf) -> dict:
 def handle(task: dict, table: dict, pf=None) -> tuple[str, object]:
     """Returns ("json", {ok, result | error}) or ("file", (bytes, filename))."""
     c = task["connection"]
-    kind, cfg, sec = c["kind"], c["config"], secrets_for(c["name"], table)
+    kind, cfg = c["kind"], c["config"]
+    sec = secrets_for(c["name"], table, kind, cfg)
     if task["kind"] == "automl":
         o = task["payload"]
         if o.get("key"):
@@ -138,7 +179,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--server", required=True)
     ap.add_argument("--token", default=os.environ.get("SAI_VPC_TOKEN"))
-    ap.add_argument("--secrets", help="JSON file: connection name -> secrets")
+    ap.add_argument("--secrets", help="JSON file: connection name -> secrets pinned to their endpoint")
     ap.add_argument("--once", action="store_true", help="handle the queued tasks, then exit")
     a = ap.parse_args()
     if not a.token:

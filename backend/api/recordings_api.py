@@ -26,7 +26,7 @@ def recording_list(u: dict = Depends(auth.current)):
 
 @app.post("/api/recordings/upload")
 async def recording_upload(file: UploadFile = File(...), name: str | None = Form(None),
-                           sample_rate: float | None = Form(None), licence: str = Form("proprietary"),
+                           sample_rate: float | None = Form(None), licence: str = Form("unknown"),
                            template_id: str | None = Form(None), u: dict = Depends(auth.current)):
     raw = await file.read(recordings.MAX_VALUES * 4)
     try:

@@ -2,8 +2,10 @@
 """Compiled packages and their release approval.
 
 Every successful project produces release files: the compiled package (package.zip: SAI-generated C sources,
-runtime library, headers, manifest, memory certificate, signature), the trained INT8 model (model.onnx) and the
-full report (report.json). Downloading any of them (GATED) needs a manager's approval of the project's release:
+runtime library, headers, manifest, memory certificate, signature) and the trained INT8 model (model.onnx).
+Downloading either of them (GATED) needs a manager's approval of the project's release. The full report
+(report.json) is free to view: its content is the project page itself (GET /api/jobs/{id}), so gating the file
+would protect nothing; MODEL_CARD.md (documentation) is free as well.
 
   not requested -> pending (an engineer or anyone with access requests it, with a note)
   pending -> approved | rejected (a manager or admin of the organisation decides, with a note; never their own
@@ -22,7 +24,7 @@ from pathlib import Path
 from . import auth, config, db
 
 STATUSES = ("not_requested", "pending", "approved", "rejected", "revoked")
-GATED = ("package.zip", "model.onnx", "report.json")     # MODEL_CARD.md (documentation) stays freely downloadable
+GATED = ("package.zip", "model.onnx")       # report.json and MODEL_CARD.md stay freely downloadable (see above)
 
 
 class ApprovalError(Exception):
@@ -71,9 +73,12 @@ def decide(u: dict, job: dict, approve: bool, note: str = "") -> dict:
     if not approve and not (note or "").strip():
         raise ApprovalError(400, "a rejection needs a reason")
     status = "approved" if approve else "rejected"
-    with db.conn() as c:
-        c.execute("UPDATE package_approvals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE job_id=?",
-                  (status, u["id"], db.now(), (note or "")[:1000], job["id"]))
+    with db.conn() as c:          # atomic: only the pending request that was checked (two managers at once: one wins)
+        n = c.execute("UPDATE package_approvals SET status=?, decided_by=?, decided_at=?, decision_note=?"
+                      " WHERE job_id=? AND status='pending' AND requested_at=?",
+                      (status, u["id"], db.now(), (note or "")[:1000], job["id"], cur["requested_at"])).rowcount
+    if n != 1:
+        raise ApprovalError(409, "someone else decided this request at the same time: reload the page")
     auth.audit(u, f"package_{status}", job["id"], {"note": note, "requested_by": cur["requested_by"]})
     return get(job["id"])
 
@@ -84,9 +89,11 @@ def revoke(u: dict, job: dict, note: str = "") -> dict:
         raise ApprovalError(409, "only an approved package can be revoked")
     if not (note or "").strip():
         raise ApprovalError(400, "a revocation needs a reason")
-    with db.conn() as c:
-        c.execute("UPDATE package_approvals SET status='revoked', decided_by=?, decided_at=?, decision_note=?"
-                  " WHERE job_id=?", (u["id"], db.now(), note[:1000], job["id"]))
+    with db.conn() as c:          # atomic: only if still approved
+        n = c.execute("UPDATE package_approvals SET status='revoked', decided_by=?, decided_at=?, decision_note=?"
+                      " WHERE job_id=? AND status='approved'", (u["id"], db.now(), note[:1000], job["id"])).rowcount
+    if n != 1:
+        raise ApprovalError(409, "the approval changed at the same time (already revoked?): reload the page")
     auth.audit(u, "package_revoked", job["id"], {"note": note})
     return get(job["id"])
 
@@ -94,7 +101,7 @@ def revoke(u: dict, job: dict, note: str = "") -> dict:
 def check_download(job_id: str):
     a = get(job_id)
     if a["status"] != "approved":
-        msg = {"not_requested": "the compiled package, model and report need a manager's approval: request it on "
+        msg = {"not_requested": "the compiled package and model need a manager's approval: request it on "
                                 "the Compiled packages page",
                "pending": "the download request is waiting for a manager's approval",
                "rejected": f"the download was rejected: {a.get('decision_note') or 'no reason given'}",

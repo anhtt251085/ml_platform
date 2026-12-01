@@ -139,28 +139,44 @@ def users(org_id: str | None = None) -> list[dict]:
                                      else c.execute(q + " ORDER BY created"))]
 
 
-_FAILS: dict[str, list[float]] = {}
 FAIL_WINDOW_S, FAIL_MAX = 15 * 60, 10
+FAIL_ROWS_MAX = 100_000            # the throttle table stays bounded (oldest rows dropped)
+_DUMMY_HASH = hash_pw(secrets.token_urlsafe(16))      # unknown accounts cost one scrypt too (no timing oracle)
 
 
-def verify_password(email: str, password: str) -> dict:
-    """Check credentials without creating a session. Throttled: FAIL_MAX failures per email per FAIL_WINDOW_S."""
-    key = email.strip().lower()
+def _fail_key(email: str, client: str | None) -> str:
+    """Failures count per account *and* client address: a stranger failing from elsewhere cannot lock a victim out."""
+    return hashlib.sha256(f"{email}\n{client or '-'}".encode()).hexdigest()
+
+
+def verify_password(email: str, password: str, client: str | None = None) -> dict:
+    """Check credentials without creating a session. Throttled: FAIL_MAX failures per (email, client address) per
+    FAIL_WINDOW_S, counted in the database (shared by every API process and machine)."""
+    email = email.strip().lower()
+    key = _fail_key(email, client)
     now = time.time()
-    recent = [t for t in _FAILS.get(key, []) if now - t < FAIL_WINDOW_S]
-    if len(recent) >= FAIL_MAX:
+    with db.conn() as c:
+        n = c.execute("SELECT COUNT(*) FROM login_failures WHERE key=? AND ts>?", (key, now - FAIL_WINDOW_S)).fetchone()[0]
+    if n >= FAIL_MAX:
         raise PermissionError("too many failed sign-ins; try again in 15 minutes")
     with db.conn() as c:
-        r = db.row(c.execute("SELECT * FROM users WHERE email=?", (key,)).fetchone())
-    if not r or r["disabled"] or not check_pw(password, r["pw_hash"]):
-        _FAILS[key] = recent + [now]
+        r = db.row(c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone())
+    ok = check_pw(password, r["pw_hash"] if r else _DUMMY_HASH)     # always one scrypt
+    if not r or r["disabled"] or not ok:
+        with db.conn() as c:
+            c.execute("INSERT INTO login_failures (key, ts) VALUES (?,?)", (key, now))
+            c.execute("DELETE FROM login_failures WHERE ts<?", (now - FAIL_WINDOW_S,))
+            if c.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0] > FAIL_ROWS_MAX:
+                c.execute("DELETE FROM login_failures WHERE ts < (SELECT ts FROM login_failures ORDER BY ts DESC"
+                          " LIMIT 1 OFFSET ?)", (FAIL_ROWS_MAX // 2,))
         raise PermissionError("wrong email or password")
-    _FAILS.pop(key, None)
+    with db.conn() as c:
+        c.execute("DELETE FROM login_failures WHERE key=?", (key,))
     return r
 
 
-def login(email: str, password: str) -> tuple[str, dict]:
-    r = verify_password(email, password)
+def login(email: str, password: str, client: str | None = None) -> tuple[str, dict]:
+    r = verify_password(email, password, client)
     with db.conn() as c:
         c.execute("DELETE FROM sessions WHERE expires<?", (db.now(),))
     return new_session(r["id"]), user(r["id"])
@@ -284,6 +300,21 @@ def audit_log(org_id: str | None, limit: int = 200) -> list[dict]:
         rows = (c.execute(q + " WHERE a.org_id=? ORDER BY ts DESC LIMIT ?", (org_id, limit)) if org_id
                 else c.execute(q + " ORDER BY ts DESC LIMIT ?", (limit,)))
         out = [db.row(r) for r in rows]
+    for r in out:
+        r["detail"] = db.uj(r["detail"])
+    return out
+
+
+def audit_for(target: str, org_id: str | None, limit: int = 1000) -> list[dict]:
+    """A package's history (requests, decisions, downloads): an indexed query on the target (audit_target_i)."""
+    q = ("SELECT a.*, u.email FROM audit a LEFT JOIN users u ON u.id = a.user_id WHERE a.target=?"
+         " AND (a.action LIKE 'package!_%' ESCAPE '!' OR a.action='download')")
+    args: list = [target]
+    if org_id:
+        q += " AND a.org_id=?"
+        args.append(org_id)
+    with db.conn() as c:
+        out = [db.row(r) for r in c.execute(q + " ORDER BY a.ts DESC LIMIT ?", (*args, limit))]
     for r in out:
         r["detail"] = db.uj(r["detail"])
     return out

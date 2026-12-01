@@ -30,6 +30,16 @@ S3 / GCS) and run the `api` and `worker` containers anywhere.
   folders (`jobs/<id>`, `automl/<id>`: packages, reports, builds, studies) are uploaded when the job ends (and when a
   forecaster package is built) and fetched by the API the first time a finished job is opened there.
 - Deleting a dataset deletes its objects. Turn on the bucket's versioning and replication: it is the durable copy.
+- Files written to a finished job later (a forecaster package) reach every machine: each upload rewrites a small
+  version object (`_versions/<folder>`), which an API machine compares with its local `.synced` marker.
+
+## Keys with several machines
+
+- With `SAI_PLATFORM_DB_URL` or `SAI_PLATFORM_S3_BUCKET` set, keys are not generated per machine:
+  `SAI_PLATFORM_SECRET_KEY` (a Fernet key: `python -c "from cryptography.fernet import Fernet;
+  print(Fernet.generate_key().decode())"`) encrypts connector secrets, and `SAI_PLATFORM_SIGNING_KEY` is the path of
+  one Ed25519 PEM key mounted on every machine. Without them, using a connection or signing a package fails with a
+  message naming the variable. Back both up with the database.
 
 ## Backups (`tools/backup.py`)
 

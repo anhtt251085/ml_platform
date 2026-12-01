@@ -123,8 +123,8 @@ def dataset_series_demo(body: dict | None = None, u: dict = Depends(auth.current
     b = body or {}
     try:
         meta = data.series_demo(int(b.get("series", 12)), int(b.get("length", 144)), int(b.get("season", 12)),
-                                anomalies=bool(b.get("anomalies", True)))
-    except (data.DataError, ValueError) as e:
+                                anomalies=bool(b.get("anomalies", True)))       # sizes clamped there
+    except (data.DataError, ValueError, TypeError, OverflowError) as e:
         _bad(e)
     store.add_dataset(meta, u["org_id"])
     return meta
@@ -140,11 +140,26 @@ class UrlIn(BaseModel):
 
 @app.post("/api/datasets/url")
 def dataset_url(body: UrlIn, u: dict = Depends(auth.current)):
+    tpl = _tpl(body.template_id, u)
+    staged = None
     try:
-        meta = data.ingest_url(body.url, _tpl(body.template_id, u), window=body.window, hop=body.hop,
-                               licence=body.licence)
+        staged = data.stage_url(body.url)             # streamed to uploads/, never held whole in memory
+        size = staged.stat().st_size
+        if size > config.INLINE_INGEST_BYTES:         # big file: a worker parses it, like a large upload
+            job = pipeline.create("ingest", {"path": str(staged), "filename": data.url_name(body.url),
+                                             "template_id": body.template_id, "window": body.window, "hop": body.hop,
+                                             "mapping": None, "licence": body.licence or "unknown"},
+                                  org_id=u["org_id"], user_id=u["id"], priority=1)
+            staged = None                             # the job owns (and removes) the file now
+            auth.audit(u, "dataset_fetch_queued", job["id"], {"url": body.url, "bytes": size})
+            return JSONResponse({"job": {"id": job["id"], "status": job["status"]}}, status_code=202)
+        meta = data.ingest_bytes(staged.read_bytes(), data.url_name(body.url), tpl, window=body.window, hop=body.hop,
+                                 licence=body.licence)
     except (data.DataError, OSError) as e:
         _bad(e)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     store.add_dataset(meta, u["org_id"])
     auth.audit(u, "dataset_fetched", meta["id"], {"url": body.url})
     return meta

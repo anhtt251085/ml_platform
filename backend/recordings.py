@@ -428,6 +428,30 @@ def suggest(rec: dict, job_id: str, hop: int | None = None, min_conf: float = 0.
 
 
 # ---- to a dataset -----------------------------------------------------------------------------------------------
+# how restrictive a licence is (higher: more restrictive); licences of one rank still differ in their terms
+LICENCE_RANK = {"cc0": 0, "cc-by-4.0": 1, "odc-by": 1, "proprietary": 1, "synthetic": 2, "cc-by-nc": 3,
+                "research-only": 4, "unknown": 5}
+
+
+def dataset_licence(recs: list[dict], requested: str | None = None) -> str:
+    """The licence of a dataset built from recordings: the most restrictive of theirs (two different licences of
+    that rank: "unknown", their terms must be cleared). A requested licence may only be equally or more
+    restrictive, never more permissive than the data it is made of."""
+    lics = [r.get("licence") or "unknown" for r in recs] or ["unknown"]
+    lics = [x if x in LICENCE_RANK else "unknown" for x in lics]
+    top = max(LICENCE_RANK[x] for x in lics)
+    at_top = sorted({x for x in lics if LICENCE_RANK[x] == top})
+    base = at_top[0] if len(at_top) == 1 else "unknown"
+    if not requested or requested == base:
+        return base
+    if requested not in LICENCE_RANK:
+        raise data.DataError(f"licence must be one of {', '.join(data.LICENCES)}")
+    if LICENCE_RANK[requested] <= LICENCE_RANK[base]:
+        raise data.DataError(f"the recordings are licensed {base}: the dataset cannot be {requested} (a dataset's "
+                             "licence may only be as or more restrictive than its recordings')")
+    return requested
+
+
 def to_dataset(recs: list[dict], template: dict, name: str, window: int | None = None, hop: int | None = None,
                min_cover: float = 0.5, licence: str | None = None, labels: list[str] | None = None) -> dict:
     if template.get("task") == "regression":
@@ -485,7 +509,7 @@ def to_dataset(recs: list[dict], template: dict, name: str, window: int | None =
     X = np.array(Xs, np.float32)[:, :, None, :]
     if X.shape[1] != int(inp["channels"]) and not template.get("custom"):
         raise data.DataError(f"this model type reads {inp['channels']} channels; the recordings have {X.shape[1]}")
-    lic = licence or (recs[0].get("licence") if len({r.get("licence") for r in recs}) == 1 else "unknown")
+    lic = dataset_licence(recs, licence)
     meta = {"source": "recordings", "template": template["id"], "task": template["task"], "name": name,
             "licence": lic, "recordings_used": [r["id"] for r in recs], "window": T, "hop": hop,
             "unlabelled_windows_skipped": skipped}

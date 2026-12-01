@@ -3,14 +3,15 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from fastapi import Depends, Header, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 import numpy as np
-from .. import auth, config, connectors, data, db, features, pipeline, sai_engine, store, vpc
+from .. import auth, config, connectors, data, db, features, pipeline, recordings, sai_engine, store, vpc
 from ..web import _bad, _busy, _own, app
-from .connectors_api import ConnImportIn, _ingest_connector
+from .connectors_api import ConnImportIn, _ingest_connector, ingest_job
 from .datasets import _ds
 
 # ---- customer-VPC workers -----------------------------------------------------------------------------------------
@@ -94,21 +95,48 @@ async def vpc_file(tid: str, request: Request, x_filename: str = Header("import.
     t = _worker_task(tid, w)
     if t["kind"] != "import":
         raise HTTPException(400, "only import tasks upload a file")
-    raw = await request.body()
-    if len(raw) > config.MAX_UPLOAD_BYTES:
+    try:                                      # refuse before reading anything when the size is declared
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        declared = 0
+    if declared > config.MAX_UPLOAD_BYTES:
         vpc.finish(tid, False, error="file too large")
         raise HTTPException(413, "file too large")
-    c = connectors.get(t["connection_id"])
-    user = t["payload"]["user"]
-    with db.conn() as con:
-        r = con.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
-    u = {**(db.row(r) if r else {}), "id": user["id"], "org_id": user["org_id"], "role": (db.row(r) if r else {}).get("role", "engineer")}
-    b = ConnImportIn(**t["payload"]["options"])
+    staged = config.DATA_DIR / "uploads" / f"ingest_{uuid.uuid4().hex}"
+    total, queued = 0, False
     try:
-        out = await run_in_threadpool(_ingest_connector, c, b, raw, x_filename.rsplit("/", 1)[-1][:120], u)
-    except HTTPException as e:
-        vpc.finish(tid, False, error=str(e.detail))
-        raise
+        with open(staged, "wb") as f:         # streamed to disk in chunks, never held whole in memory
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > config.MAX_UPLOAD_BYTES:
+                    vpc.finish(tid, False, error="file too large")
+                    raise HTTPException(413, "file too large")
+                f.write(chunk)
+        c = connectors.get(t["connection_id"])
+        user = t["payload"]["user"]
+        with db.conn() as con:
+            r = con.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+        u = {**(db.row(r) if r else {}), "id": user["id"], "org_id": user["org_id"], "role": (db.row(r) if r else {}).get("role", "engineer")}
+        b = ConnImportIn(**t["payload"]["options"])
+        fname = x_filename.rsplit("/", 1)[-1][:120]
+        try:
+            if b.as_ != "recording" and total > config.INLINE_INGEST_BYTES:     # a worker parses big files
+                resp = await run_in_threadpool(ingest_job, c, b, staged, fname, total, u)
+                queued = True
+                out = json.loads(resp.body)
+            else:
+                if b.as_ == "recording" and total > recordings.MAX_VALUES * 4:
+                    raise HTTPException(400, "object too large for a recording; import it as a dataset")
+                out = await run_in_threadpool(_ingest_connector, c, b, staged.read_bytes(), fname, u)
+        except (data.DataError, HTTPException) as e:
+            msg = str(e.detail) if isinstance(e, HTTPException) else str(e)
+            vpc.finish(tid, False, error=msg)
+            if isinstance(e, HTTPException):
+                raise
+            raise HTTPException(400, msg) from None
+    finally:
+        if not queued:
+            staged.unlink(missing_ok=True)
     vpc.finish(tid, True, out)
     return {"ok": True}
 
