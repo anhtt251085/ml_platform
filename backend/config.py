@@ -47,6 +47,11 @@ COOKIE_SECURE = os.environ.get("SAI_PLATFORM_COOKIE_SECURE", "auto").lower()
 # the platform's public base URL (https://sai.example.com): the single sign-on redirect URI is built from it; unset,
 # the URL each request came in on is used (behind a proxy: uvicorn --proxy-headers)
 PUBLIC_URL = os.environ.get("SAI_PLATFORM_PUBLIC_URL", "").strip().rstrip("/")
+# reverse proxies / load balancers (comma-separated addresses or CIDRs) whose X-Forwarded-For is believed when the
+# client address is checked against an organisation's IP allowlist (backend/ipallow.py); empty: none (the TCP peer)
+TRUSTED_PROXIES = os.environ.get("SAI_PLATFORM_TRUSTED_PROXIES", "")
+# break-glass: platform admins are let through organisation IP allowlists (set on the server, audited; unset it again)
+IP_ALLOWLIST_BYPASS = os.environ.get("SAI_PLATFORM_IP_ALLOWLIST_BYPASS", "0").lower() in ("1", "true", "yes")
 BRAND_NAME =os.environ.get("SAI_PLATFORM_BRAND", "SAI Platform")         # white-label (M6)
 SIGNING_KEY = os.environ.get("SAI_PLATFORM_SIGNING_KEY", "")                # Ed25519 PEM; generated when unset
 

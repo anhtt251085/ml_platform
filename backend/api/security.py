@@ -1,6 +1,6 @@
 # Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
 """SAI Platform API: enterprise access — single sign-on, two-factor sign-in, personal API tokens, audit export.
-See docs/ENTERPRISE.md."""
+SAML, SCIM and the IP allowlist: backend/api/enterprise.py. See docs/ENTERPRISE.md."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
-from .. import apitokens, auth, config, db, mfa, sso
+from .. import apitokens, auth, config, db, ipallow, mfa, saml, scim, sso
 from ..web import _bad, app
 from .accounts import _secure, set_session_cookie
 
@@ -188,8 +188,13 @@ def _redirect_uri(request: Request) -> str:
 @app.get("/api/org/security")
 def org_security(request: Request, org_id: str | None = None, u: dict = Depends(org_admin_session)):
     oid = _target_org(u, org_id)
+    base = config.PUBLIC_URL or str(request.base_url).rstrip("/")
     return {"org_id": oid, "policy": auth.security(oid), "sso": sso.config(oid), "redirect_uri": _redirect_uri(request),
-            "roles": list(sso.JIT_ROLES)}
+            "roles": list(sso.JIT_ROLES), "saml": saml.config(oid), "saml_sp": saml.sp(oid, base),
+            "ip_allowlist": ipallow.get(oid), "your_ip": ipallow.client_str(request),
+            "ip_bypass_on": config.IP_ALLOWLIST_BYPASS, "scim": {"base_url": base + "/scim/v2",
+                                                                  "tokens": scim.tokens(oid), **scim.settings(oid)},
+            "all_roles": list(auth.ROLES)}
 
 
 class PolicyIn(BaseModel):
@@ -228,7 +233,9 @@ def sso_discover(email: str = ""):
     hit = sso.for_email(email)
     if not hit:
         return {"sso": False}
-    return {"sso": True, "org_name": hit["org_name"], "start": f"/api/auth/sso/{hit['org_id']}/start"}
+    kind = hit.get("kind", "oidc")
+    return {"sso": True, "org_name": hit["org_name"], "kind": kind,
+            "start": f"/api/auth/{'saml' if kind == 'saml' else 'sso'}/{hit['org_id']}/start"}
 
 
 @app.get("/api/auth/sso/{org_id}/start")
@@ -251,7 +258,8 @@ def sso_callback(request: Request, state: str = "", code: str = "", error: str =
     if error:
         return _sso_fail(f"the identity provider refused the sign-in: {error_description or error}")
     try:
-        token, u, nxt = sso.finish(state, code, _redirect_uri(request), request.cookies.get("sai_sso_state"))
+        token, u, nxt = sso.finish(state, code, _redirect_uri(request), request.cookies.get("sai_sso_state"),
+                                   ipallow.client_str(request))
     except sso.SSOError as e:
         auth.audit(None, "login_sso_failed", "", {"reason": str(e)[:200]})
         return _sso_fail(str(e))

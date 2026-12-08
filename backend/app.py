@@ -29,6 +29,7 @@ from .api.multimodel_api import *  # noqa: E402,F401,F403
 from .api.archlib_api import *  # noqa: E402,F401,F403
 from .api.packages import *  # noqa: E402,F401,F403
 from .api.security import *  # noqa: E402,F401,F403
+from .api.enterprise import *  # noqa: E402,F401,F403
 from .api.studio import *  # noqa: E402,F401,F403
 from .api.farm import *  # noqa: E402,F401,F403
 from .api.static import *  # noqa: E402,F401,F403

@@ -14,7 +14,8 @@ is further limited to the token's scopes:
 
 Tokens never reach credential and security settings (password, 2FA, tokens, SSO, sign-out), the admin console
 (except audit:read) or the sign-in routes. Every request with a token that changes something (any method other than
-GET / HEAD / OPTIONS) is written to the audit log as `api_token_used`. A disabled user's tokens stop working at once.
+GET / HEAD / OPTIONS) is written to the audit log as `api_token_used`. A disabled user's tokens stop working at once (SCIM de-provisioning
+also revokes them), and the organisation's IP allowlist (backend/ipallow.py) applies to tokens as to sessions.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ SAFE = ("GET", "HEAD", "OPTIONS")
 # path rules, first match wins: (method set or None for any, regex, scope or None = never with a token)
 _RULES: list[tuple[tuple | None, re.Pattern, str | None]] = [(m, re.compile(p), s) for m, p, s in [
     (None, r"^/api/(auth|me/(password|tokens|2fa|security))(/|$)", None),
-    (None, r"^/api/org/(security|sso)(/|$)", None),
+    (None, r"^/api/org/(security|sso|saml|scim|ip-allowlist)(/|$)", None),
     (SAFE, r"^/api/admin/audit(/export)?$", "audit:read"),
     (None, r"^/api/admin(/|$)", None),
     (SAFE, r"^/api/jobs/[^/]+/download/(package\.zip|model\.onnx)$", "packages:download"),
@@ -141,13 +142,19 @@ def authenticate(token: str, request: Request) -> dict:
     u = auth.user(r["user_id"])
     if not u or u["disabled"]:
         raise HTTPException(401, "account disabled")
+    from . import ipallow
+    ip = ipallow.client_ip(request)
+    try:
+        ipallow.check(u, ipallow.get(u["org_id"]), ip)
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from None
     scopes = db.uj(r["scopes"], [])
     method, path = request.method.upper(), request.url.path
     need = required_scope(method, path)
     if need is None or need not in scopes:
         raise HTTPException(403, f"this API token cannot {method} {path}"
                                  + (f" (needs the {need} scope)" if need else " (sign in for this)"))
-    client = request.client.host if request.client else None
+    client = str(ip) if ip is not None else (request.client.host if request.client else None)
     with db.conn() as c:
         c.execute("UPDATE api_tokens SET last_used=?, last_ip=? WHERE id=?", (db.now(), client, r["id"]))
     ctx = {**auth.context(u, ""), "api_token": r["id"], "scopes": scopes}

@@ -201,6 +201,32 @@ MIGRATIONS.append("""
     """)
 
 
+# enterprise v2 (round 18): SAML 2.0 single sign-on per organisation (its configuration next to OIDC's, the AuthnRequest
+# IDs it waits for - single use, bound to the browser - and the IDs of accepted assertions until they expire: no
+# replay), the organisation IP allowlist, and SCIM 2.0 provisioning (hashed bearer tokens, the SCIM view of users,
+# groups and their members; group -> role mapping in org_security.scim_config)
+MIGRATIONS.append("""
+    ALTER TABLE org_security ADD COLUMN saml_enabled INTEGER DEFAULT 0;
+    ALTER TABLE org_security ADD COLUMN saml_config TEXT;
+    ALTER TABLE org_security ADD COLUMN ip_allowlist TEXT;
+    ALTER TABLE org_security ADD COLUMN scim_config TEXT;
+    CREATE TABLE saml_requests (request_id TEXT PRIMARY KEY, org_id TEXT, relay_hash TEXT, next TEXT, created REAL,
+                                expires REAL);
+    CREATE TABLE saml_assertions (assertion_hash TEXT PRIMARY KEY, org_id TEXT, created REAL, expires REAL);
+    CREATE TABLE scim_tokens (id TEXT PRIMARY KEY, org_id TEXT, name TEXT, token_hash TEXT UNIQUE, prefix TEXT,
+                              created REAL, created_by TEXT, last_used REAL, last_ip TEXT, revoked REAL);
+    CREATE INDEX scim_tokens_org_i ON scim_tokens(org_id);
+    CREATE TABLE scim_users (user_id TEXT PRIMARY KEY, org_id TEXT, external_id TEXT, data TEXT,
+                             deleted INTEGER DEFAULT 0, created REAL, updated REAL);
+    CREATE INDEX scim_users_org_i ON scim_users(org_id);
+    CREATE TABLE scim_groups (id TEXT PRIMARY KEY, org_id TEXT, display_name TEXT, external_id TEXT, created REAL,
+                              updated REAL);
+    CREATE INDEX scim_groups_org_i ON scim_groups(org_id);
+    CREATE TABLE scim_members (group_id TEXT, user_id TEXT, PRIMARY KEY (group_id, user_id));
+    CREATE INDEX scim_members_user_i ON scim_members(user_id);
+    """)
+
+
 def postgres() -> bool:
     return bool(config.DB_URL)
 

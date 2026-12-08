@@ -30,7 +30,7 @@ async function api(path, opts = {}) {
   if (r.status === 401 && !path.startsWith("/api/auth/")) { showLogin(); throw new Stale("signed out"); }
   const ct = r.headers.get("content-type") || "";
   const body = ct.includes("json") ? await r.json() : await r.text();
-  if (!r.ok) throw new Error(errText(body, r.status));
+  if (!r.ok) { const e = new Error(errText(body, r.status)); e.status = r.status; throw e; }
   return body;
 }
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 3600); }
@@ -2291,7 +2291,8 @@ route(/^\/security$/, async (el) => {
   await draw();
 });
 
-/* the Admin console's "Security & SSO" tab: organisation policy, OpenID Connect set-up, everyone's API tokens */
+/* the Admin console's "Security & SSO" tab: organisation policy, OpenID Connect and SAML set-up, SCIM provisioning,
+   the IP allowlist, everyone's API tokens */
 async function adminSecurity(box, redraw) {
   const [s, toks] = await Promise.all([api("/api/org/security"), api("/api/admin/tokens")]);
   const o = s.sso;
@@ -2303,7 +2304,7 @@ async function adminSecurity(box, redraw) {
       <label class="f">Role of new members<select id="sr">${s.roles.map((r) => `<option ${r === o.default_role ? "selected" : ""}>${esc(r)}</option>`).join("")}</select></label>
       <label class="check small" style="margin-top:22px"><input type="checkbox" id="se" ${o.enabled || !o.issuer ? "checked" : ""}>Enabled</label></div>
       <div class="row" style="margin-top:10px"><button class="btn primary" id="ssave">Save</button><button class="btn" id="stest" ${o.issuer ? "" : "disabled"}>Test connection</button></div><div id="sres" class="small" style="margin-top:8px"></div>
-      <p class="small muted" style="margin-top:8px">New people from an allowed domain get an account at their first sign-in (just in time). SAML 2.0 is not offered in this build (see docs/ENTERPRISE.md).</p></div>
+      <p class="small muted" style="margin-top:8px">New people from an allowed domain get an account at their first sign-in (just in time). SAML 2.0 is set up below.</p></div>
     <div class="card"><h2>Policy</h2>
       <label class="check"><input type="checkbox" id="p2" ${s.policy.require_2fa ? "checked" : ""}>Require two-factor sign-in for password sign-ins</label>
       <label class="check" style="margin-top:8px"><input type="checkbox" id="psso" ${s.policy.sso_required ? "checked" : ""} ${s.policy.sso_enabled ? "" : "disabled"}>Require single sign-on (password sign-in off for members; platform admins excepted)</label>
@@ -2325,6 +2326,87 @@ async function adminSecurity(box, redraw) {
     catch (e) { toast(e.message); }
   };
   $$("[data-arv]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this token?")) return; await api(`/api/admin/tokens/${b.dataset.arv}/revoke`, { method: "POST" }); redraw(); }));
+  const more = document.createElement("div");
+  box.appendChild(more);
+  adminEnterprise2(more, s, redraw);
+}
+
+/* SAML 2.0 single sign-on, SCIM 2.0 provisioning (tokens, group -> role mapping) and the IP allowlist */
+function adminEnterprise2(box, s, redraw) {
+  const sa = s.saml, sp = s.saml_sp, sc = s.scim;
+  const roleSel = (attr, cur, roles) => `<select ${attr}>${roles.map((r) => `<option ${r === cur ? "selected" : ""}>${esc(r)}</option>`).join("")}</select>`;
+  const mapRow = (m) => `<div class="row" data-maprow style="margin-top:6px"><input data-mg placeholder="IdP group name, e.g. SAI Managers" value="${esc(m.g)}">${roleSel("data-mr", m.r, s.all_roles)}<button class="btn sm ghost" type="button" data-mx>Remove</button></div>`;
+  const shown = (t, what) => `<div class="callout ok" style="margin-top:8px">${what} — copy it now, it is shown once:<div class="mono" style="word-break:break-all;margin-top:6px">${esc(t.token)}</div></div>`;
+  box.innerHTML = `<div class="grid g2" style="margin-top:16px"><div class="card"><h2>Single sign-on (SAML 2.0)</h2>
+      <p class="small muted">Create a SAML application at your identity provider with these values (or let it import the SP metadata URL), then give the IdP's metadata here. Assertions must be signed; encrypted assertions are not supported.</p>
+      <label class="f">SP entity ID / metadata URL<input readonly class="mono" value="${esc(sp.entity_id)}"></label>
+      <label class="f">Assertion consumer service (ACS) URL, HTTP-POST<input readonly class="mono" value="${esc(sp.acs_url)}"></label>
+      <p class="small"><a href="${esc(sp.metadata_url)}" target="_blank" rel="noopener">Download SP metadata</a></p>
+      <div class="grid g2" style="margin-top:8px"><label class="f">IdP metadata URL<input id="xmu" placeholder="https://idp.example.com/…/metadata" value="${esc(sa.metadata_url)}"></label>
+      <label class="f">…or IdP metadata file<input id="xmf" type="file" accept=".xml,application/xml,application/samlmetadata+xml"></label></div>
+      <details style="margin-top:8px"><summary class="small">Enter the identity provider by hand</summary><div class="grid g2" style="margin-top:8px">
+        <label class="f">IdP entity ID<input id="xei" value="${esc(sa.idp_entity_id)}"></label><label class="f">IdP SSO URL (HTTP-Redirect)<input id="xsu" placeholder="https://…" value="${esc(sa.idp_sso_url)}"></label></div>
+        <label class="f">IdP signing certificate (PEM; leave empty to keep)<textarea id="xc" rows="4" class="mono" placeholder="-----BEGIN CERTIFICATE-----"></textarea></label></details>
+      ${sa.certs.length ? `<div class="small" style="margin-top:8px">Trusted signing certificate(s):${sa.certs.map((c) => `<div class="mono small muted">${esc(c.subject)} · SHA-256 ${esc(c.sha256.slice(0, 23))}… · ${c.expired ? `<span class="badge b-bad">expired</span>` : "valid until " + esc(when(c.not_after))}</div>`).join("")}</div>` : ""}
+      <div class="grid g2" style="margin-top:8px"><label class="f">Allowed email domains<input id="xd" placeholder="example.com" value="${esc((sa.domains || []).join(", "))}"></label>
+      <label class="f">Role of new members${roleSel('id="xr"', sa.default_role, s.roles)}</label></div>
+      <label class="check small" style="margin-top:8px"><input type="checkbox" id="xe" ${sa.enabled || !sa.idp_entity_id ? "checked" : ""}>Enabled</label>
+      <div class="row" style="margin-top:10px"><button class="btn primary" id="xsave">Save SAML</button></div><div id="xres" class="small" style="margin-top:8px"></div></div>
+    <div class="card"><h2>IP allowlist</h2>
+      <p class="small muted">Members of this organisation may use the web app and API tokens only from these networks: IPv4 / IPv6 addresses or CIDR ranges, one per line. Empty: from anywhere. SCIM provisioning is not restricted. Your current address: <b class="mono">${esc(s.your_ip || "unknown")}</b>.</p>
+      <textarea id="ipl" rows="6" class="mono" placeholder="203.0.113.0/24&#10;2001:db8::/32">${esc((s.ip_allowlist || []).join("\n"))}</textarea>
+      ${s.ip_bypass_on ? `<div class="callout small" style="margin-top:8px">The platform's break-glass switch is on: platform admins pass every allowlist.</div>` : ""}
+      <div class="row" style="margin-top:10px"><button class="btn" id="ipsave">Save allowlist</button></div><div id="ipres" class="small" style="margin-top:8px"></div></div></div>
+    <div class="card" style="margin-top:16px"><h2>User provisioning (SCIM 2.0)</h2>
+      <p class="small muted">Point your identity provider's SCIM client (Okta, Microsoft Entra ID …) at this base URL with a token from here. Deactivating or deleting a user in the IdP disables them here at once: their sessions end and their API tokens are revoked.</p>
+      <label class="f">SCIM base URL<input readonly class="mono" value="${esc(sc.base_url)}"></label>
+      <div class="tbl-wrap" style="margin-top:8px"><table class="t"><thead><tr><th>Token</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>
+      ${sc.tokens.map((t) => `<tr><td><b>${esc(t.name)}</b><div class="mono small muted">${esc(t.prefix)}…</div></td><td class="small">${esc(when(t.created))}</td><td class="small muted">${t.last_used ? esc(ago(t.last_used)) + (t.last_ip ? " · " + esc(t.last_ip) : "") : "never"}</td><td>${t.active ? `<button class="btn sm ghost" data-srot="${esc(t.id)}">Rotate</button> <button class="btn sm ghost" data-srv="${esc(t.id)}">Revoke</button>` : `<span class="badge b-bad">revoked</span>`}</td></tr>`).join("") || `<tr><td colspan="4" class="empty">No SCIM tokens</td></tr>`}</tbody></table></div>
+      <div class="row" style="margin-top:8px"><input id="stn" placeholder="e.g. Okta"><button class="btn primary" id="stc">Create SCIM token</button></div><div id="stok"></div>
+      <h3 style="margin-top:16px">Groups → roles</h3>
+      <p class="small muted">A provisioned user gets the most privileged role of the mapped IdP groups they belong to, otherwise the default role. Without a mapping, roles stay as set here. The organisation's last admin is never demoted by SCIM.</p>
+      <div id="maps">${Object.entries(sc.mapping || {}).map(([g, r]) => mapRow({ g, r })).join("")}</div>
+      <div class="row" style="margin-top:8px"><button class="btn sm" type="button" id="madd">Add group</button><label class="f" style="margin-left:12px">Default role${roleSel('id="mdef"', sc.default_role, s.all_roles.filter((r) => r !== "admin"))}</label><button class="btn" id="msave">Save mapping</button></div><div id="mres" class="small" style="margin-top:8px"></div></div>`;
+  const bad = (id, e) => { $(id).innerHTML = `<div class="callout bad">${esc(e.message)}</div>`; };
+  $("#xsave").onclick = () => busy($("#xsave"), "Saving…", async () => {
+    try {
+      const body = { domains: $("#xd").value, default_role: $("#xr").value, enabled: $("#xe").checked };
+      const f = $("#xmf").files[0];
+      const murl = $("#xmu").value.trim();
+      if (f) body.metadata_xml = await f.text();
+      else if (murl && murl !== sa.metadata_url) body.metadata_url = murl;
+      else { body.idp_entity_id = $("#xei").value; body.idp_sso_url = $("#xsu").value; if ($("#xc").value.trim()) body.idp_cert = $("#xc").value; }
+      await api("/api/org/saml", { method: "PUT", json: body });
+      toast("SAML saved"); redraw();
+    } catch (e) { bad("#xres", e); }
+  });
+  const saveIps = async (confirmLockout) => {
+    const entries = $("#ipl").value.split("\n").map((x) => x.trim()).filter(Boolean);
+    try { await api("/api/org/ip-allowlist", { method: "PUT", json: { entries, confirm_lockout: confirmLockout } }); toast("IP allowlist saved"); redraw(); }
+    catch (e) {
+      if (e.status === 409 && !confirmLockout && confirm(`${e.message}\n\nSave anyway and lose access from this address?`)) return saveIps(true);
+      bad("#ipres", e);
+    }
+  };
+  $("#ipsave").onclick = () => busy($("#ipsave"), "Saving…", () => saveIps(false));
+  $("#stc").onclick = () => busy($("#stc"), "Creating…", async () => {
+    try { $("#stok").innerHTML = shown(await api("/api/org/scim/tokens", { method: "POST", json: { name: $("#stn").value || "SCIM" } }), "SCIM token created"); }
+    catch (e) { bad("#stok", e); }
+  });
+  $$("[data-srv]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this SCIM token? Provisioning with it stops at once.")) return; await api(`/api/org/scim/tokens/${b.dataset.srv}/revoke`, { method: "POST" }); redraw(); }));
+  $$("[data-srot]", box).forEach((b) => (b.onclick = async () => {
+    if (!confirm("Rotate this SCIM token? The old token stops working at once; paste the new one into your identity provider.")) return;
+    try { $("#stok").innerHTML = shown(await api(`/api/org/scim/tokens/${b.dataset.srot}/rotate`, { method: "POST" }), "New token"); }
+    catch (e) { bad("#stok", e); }
+  }));
+  const wireRows = () => $$("[data-mx]", box).forEach((b) => (b.onclick = () => b.closest("[data-maprow]").remove()));
+  wireRows();
+  $("#madd").onclick = () => { $("#maps").insertAdjacentHTML("beforeend", mapRow({ g: "", r: "engineer" })); wireRows(); };
+  $("#msave").onclick = () => busy($("#msave"), "Saving…", async () => {
+    const mapping = $$("[data-maprow]", box).map((r) => ({ group: $("[data-mg]", r).value.trim(), role: $("[data-mr]", r).value })).filter((m) => m.group);
+    try { await api("/api/org/scim/mapping", { method: "PUT", json: { mapping, default_role: $("#mdef").value } }); toast("Group mapping saved"); redraw(); }
+    catch (e) { bad("#mres", e); }
+  });
 }
 
 /* ------------------------------------------------------------------------------------------------ admin */
