@@ -57,6 +57,11 @@ class ReleaseMixin:
         if not lb:
             raise StudyError("nothing to freeze: no completed trial")
         pick = next((r for r in lb if r["trial"] == trial_id), None) if trial_id else (self._pick(lb) or lb[0])
+        if not pick and trial_id:                  # a completed search trial chosen on the Pareto view (round 18)
+            from .study import SEARCH_STAGES
+            t_ = next((x for x in self.store.trials() if x["id"] == trial_id), None)
+            if t_ and t_["status"] == "COMPLETED" and t_["stage"] in SEARCH_STAGES and t_["candidate"] != "ensemble":
+                pick = self._row(t_)
         if not pick:
             raise StudyError(f"trial {trial_id} is not on the leaderboard")
         if not pick["feasible"]:
@@ -124,12 +129,19 @@ class ReleaseMixin:
         epochs = t["result"].get("best_epoch") or EPOCHS.get(self.cfg["search"]["preset"], 30)
         q = self.cfg.get("quantization") or {}
         threads = self.cfg["execution"]["cpu_threads_per_trial"]
+        # round 18: the refit repeats the trial's QAT when it was kept on most of the trial's folds
+        qat_on = bool(quantizable(cand) and q.get("mode", "none") != "none"
+                      and ((t["result"] or {}).get("qat") or {}).get("kept"))
         recipe = {"fit_on": "all development rows", "seed": seed, "epochs": epochs, "early_stopping": False,
-                  "front_end": fe, "quantization": q.get("mode") if quantizable(cand) else "none (classical model, float)",
+                  "front_end": fe, "quantization": (q.get("mode") + (" + QAT" if qat_on else "")) if quantizable(cand)
+                  else "none (classical model, float)",
                   "pipeline": "fold-local pipeline refitted on all development rows"}
+        if qat_on:
+            recipe["qat_epochs"] = int(q.get("qat_epochs", 3))
         Xf = pipe.transform(ex)
         budget = {"seed": seed, "epochs": epochs, "patience": 10 ** 6, "threads": threads,
-                  "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" and quantizable(cand) else 0}
+                  "qat_epochs": int(q.get("qat_epochs", 3)) if qat_on else 0,
+                  "qat_min_steps": int(q.get("qat_min_steps", 0))}
         if ex.weight is not None:                  # data.weight: used by adapters that take sample weights
             budget["sample_weight"] = np.asarray(ex.weight, np.float64)
         y = ex.y
@@ -255,8 +267,8 @@ class ReleaseMixin:
             Xc = pipe.transform(cal_part)
             out = CAL.anomaly_threshold(ad.predict(Xc), float(c["anomaly_far"]))
             if use_q:
-                from .adapters.quant import int8_copy
-                qa, _ = int8_copy(ad, np.load(self.dir / "final" / "int8_calibration_inputs.npy"))
+                from .adapters.quant import int8_twin
+                qa, _ = int8_twin(ad, np.load(self.dir / "final" / "int8_calibration_inputs.npy"))
                 out["threshold_int8"] = CAL.anomaly_threshold(qa.predict(Xc), float(c["anomaly_far"]))["threshold"]
             return out
         f = self.dir / "trials" / str(t["id"]) / "predictions_dev.json"
@@ -382,17 +394,17 @@ class ReleaseMixin:
         pred_q = None
         ens_q = bool((man.get("ensemble") or {}).get("int8_members"))
         if q.get("mode", "none") != "none" and quantizable(cand):
-            from .adapters.quant import int8_copy
-            qa, _ = int8_copy(ad, np.load(self.dir / "final" / "int8_calibration_inputs.npy"))
+            from .adapters.quant import int8_twin
+            qa, _ = int8_twin(ad, np.load(self.dir / "final" / "int8_calibration_inputs.npy"))
             pred_q = qa.predict(X, output_kind="auto")
         elif ens_q:                                # the ensemble was blended with INT8 members: test it the same way
-            from .adapters.quant import int8_copy
+            from .adapters.quant import int8_twin
             from .ensemble import EnsembleModel
             mq = []
             for i, (m_ad, m_pipe, w_) in enumerate(ad.members):
                 if i in man["ensemble"]["int8_members"]:
                     mdir = self.dir / "final" / man["ensemble"]["members"][i]["dir"]
-                    m_ad, _ = int8_copy(m_ad, np.load(mdir / "int8_calibration_inputs.npy"))
+                    m_ad, _ = int8_twin(m_ad, np.load(mdir / "int8_calibration_inputs.npy"))
                 mq.append((m_ad, m_pipe, w_))
             pred_q = EnsembleModel(mq).predict(X, output_kind="auto")
         rul = self.primary == "rul_score" or "rul" in str(self.cfg["data"].get("target", "")).lower()
