@@ -22,6 +22,7 @@ import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
 from backend import auth, boards, config, db, jobqueue, pipeline, sai_engine  # noqa: E402
+from tests import lab_helper  # noqa: E402
 
 db.init()
 
@@ -42,14 +43,8 @@ def _clear_queued_runs():
 def quiet_labs():
     """The in-process simulated / emulated labs (started by other tests' app startup) keep polling: take their
     boards out of service while a test hands out "any board" runs."""
-    agents = (boards.SimulatedAgent.AGENT, boards.EmulatedAgent.AGENT)
-    with db.conn() as c:
-        before = [(r[0], r[1]) for r in c.execute("SELECT id, status FROM boards WHERE agent_id IN (?,?)", agents)]
-        c.execute("UPDATE boards SET status='maintenance' WHERE agent_id IN (?,?)", agents)
-    yield
-    with db.conn() as c:
-        for bid, st in before:
-            c.execute("UPDATE boards SET status=? WHERE id=?", (st if st != "busy" else "idle", bid))
+    with lab_helper.quiet_labs():
+        yield
 
 
 # ---- H1: agents never see the expected outputs; the board row decides physical / emulated / simulated ------------
