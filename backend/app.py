@@ -31,4 +31,8 @@ from .api.packages import *  # noqa: E402,F401,F403
 from .api.security import *  # noqa: E402,F401,F403
 from .api.studio import *  # noqa: E402,F401,F403
 from .api.farm import *  # noqa: E402,F401,F403
+from .api.health import *  # noqa: E402,F401,F403
 from .api.static import *  # noqa: E402,F401,F403
+
+from . import observability as _observability  # noqa: E402
+_observability.install(app)          # request ids, request metrics, access log (outermost of the app's middleware)

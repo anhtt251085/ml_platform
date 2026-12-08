@@ -201,6 +201,16 @@ MIGRATIONS.append("""
     """)
 
 
+# observability (round 18): job worker heartbeats (one row per worker thread, refreshed every ~30 s by its process;
+# what /metrics and the admin page report as live workers) and the request that created a job (X-Request-ID)
+MIGRATIONS.append("""
+    CREATE TABLE workers (id TEXT PRIMARY KEY, host TEXT, pid INTEGER, kinds TEXT, started REAL, last_seen REAL,
+                          job_id TEXT, loop_ts REAL);
+    CREATE INDEX workers_seen_i ON workers(last_seen);
+    ALTER TABLE jobs ADD COLUMN request_id TEXT;
+    """)
+
+
 def postgres() -> bool:
     return bool(config.DB_URL)
 
@@ -367,6 +377,9 @@ def _sqlite_conn():
         yield c
         c.commit()
         ok = True
+    except sqlite3.Error as e:
+        _error(e)
+        raise
     finally:
         try:
             c.release()
@@ -400,6 +413,30 @@ def _pool():
     return p
 
 
+def pool_stats() -> dict | None:
+    """This process's PostgreSQL pool: {size, in_use, available, waiting, max} (None: SQLite or no pool yet)."""
+    p = _pools.get((os.getpid(), config.DB_URL)) if postgres() else None
+    if p is None:
+        return None
+    s = p.get_stats()
+    size, avail = s.get("pool_size", 0), s.get("pool_available", 0)
+    return {"size": size, "in_use": max(0, size - avail), "available": avail,
+            "waiting": s.get("requests_waiting", 0), "max": s.get("pool_max", config.DB_POOL)}
+
+
+# called with every database error that leaves a `db.conn()` block (backend/observability.py counts them by class)
+ERROR_HOOK = None
+
+
+def _error(e: BaseException):
+    hook = ERROR_HOOK
+    if hook is not None:
+        try:
+            hook(e)
+        except Exception:                     # noqa: BLE001 - metrics never break a query
+            pass
+
+
 def close_pools():
     """Close this process's PostgreSQL pools (at exit; tests that switch databases)."""
     with _pools_lock:
@@ -420,13 +457,19 @@ def _pg_conn():
     held = _held()
     key = ("pg", config.DB_URL)
     pool = None if key in held else _pool()
-    raw = pool.getconn() if pool is not None else _psycopg.connect(config.DB_URL, row_factory=_row_factory)
+    try:
+        raw = pool.getconn() if pool is not None else _psycopg.connect(config.DB_URL, row_factory=_row_factory)
+    except Exception as e:                    # a full pool (PoolTimeout) or an unreachable server
+        _error(e)
+        raise
     if pool is not None:
         held.add(key)
     try:
         yield _PG(raw)
         raw.commit()
-    except BaseException:
+    except BaseException as e:
+        if isinstance(e, _psycopg.Error):
+            _error(e)
         try:
             raw.rollback()
         except Exception:                     # noqa: BLE001 - a broken connection: the pool discards it

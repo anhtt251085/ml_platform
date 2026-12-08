@@ -1,0 +1,137 @@
+# SAI Platform alert rules (docs/OBSERVABILITY.md). Load with `rule_files: [sai-platform-rules.yml]`.
+# Cluster gauges (jobs, workers, farm, schema) are reported identically by every API process: always max() them.
+# Thresholds are starting points; tune them to your workload (long AutoML studies, lab size).
+groups:
+  - name: sai-platform-api
+    rules:
+      - alert: SaiPlatformTargetDown
+        expr: up{job=~"sai-platform.*"} == 0
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "SAI Platform target {{ $labels.instance }} ({{ $labels.job }}) is not answering scrapes"
+
+      - alert: SaiPlatformApi5xxRate
+        expr: |
+          sum(rate(sai_platform_http_requests_total{status_class="5xx"}[5m]))
+            / clamp_min(sum(rate(sai_platform_http_requests_total[5m])), 1e-9) > 0.02
+          and sum(rate(sai_platform_http_requests_total[5m])) > 0.1
+        for: 10m
+        labels: {severity: page}
+        annotations:
+          summary: "More than 2% of API requests fail with 5xx ({{ $value | humanizePercentage }})"
+          description: "Look up the failing requests by request id in the API logs (X-Request-ID, 'reference' in the error)."
+
+      - alert: SaiPlatformApiLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(sai_platform_http_request_duration_seconds_bucket{
+            route!~"/metrics|/readyz|/healthz|static"}[5m]))) > 1
+        for: 15m
+        labels: {severity: warn}
+        annotations:
+          summary: "API p95 latency above 1 s ({{ $value | humanizeDuration }})"
+          description: "Per route: histogram_quantile(0.95, sum by (le, route) (rate(sai_platform_http_request_duration_seconds_bucket[5m])))"
+
+      - alert: SaiPlatformNotReady
+        expr: max(sai_platform_cluster_state_ok) == 0
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "The API cannot read the database for its metrics (check /readyz)"
+
+      - alert: SaiPlatformSchemaBehind
+        expr: max(sai_platform_schema_version) < max(sai_platform_schema_head)
+        for: 15m
+        labels: {severity: warn}
+        annotations:
+          summary: "Database migrations are behind this build (an API process started on an old database?)"
+
+  - name: sai-platform-queue
+    rules:
+      - alert: SaiPlatformQueueBacklogAge
+        expr: max by (kind) (sai_platform_jobs_oldest_queued_age_seconds) > 1800
+        for: 10m
+        labels: {severity: warn}
+        annotations:
+          summary: "Oldest queued {{ $labels.kind }} job waits for {{ $value | humanizeDuration }}"
+          description: "Add workers for this kind, or check that the queue is not paused (sai_platform_job_queue_paused)."
+
+      - alert: SaiPlatformNoWorkerHeartbeat
+        expr: |
+          (time() - max(sai_platform_worker_last_heartbeat_timestamp_seconds) > 300)
+          or max(sai_platform_workers{state="alive"}) == 0
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "No job worker has sent a heartbeat for 5 minutes: nothing runs jobs"
+
+      - alert: SaiPlatformNoWorkerForKind
+        expr: |
+          max by (kind) (sai_platform_jobs{status="queued"}) > 0
+          and on (kind) max by (kind) (sai_platform_worker_capacity) == 0
+        for: 15m
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $labels.kind }} jobs are queued but no live worker takes that kind (SAI_PLATFORM_WORKER_KINDS)"
+
+      - alert: SaiPlatformJobHeartbeatStale
+        expr: max by (kind) (sai_platform_jobs_running_heartbeat_age_seconds) > 600
+        for: 10m
+        labels: {severity: warn}
+        annotations:
+          summary: "A running {{ $labels.kind }} job has not sent a heartbeat for {{ $value | humanizeDuration }} (worker lost?)"
+
+      - alert: SaiPlatformJobFailureRate
+        expr: |
+          sum by (kind) (rate(sai_platform_jobs_finished_total{outcome="failed"}[30m]))
+            / clamp_min(sum by (kind) (rate(sai_platform_jobs_finished_total[30m])), 1e-9) > 0.5
+          and sum by (kind) (increase(sai_platform_jobs_finished_total[30m])) >= 4
+        for: 15m
+        labels: {severity: warn}
+        annotations:
+          summary: "More than half of the {{ $labels.kind }} jobs fail"
+
+  - name: sai-platform-board-farm
+    rules:
+      - alert: SaiPlatformFarmAgentsOffline
+        expr: max(sai_platform_farm_agents{state="offline"}) > 0
+        for: 15m
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $value }} lab agent(s) serving boards have not been seen for 15 minutes"
+          description: "Check the lab PC (systemd service, network, `doctor`); disable agents that were retired."
+
+      - alert: SaiPlatformBoardRunsStuckPreparing
+        expr: max(sai_platform_farm_preparing_oldest_age_seconds) > 3600
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "A board run has been preparing for {{ $value | humanizeDuration }} (no boardprep worker?)"
+          description: "Runs fail after SAI_PLATFORM_BOARD_PREP_TIMEOUT_S (default 3 h). Check sai_platform_worker_capacity{kind=\"boardprep\"}."
+
+  - name: sai-platform-resources
+    rules:
+      - alert: SaiPlatformDbPoolSaturated
+        expr: |
+          (sum by (instance) (sai_platform_db_pool_in_use) / sum by (instance) (sai_platform_db_pool_max) > 0.9)
+          or sum by (instance) (sai_platform_db_pool_waiting) > 0
+        for: 10m
+        labels: {severity: warn}
+        annotations:
+          summary: "PostgreSQL pool of {{ $labels.instance }} is saturated (requests wait for a connection)"
+          description: "Raise SAI_PLATFORM_DB_POOL (within max_connections) or add API processes."
+
+      - alert: SaiPlatformDbErrors
+        expr: sum by (instance) (rate(sai_platform_db_errors_total{error!="integrity"}[5m])) > 0.1
+        for: 10m
+        labels: {severity: warn}
+        annotations:
+          summary: "Database errors on {{ $labels.instance }} ({{ $value }} per second)"
+
+      - alert: SaiPlatformDiskSpaceLow
+        expr: min by (instance) (sai_platform_data_dir_free_bytes / sai_platform_data_dir_size_bytes) < 0.10
+        for: 15m
+        labels: {severity: page}
+        annotations:
+          summary: "Data directory of {{ $labels.instance }} has less than 10% free space"
+          description: "Run the retention sweep (Admin > Health & queue) or grow the volume."

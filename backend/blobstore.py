@@ -48,6 +48,15 @@ def _client():
     return s3
 
 
+def ping():
+    """Raises unless the bucket answers (readiness check, /readyz): one HEAD with short timeouts, no retries."""
+    import boto3
+    from botocore.config import Config
+    s3 = boto3.client("s3", endpoint_url=os.environ.get("SAI_PLATFORM_S3_ENDPOINT") or None,
+                      config=Config(connect_timeout=2, read_timeout=3, retries={"max_attempts": 1}))
+    s3.head_bucket(Bucket=_bucket())
+
+
 def _bucket() -> str:
     return os.environ["SAI_PLATFORM_S3_BUCKET"]
 

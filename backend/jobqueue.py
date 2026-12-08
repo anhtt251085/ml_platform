@@ -6,6 +6,7 @@ pipeline.py (no behaviour change); the job runners stay there and pipeline re-ex
 from __future__ import annotations
 
 import json
+import logging
 import math
 import traceback
 import uuid
@@ -16,8 +17,9 @@ import time
 
 import numpy as np
 
-from . import config, db
+from . import config, db, observability
 
+log = logging.getLogger(__name__)
 
 
 STAGES = {
@@ -156,10 +158,11 @@ def create(kind: str, params: dict, project_id: str | None = None, org_id: str |
     stages = [{"key": k, "title": t, "status": "pending"} for k, t in STAGES[kind]]
     with db.conn() as c:
         c.execute("INSERT INTO jobs (id, kind, project_id, status, stage, progress, stages, result, error, params,"
-                  " created, updated, org_id, user_id, priority, attempts, cancel_requested)"
-                  " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)",
+                  " created, updated, org_id, user_id, priority, attempts, cancel_requested, request_id)"
+                  " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?)",
                   (jid, kind, project_id, "queued", None, 0.0, db.j(stages), None, None, db.j(params), db.now(),
-                   db.now(), org_id, user_id, priority))
+                   db.now(), org_id, user_id, priority, observability.REQUEST_ID.get()))
+    log.info("job queued kind=%s", kind, extra={"job_id": jid, "kind": kind})
     _WAKE.set()
     return get(jid)
 
@@ -267,7 +270,12 @@ def claim(worker: str, kinds: list[str] | None = None) -> dict | None:
             if cur.rowcount == 1:
                 won = r[0]
                 break
-    return get(won) if won else None          # read after the commit
+    if not won:
+        return None
+    job = get(won)                            # read after the commit
+    if job:
+        observability.job_claimed(job["kind"], (job.get("updated") or 0) - (job.get("created") or 0))
+    return job
 
 
 class _Heartbeat(threading.Thread):
@@ -289,7 +297,7 @@ class _Heartbeat(threading.Thread):
                 if not self.beat():             # finished, cancelled or taken over: nothing left to keep alive
                     return
             except Exception:                   # noqa: BLE001 - a locked database: try again next beat
-                traceback.print_exc()
+                log.exception("job heartbeat failed")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -343,11 +351,84 @@ def requeue_stale():
                   (db.now() - STALE_RUNNING_S,))
 
 
+# ---- worker heartbeats: one `workers` row per worker thread, refreshed by its process every WORKER_BEAT_S ----------
+WORKER_BEAT_S = 30
+_WORKERS: dict = {}                # name -> {"kinds", "thread", "job", "loop", "started"}
+_WORKERS_LOCK = threading.Lock()
+_BEATER: dict = {"thread": None, "pid": None}
+
+
+def _register_worker(name: str, kinds: list[str] | None):
+    with _WORKERS_LOCK:
+        _WORKERS[name] = {"kinds": kinds, "thread": threading.current_thread(), "job": None, "loop": time.time(),
+                          "started": time.time()}
+        if _BEATER["thread"] is None or _BEATER["pid"] != os.getpid() or not _BEATER["thread"].is_alive():
+            t = threading.Thread(target=_beat_forever, daemon=True, name="worker-heartbeat")
+            _BEATER.update(thread=t, pid=os.getpid())
+            t.start()
+    beat_workers()
+
+
+def workers_alive() -> bool:
+    """Every registered worker thread of this process is alive and its loop ran recently (or it is in a job)."""
+    with _WORKERS_LOCK:
+        ws = list(_WORKERS.values())
+    now = time.time()
+    return bool(ws) and all(w["thread"].is_alive() and (w["job"] or now - w["loop"] < 300) for w in ws)
+
+
+def beat_workers():
+    """Upsert this process's live worker threads (and drop the rows of threads that ended)."""
+    now = db.now()
+    with _WORKERS_LOCK:
+        items = list(_WORKERS.items())
+        gone = [n for n, w in items if not w["thread"].is_alive()]
+        for n in gone:
+            _WORKERS.pop(n, None)
+    host, pid = socket.gethostname(), os.getpid()
+    with db.conn() as c:
+        for n, w in items:
+            if n in gone:
+                c.execute("DELETE FROM workers WHERE id=?", (n,))
+                continue
+            c.execute("INSERT INTO workers (id, host, pid, kinds, started, last_seen, job_id, loop_ts)"
+                      " VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (id) DO UPDATE SET last_seen=excluded.last_seen,"
+                      " job_id=excluded.job_id, loop_ts=excluded.loop_ts",
+                      (n, host, pid, db.j(w["kinds"]), w["started"], now, w["job"], w["loop"]))
+        c.execute("DELETE FROM workers WHERE last_seen<?", (now - 7 * 86400,))
+    observability.worker_loop(len(items) - len(gone))
+
+
+def _beat_forever():
+    while True:
+        time.sleep(WORKER_BEAT_S)
+        try:
+            beat_workers()
+        except Exception as e:                  # noqa: BLE001 - a locked or unreachable database: next beat
+            log.warning("worker heartbeat failed: %s", e)
+
+
+def worker_rows(max_age: float = 86400) -> list[dict]:
+    with db.conn() as c:
+        rows = [db.row(r) for r in c.execute("SELECT id, host, kinds, started, last_seen, job_id FROM workers"
+                                             " WHERE last_seen>? ORDER BY id", (db.now() - max_age,))]
+    for r in rows:
+        r["kinds"] = db.uj(r["kinds"])
+        r["alive"] = db.now() - (r["last_seen"] or 0) < observability.WORKER_STALE_S
+    return rows
+
+
 def work_forever(name: str, kinds: list[str] | None = None, stop: threading.Event | None = None):
     """Never dies: an error in the loop itself (e.g. a locked database) is logged and retried after a pause."""
     stop = stop or threading.Event()
     last_reap = 0.0
+    try:
+        _register_worker(name, kinds)
+    except Exception as e:                                  # noqa: BLE001 - the heartbeat thread retries
+        log.warning("worker heartbeat failed: %s", e)
+    me = _WORKERS.get(name) or {}
     while not stop.is_set():
+        me["loop"] = time.time()
         try:
             if time.time() - last_reap > 60:
                 requeue_stale()
@@ -362,13 +443,24 @@ def work_forever(name: str, kinds: list[str] | None = None, stop: threading.Even
                 continue
             job = claim(name, kinds)
             if job:
-                _run(job["id"], job["kind"], job["params"] or {}, worker=name)
+                me["job"] = job["id"]
+                try:
+                    _run(job["id"], job["kind"], job["params"] or {}, worker=name)
+                finally:
+                    me["job"] = None
                 continue
             _WAKE.wait(1.0)
             _WAKE.clear()
         except Exception:                                   # noqa: BLE001
-            traceback.print_exc()
+            log.exception("job worker loop error")
             stop.wait(5.0)
+    with _WORKERS_LOCK:
+        _WORKERS.pop(name, None)
+    try:
+        with db.conn() as c:
+            c.execute("DELETE FROM workers WHERE id=?", (name,))
+    except Exception:                                       # noqa: BLE001
+        pass
 
 
 def start_inprocess_workers(n: int) -> list[threading.Thread]:
@@ -410,13 +502,19 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
             c.execute("UPDATE jobs SET status='failed', error=?, updated=? WHERE id=? AND status='running'"
                       + (" AND worker=?" if worker else ""),
                       (f"{type(e).__name__}: {e}", db.now(), jid, *([worker] if worker else [])))
+        observability.job_finished(kind, "failed", time.time() - t0)
         return
     beat = _Heartbeat(ctx)
     beat.start()
     from . import opgaps
     with db.conn() as c:
-        org = (c.execute("SELECT org_id FROM jobs WHERE id=?", (jid,)).fetchone() or [None])[0]
+        org, rid, attempt = c.execute("SELECT org_id, request_id, attempts FROM jobs WHERE id=?",
+                                      (jid,)).fetchone() or (None, None, None)
     opgaps.JOB.set((jid, kind, org))
+    bound = observability.bind_job(jid, rid)               # worker log lines carry the job and its request id
+    log.info("job started kind=%s attempt=%s", kind, attempt, extra={"kind": kind, "attempt": attempt})
+    if rid:
+        ctx.log(f"request id {rid}")
     try:
         from . import pipeline                                  # the job runners (pipeline imports this module)
         RUNNERS = {"train": "run_train", "fitcheck": "run_fitcheck", "analyze": "run_analyze", "rebuild": "run_rebuild",
@@ -448,7 +546,15 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
     finally:
         beat.stop.set()
         from . import auth
+        dt = time.time() - t0
         with db.conn() as c:
-            r = c.execute("SELECT org_id FROM jobs WHERE id=?", (jid,)).fetchone()
-        auth.meter(r[0] if r else None, f"job_seconds:{kind}", time.time() - t0, jid)
-        _after(jid, kind)
+            r = c.execute("SELECT org_id, status FROM jobs WHERE id=?", (jid,)).fetchone()
+        outcome = r[1] if r and r[1] in ("succeeded", "failed", "cancelled") else "taken_over"
+        observability.job_finished(kind, outcome, dt)
+        log.info("job ended kind=%s outcome=%s duration_s=%.1f", kind, outcome, dt,
+                 extra={"kind": kind, "outcome": outcome, "duration_s": round(dt, 3)})
+        try:
+            auth.meter(r[0] if r else None, f"job_seconds:{kind}", dt, jid)
+            _after(jid, kind)
+        finally:
+            observability.unbind_job(bound)

@@ -19,3 +19,4 @@ psycopg[binary]>=3.1  # PostgreSQL (SAI_PLATFORM_DB_URL): API and workers on sev
 psycopg_pool>=3.2     # PostgreSQL connection pool per process (SAI_PLATFORM_DB_POOL connections, backend/db.py)
 boto3>=1.34           # S3-compatible object storage (SAI_PLATFORM_S3_BUCKET) for datasets and job files
 moto>=5               # tests: an in-process S3 for backend/blobstore.py
+prometheus_client>=0.20  # /metrics (docs/OBSERVABILITY.md); optional: without it /metrics answers 503

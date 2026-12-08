@@ -7,11 +7,12 @@ the job queue in the database. Set SAI_PLATFORM_INPROC_WORKERS=0 on the API when
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import socket
 import threading
 
-from . import db, pipeline
+from . import config, db, jobqueue, observability, pipeline
 
 
 def main():
@@ -19,6 +20,7 @@ def main():
     ap.add_argument("--kinds", default="", help=f"comma list of {','.join(pipeline.KINDS)} (default all)")
     ap.add_argument("--threads", type=int, default=1)
     a = ap.parse_args()
+    observability.configure_logging()
     db.init()
     kinds = [k for k in a.kinds.split(",") if k] or None
     pipeline.requeue_stale()
@@ -28,7 +30,12 @@ def main():
                for i in range(a.threads)]
     for t in threads:
         t.start()
-    print(f"worker up: kinds={kinds or 'all'} threads={a.threads}")
+    if config.METRICS_PORT:          # this process's job metrics and a liveness probe (docs/OBSERVABILITY.md)
+        observability.serve_worker_metrics(config.METRICS_PORT, alive=jobqueue.workers_alive)
+    observability.start_background()
+    logging.getLogger("sai-platform.worker").info(
+        "worker up: kinds=%s threads=%s%s", ",".join(kinds or []) or "all", a.threads,
+        f" metrics=:{config.METRICS_PORT}" if config.METRICS_PORT else "")
     for t in threads:
         t.join()
 

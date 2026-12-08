@@ -1,0 +1,37 @@
+# Example Prometheus configuration for the SAI Platform (docs/OBSERVABILITY.md).
+# The token file holds the value of SAI_PLATFORM_METRICS_TOKEN (the same on every API and worker process).
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - sai-platform-rules.yml
+
+scrape_configs:
+  # API processes: one target per container / machine. With several uvicorn processes in one container, set
+  # PROMETHEUS_MULTIPROC_DIR there (one scrape then covers all of them).
+  - job_name: sai-platform-api
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/sai_metrics_token
+    # docker compose: the service name resolves to every replica (swarm: tasks.api)
+    dns_sd_configs:
+      - names: [api]
+        type: A
+        port: 8000
+    # or list them: static_configs: [{targets: ["api-1:8000", "api-2:8000"]}]
+
+  # Worker processes (python -m backend.worker) with SAI_PLATFORM_METRICS_PORT=9464
+  - job_name: sai-platform-worker
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/sai_metrics_token
+    dns_sd_configs:
+      - names: [worker]
+        type: A
+        port: 9464
+
+  # Kubernetes instead: kubernetes_sd_configs with role: pod and a relabel on a `sai-platform/metrics-port`
+  # annotation; keep the same `authorization` block.

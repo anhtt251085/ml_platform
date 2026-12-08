@@ -33,6 +33,9 @@ SINGLE_ORG = "org_customer"
 
 @app.on_event("startup")
 def _startup():
+    from . import observability
+    observability.configure_logging()
+    observability.start_background()
     db.init()
     with db.exclusive("bootstrap"):          # several API processes / machines start at once: one creates the defaults
         auth.bootstrap()

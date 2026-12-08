@@ -50,6 +50,18 @@ PUBLIC_URL = os.environ.get("SAI_PLATFORM_PUBLIC_URL", "").strip().rstrip("/")
 BRAND_NAME =os.environ.get("SAI_PLATFORM_BRAND", "SAI Platform")         # white-label (M6)
 SIGNING_KEY = os.environ.get("SAI_PLATFORM_SIGNING_KEY", "")                # Ed25519 PEM; generated when unset
 
+# Observability (docs/OBSERVABILITY.md). /metrics answers only with `Authorization: Bearer <METRICS_TOKEN>` and is
+# off (404) while no token is set; worker processes serve their own metrics on METRICS_PORT (0 = off, needs the token).
+METRICS_TOKEN = os.environ.get("SAI_PLATFORM_METRICS_TOKEN", "").strip()
+METRICS_PORT = int(os.environ.get("SAI_PLATFORM_METRICS_PORT", "0") or 0)
+METRICS_ADDR = os.environ.get("SAI_PLATFORM_METRICS_ADDR", "0.0.0.0")
+METRICS_PER_AGENT = os.environ.get("SAI_PLATFORM_METRICS_PER_AGENT", "0") == "1"   # one series per lab agent (id)
+METRICS_CACHE_S = float(os.environ.get("SAI_PLATFORM_METRICS_CACHE_S", "10"))     # database-derived gauges
+LOG_FORMAT = os.environ.get("SAI_PLATFORM_LOG_FORMAT", "text").strip().lower()    # text (default) | json
+LOG_LEVEL = os.environ.get("SAI_PLATFORM_LOG_LEVEL", "INFO").strip().upper()
+READY_MIN_FREE_MB = int(os.environ.get("SAI_PLATFORM_READY_MIN_FREE_MB", "0") or 0)  # /readyz: data-dir free space
+READY_TIMEOUT_S = float(os.environ.get("SAI_PLATFORM_READY_TIMEOUT_S", "3"))        # per /readyz check
+
 
 def multi_machine() -> bool:
     """Several API / worker machines (a shared database or object storage): keys generated per machine would differ,
