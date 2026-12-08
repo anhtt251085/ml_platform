@@ -138,7 +138,12 @@ def test_board_run_request_returns_at_once_and_the_run_becomes_queued(api, monke
     assert done["request"]["plan_digest"] == "pd-md6605-min-ram-p1"          # the digest of what was built
     assert Path(done["request"]["build_dir"]).name.startswith("hil_build_md6605_")
     assert calls == [("md6605", "min-ram", "p1", "k1")]
+    # the job queues the run and then finishes: wait for it to end (a loaded machine can be between the two)
+    deadline = time.time() + 30
     prep = pipeline.get(run["request"]["prep_job"])
+    while prep["status"] not in ("succeeded", "failed", "cancelled") and time.time() < deadline:
+        time.sleep(0.05)
+        prep = pipeline.get(run["request"]["prep_job"])
     assert prep["kind"] == "boardprep" and prep["status"] == "succeeded" and prep["result"]["queued"] is True
     got = boards.claim(agent["id"])
     assert got["id"] == run["id"] and got["status"] == "running"
