@@ -48,11 +48,21 @@ class Space:
                 return f"forbidden combination {f}"
         return None
 
-    def defaults(self, ctx: dict | None = None) -> dict:
+    def allows(self, p: Param, v) -> bool:
+        if p.kind in ("categorical", "ordinal"):
+            return v in p.choices
+        return isinstance(v, (int, float)) and p.low <= v <= p.high
+
+    def defaults(self, ctx: dict | None = None, prefer: dict | None = None) -> dict:
+        """The default configuration; `prefer`: values to use instead where the space allows them (a pinned or
+        absent choice keeps the default), conditional parameters resolved against them."""
         cfg = {}
         for p in self.params:
             if self.active(p, cfg, ctx):
-                cfg[p.name] = p.default if p.default is not None else (
+                if prefer and p.name in prefer and self.allows(p, prefer[p.name]):
+                    cfg[p.name] = prefer[p.name]
+                    continue
+                cfg[p.name] =p.default if p.default is not None else (
                     p.choices[0] if p.choices else (p.low if p.kind == "int" else
                                                     math.sqrt(p.low * p.high) if p.log else (p.low + p.high) / 2))
         return cfg

@@ -322,16 +322,17 @@ def test_logband_flash_counts_the_fft_tables_the_header_ships():
         assert r["table_bytes"] == 4 * edges + 4 * floats + 12 + (8 * 3 if i16 else 0)
 
 
-def test_minirocket_stream_state_is_17_words():
+def test_minirocket_stream_state_is_19_words():
     from backend import features
-    # sai_minirocket_stream_t: 6 ints, 9 pointers, k, sorted -> 17 four-byte words on an ILP32 MCU
-    assert len(features._MRStream._fields_) == 17
-    assert features.MR_STREAM_STATE_BYTES == 17 * 4 + 8
+    # sai_minirocket_stream_t: 6 ints, 9 pointers, k, sorted, ring_channels, ring_src (round 17's channel remap)
+    # -> 19 four-byte words on an ILP32 MCU
+    assert len(features._MRStream._fields_) == 19
+    assert features.MR_STREAM_STATE_BYTES == 19 * 4 + 8
     hdr = (ROOT / "frontends" / "sai_features.h").read_text()
     struct = hdr[hdr.index("int channels, n, n_units, ring_len, max_reach, stride;"):]
     struct = struct[:struct.index("} sai_minirocket_stream_t;")]
     names = sum(len(ln.split(";")[0].split(",")) for ln in struct.splitlines() if ";" in ln)
-    assert names == 17
+    assert names == 19
 
 
 def test_affine_guards_reject_non_finite_and_non_positive_values():

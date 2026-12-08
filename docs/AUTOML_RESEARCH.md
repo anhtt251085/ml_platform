@@ -445,6 +445,39 @@ cheaper per inference than that CNN.
   (Beef, Coffee: 28-30 windows) make some per-dataset numbers coarse.
 - **Production readiness:** PostgreSQL, object storage, backup / restore drill and load test: see docs/OPERATIONS.md.
 
+### Round 17: smarter defaults
+
+- **Benchmark winner first:** on sequence classification / regression studies the defaults stage tries integer
+  MiniRocket with the benchmark configuration (6,720 features, 5 % kept by unit pruning, max dilation 8) before the
+  other families (`study.SEQUENCE_FIRST`); the others keep their defaults and order. When it does not fit the board,
+  the defaults stage tries smaller streaming rings of the same configuration, largest first
+  (`study.ring_fallbacks`: fewer channels, shorter dilation).
+- **Many-channel streaming MiniRocket:** the streaming C front end keeps ring buffers only for the channels the
+  units read (`sai_minirocket_stream_init_remap`: ring row -> input channel table `sai_frontend_ring_src`, units'
+  channels as ring rows; the header and firmware emit them), and the search gains `max_channels` (12 / 8 / 4 / 2:
+  a first MiniRocket ranks the channels by head weight, the units then read only the best ones) and max dilation 2.
+  Engine, batch C and streaming C stay bit-exact (tests under ASan / UBSan); RAM estimates (engine and platform)
+  count ring rows x ring length; STREAM_COST re-fitted on QEMU with 61 configurations incl. 12 / 24 channels
+  (median error 2.1 %, max 10.6 %). Fixed configuration, 3 seeds, front-end RAM:
+
+  | Dataset | Configuration | Accuracy | Front-end RAM |
+  |---|---|---|---|
+  | NATOPS (24 x 51) | benchmark (all channels) | 0.896 | 3,444 B (does not fit 2 KB) |
+  | | max dilation 2 (the defaults stage's fallback) | 0.870 | 1,908 B |
+  | | max_channels 12 / 8 / 4 | 0.902 / 0.839 / 0.815 | 2,268 / 1,876 / 1,484 B |
+  | ArticularyWordRecognition (9 x 144) | benchmark | 0.990 | 2,262 B (does not fit) |
+  | | max dilation 4 / max_channels 4 | 0.980 / 0.980 | 1,686 / 1,612 B |
+
+- **Benchmark with search** (`tools/benchmark_suite.py --search`, second section of docs/BENCHMARK.md): a smoke
+  study per (dataset, family), 8 configurations, MD6605 pre-screen. MiniRocket: 0.951 mean over 8 datasets (fixed
+  0.950), and on NATOPS 0.872 within 1,908 B where the fixed configuration (0.896) does not fit. The smoke CNN
+  (12 epochs) falls well below the fixed one trained 40-400 epochs (0.779 vs 0.888): the smoke preset is too short
+  for deep models on small sets.
+- **Preview** (`POST /api/automl/preview`, AutoML page): before a study starts, every family that would run with
+  its first configuration, its pre-screen fit per board (SAI + front end, or the front end's estimate alone,
+  flagged, without SAI) and an accuracy prior from the 5 nearest benchmark datasets (channels, length, classes,
+  training windows); a prior, not a prediction.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

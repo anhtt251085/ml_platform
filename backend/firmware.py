@@ -153,17 +153,19 @@ static sai_model_t model;
                    if i16 else "")
     body, pre_fn = "", ""
     if mr_stream:
-        head += ("static int16_t ring[SAI_FRONTEND_CHANNELS * SAI_FRONTEND_RING_LEN];\n"
+        head += ("static int16_t ring[SAI_FRONTEND_RING_CHANNELS * SAI_FRONTEND_RING_LEN];\n"
                  "static uint16_t counts[SAI_FRONTEND_FEATURES];\nstatic sai_minirocket_stream_t stream;\n")
-        setup_extra += """    if (sai_minirocket_stream_init(&stream, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_STRIDE,
-                                   SAI_FRONTEND_UNITS,
-                                   sai_frontend_units, sai_frontend_thresholds, sai_frontend_channels,
-                                   sai_frontend_qa, sai_frontend_qb, SAI_FRONTEND_FEAT_A, SAI_FRONTEND_FEAT_B, ring,
-                                   SAI_FRONTEND_RING_LEN, counts) != SAI_FEAT_OK) return -1;
+        setup_extra += """    if (sai_minirocket_stream_init_remap(&stream, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH,
+                                         SAI_FRONTEND_STRIDE, SAI_FRONTEND_UNITS,
+                                         sai_frontend_units, sai_frontend_thresholds, sai_frontend_ring_chans,
+                                         sai_frontend_qa, sai_frontend_qb, SAI_FRONTEND_FEAT_A, SAI_FRONTEND_FEAT_B,
+                                         ring, SAI_FRONTEND_RING_LEN, counts, sai_frontend_ring_src,
+                                         SAI_FRONTEND_RING_CHANNELS) != SAI_FEAT_OK) return -1;
 """
         body = """/* One sample of every channel (sample[c]) as it arrives: 1 when a window of SAI_FRONTEND_RAW_LENGTH samples is
    complete (the model input is ready), 0 while it fills, -1 on error. Integer MiniRocket, streaming: only
-   SAI_FRONTEND_RING_LEN samples per channel and one count per feature are kept. */
+   SAI_FRONTEND_RING_LEN samples of each of the SAI_FRONTEND_RING_CHANNELS channels the units read and one count
+   per feature are kept. */
 int sai_frontend_push(const int16_t *sample) {
     return sai_minirocket_stream_push(&stream, sample, 0, input, &q8[0]);
 }
