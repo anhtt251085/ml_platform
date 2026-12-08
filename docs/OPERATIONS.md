@@ -33,6 +33,11 @@ secrets (`user_mfa.secret`, see docs/ENTERPRISE.md); a new signing key means cus
 The `worker` service overrides the image's HTTP health check (workers serve no HTTP): it is healthy while the worker
 is the container's main process and the database (the job queue) answers `SELECT 1`.
 
+Board runs on a target other than the project's need a compile for that target: it runs as a `boardprep` job on
+the workers (priority above training), never in the API request; the run stays `preparing` until then (see
+`docs/BOARD_AGENT_PROTOCOL.md`, Run states). A worker pool restricted with `SAI_PLATFORM_WORKER_KINDS` must include
+`boardprep` somewhere; a run still preparing after `SAI_PLATFORM_BOARD_PREP_TIMEOUT_S` (default 3 h) fails.
+
 ## PostgreSQL (`backend/db.py`)
 
 - `SAI_PLATFORM_DB_URL=postgresql://user:password@host:5432/db`. The database must use UTF8 (the platform refuses
@@ -40,6 +45,8 @@ is the container's main process and the database (the job queue) answers `SELECT
 - Modules keep writing SQLite-flavoured SQL; the connection wrapper translates placeholders, `INSERT OR REPLACE`
   (upsert on the key in `db.UPSERT_KEYS`; a test fails when a new table uses it without one) and booleans; the
   migrations run with PostgreSQL types (`DOUBLE PRECISION` timestamps, `BIGINT` counters, `BIGSERIAL` ids).
+- Connections are pooled per process (`psycopg_pool`): `SAI_PLATFORM_DB_POOL` connections at most (default 10),
+  2 kept open; a request waits up to 30 s for a free one. Budget `max_connections` for every API process and worker.
 - The whole test suite runs on PostgreSQL as well as on SQLite (see Verification below).
 
 ## Object storage (`backend/blobstore.py`)
@@ -120,8 +127,35 @@ Measured in this repository's 4-core container (API, PostgreSQL 16 and the load 
   | PostgreSQL, 4 API processes | 4,599 | 152 req/s | 0 | 220 ms | 300 ms |
 
   The machine (shared by server, database and load generator) is the limit at this size; a production API with its
-  own cores and a managed database scales with API replicas. Per-request database connections (no pool yet) are the
-  next thing to profile.
+  own cores and a managed database scales with API replicas. Per-request database connections were the next thing
+  to profile: see *Connection pooling* below.
+- **Connection pooling (December 2026).** Before, every `db.conn()` block opened a connection (PostgreSQL: a TCP
+  connection and authentication, ~5 ms locally) and SQLite blocks ran one at a time per process under a lock;
+  `auth.current` alone used three blocks per request. Now PostgreSQL connections come from a bounded pool per process
+  (`psycopg_pool`, `SAI_PLATFORM_DB_POOL`, default 10; a dropped connection is replaced on checkout), SQLite uses one
+  reusable connection per thread in WAL mode without the process lock (readers never wait; writers wait on SQLite's
+  30 s busy timeout), and `auth.current` is one joined query (session + user + organisation). A block keeps its
+  semantics: one transaction, committed at the end, rolled back on an exception; a block nested in another one of
+  the same thread gets its own connection, as before. Same machine and settings as above, base `e2e8460` vs this
+  change run back to back (the 4-core container was shared with other work, load average 2-8, so absolute numbers
+  move between runs; the pairs are comparable):
+
+  | Layout | Users | Throughput before → after | p50 `/api/me` | p50 `/api/jobs` | p95 all | p50 demo-dataset write |
+  |---|---|---|---|---|---|---|
+  | SQLite, 1 API process | 1 | 159 → 185 req/s | 2.8 → 1.5 ms | 2.9 → 1.6 ms | 22.6 → 24.1 ms | 26 → 24 ms |
+  | PostgreSQL, 1 API process | 1 | 75 → 166 req/s | 10.1 → 1.9 ms | 10.9 → 1.9 ms | 21.4 → 25.7 ms | 34 → 25 ms |
+  | SQLite, 1 API process | 20 | 148 → 153 req/s | 98 → 72 ms | 100 → 68 ms | 312 → 438 ms | 224 → 913 ms |
+  | PostgreSQL, 1 API process | 20 | 117 → 142 req/s | 144 → 98 ms | 145 → 96 ms | 291 → 299 ms | 432 → 679 ms |
+  | SQLite, 4 API processes | 20 | 246 → 272 req/s | 52 → 48 ms | 53 → 49 ms | 191 → 178 ms | 106 → 112 ms |
+
+  (p95 "all" is dominated by `/api/datasets`, which reads every dataset's metadata file and grows with the demo
+  writes, ~14 ms per request alone.) Light requests lose their database cost (PostgreSQL: 4 connections per
+  `/api/me` before, one pooled checkout now). With 20 users on **one** API process the process is CPU (GIL) bound:
+  requests that used to sleep on a connection or the SQLite lock now compete for the interpreter, so the CPU-heavy
+  ones (synthetic dataset generation, the datasets listing) get a smaller share and wait longer while the light
+  ones get faster; with 4 API processes (`uvicorn --workers 4`, the production layout) that effect disappears and
+  everything is as fast or faster. Run several API processes per machine; size `SAI_PLATFORM_DB_POOL` so that
+  processes x pool size (API and workers) stays under PostgreSQL's `max_connections`.
 - **Found and fixed by the load test:** several API processes starting at once on an empty install raced to create
   the default organisation and one crashed (stopping the whole server); start-up work now runs under
   `db.exclusive()` (a PostgreSQL advisory lock or a file lock), tested with four processes starting together.

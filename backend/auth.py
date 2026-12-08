@@ -291,19 +291,22 @@ def current(request: Request, authorization: str | None = Header(None)) -> dict:
     if token.startswith("sai_pat_"):                 # a personal API token (CI): its scopes, never more than the role
         from . import apitokens
         return apitokens.authenticate(token, request)
-    with db.conn() as c:
-        s = c.execute("SELECT user_id, expires FROM sessions WHERE token_hash=?", (_th(token),)).fetchone()
-    if not s or s["expires"] < db.now():
+    with db.conn() as c:                    # session, user and organisation in one query
+        r = c.execute("SELECT s.expires, u.id, u.org_id, u.email, u.name, u.role, u.created, u.disabled,"
+                      " o.id AS o_id, o.name AS o_name, o.tier AS o_tier FROM sessions s"
+                      " LEFT JOIN users u ON u.id = s.user_id LEFT JOIN orgs o ON o.id = u.org_id"
+                      " WHERE s.token_hash=?", (_th(token),)).fetchone()
+    if not r or r["expires"] < db.now():
         raise HTTPException(401, "session expired; sign in again")
-    u = user(s["user_id"])
-    if not u or u["disabled"]:
+    if r["id"] is None or r["disabled"]:
         raise HTTPException(401, "account disabled")
-    return context(u, token)
+    u = {k: r[k] for k in ("id", "org_id", "email", "name", "role", "created", "disabled")}
+    return context(u, token, {"id": r["o_id"], "name": r["o_name"], "tier": r["o_tier"]})
 
 
-def context(u: dict, token: str) -> dict:
-    """The request's user as every route sees it."""
-    o = org(u["org_id"]) or {}
+def context(u: dict, token: str, o: dict | None = None) -> dict:
+    """The request's user as every route sees it (`o`: the organisation, when the caller already has it)."""
+    o = o if o is not None else (org(u["org_id"]) or {})
     return {**u, "org": {"id": o.get("id"), "name": o.get("name"), "tier": o.get("tier")}, "token": token,
             "staff": u["org_id"] == PLATFORM_ORG}
 

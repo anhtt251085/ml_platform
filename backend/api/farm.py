@@ -33,6 +33,7 @@ def board_run(body: RunIn, u: dict = Depends(auth.current)):
     bd = {b["id"]: b for b in boards.list_boards()}
     if body.board_id and body.board_id not in bd:
         raise HTTPException(404, "unknown board")
+    boards.reap_runs()                      # a run stuck 'preparing' or 'running' does not block the project
     open_ = boards.open_runs(job_id=body.job_id)
     if open_:
         raise HTTPException(409, f"a board run of this project is already {open_[0]['status']} ({open_[0]['id']}); "
@@ -90,8 +91,12 @@ def agent_package(rid: str, authorization: str | None = Header(None)):
     run = boards.get_run(rid)
     if not run or boards.board_agent(run["board_id"]) != aid:
         raise HTTPException(404, "unknown run")
+    if run["status"] == "preparing":        # its build for the board's target does not exist yet
+        raise HTTPException(409, f"run {rid} is still preparing")
+    from .. import blobstore
+    blobstore.ensure_job(run["job_id"], finished=True)     # a build compiled by a worker on another machine
     bdir = Path(run["request"].get("build_dir") or "")
-    if bdir.is_dir() and config.DATA_DIR in bdir.resolve().parents:
+    if run["request"].get("build_dir") and bdir.is_dir() and config.DATA_DIR in bdir.resolve().parents:
         import io
         import zipfile
         buf = io.BytesIO()
