@@ -26,7 +26,8 @@ production overlay refuses to start (`${VAR:?}`) unless both are given:
 
 Keep both in your secret manager: they are not in the data directory, so backups do not contain them (the backup
 manifest lists them under `restore_needs_env`) and a restore needs the same values. Never rotate the Fernet key
-without re-encrypting the `connections` table; a new signing key means customers must fetch the new public key
+without re-encrypting the `connections` table, the SSO client secrets (`org_security.sso_secret`) and the TOTP
+secrets (`user_mfa.secret`, see docs/ENTERPRISE.md); a new signing key means customers must fetch the new public key
 (`/api/signing/public-key`).
 
 The `worker` service overrides the image's HTTP health check (workers serve no HTTP): it is healthy while the worker

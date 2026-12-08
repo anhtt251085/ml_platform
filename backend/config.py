@@ -42,7 +42,10 @@ ALLOW_DEV_AGENT_TOKEN = os.environ.get("SAI_PLATFORM_ALLOW_DEV_AGENT_TOKEN", "0"
 # auto (default): Secure cookie whenever the request came over HTTPS (behind a proxy: uvicorn --proxy-headers);
 # 1: always (HTTPS-only deployments); 0: never (not recommended).
 COOKIE_SECURE = os.environ.get("SAI_PLATFORM_COOKIE_SECURE", "auto").lower()
-BRAND_NAME = os.environ.get("SAI_PLATFORM_BRAND", "SAI Platform")         # white-label (M6)
+# the platform's public base URL (https://sai.example.com): the single sign-on redirect URI is built from it; unset,
+# the URL each request came in on is used (behind a proxy: uvicorn --proxy-headers)
+PUBLIC_URL = os.environ.get("SAI_PLATFORM_PUBLIC_URL", "").strip().rstrip("/")
+BRAND_NAME =os.environ.get("SAI_PLATFORM_BRAND", "SAI Platform")         # white-label (M6)
 SIGNING_KEY = os.environ.get("SAI_PLATFORM_SIGNING_KEY", "")                # Ed25519 PEM; generated when unset
 
 

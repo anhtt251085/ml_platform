@@ -2195,11 +2195,90 @@ route(/^\/plan$/, async (el) => {
   if (bs) bs.onclick = async () => { await api("/api/org/brand", { method: "PUT", json: { product_name: $("#bn").value, accent: $("#ba").value, logo_text: $("#bl").value } }); toast("Branding saved"); boot(); };
 });
 
+/* ------------------------------------------------------------------------------------------------ security (user) */
+const when = (t) => t ? new Date(t * 1000).toLocaleString() : "–";
+route(/^\/security$/, async (el) => {
+  const draw = async (flash = "") => {
+    const s = await api("/api/me/security");
+    const m = s.mfa;
+    el.innerHTML = `<div class="page-h"><div><h1>Security</h1><p class="muted">Two-factor sign-in and API tokens for ${esc(ME.email)}.</p></div></div>
+    ${flash}
+    <div class="grid g2"><div class="card"><h2>Two-factor sign-in</h2>
+      ${s.policy.require_2fa ? `<div class="callout info">Your organisation requires two-factor sign-in.</div>` : ""}
+      ${s.policy.sso_required ? `<div class="callout info">Your organisation signs in with single sign-on; your identity provider handles the second factor.</div>` : ""}
+      ${m.enabled ? `<p><span class="badge b-ok">on</span> since ${esc(when(m.enabled_at))} · ${fmt(m.recovery_codes_left)} recovery code(s) left</p>
+        <div class="row"><input id="m2c" placeholder="current code" autocomplete="one-time-code" style="max-width:160px"><button class="btn" id="m2r">New recovery codes</button>${s.policy.require_2fa ? "" : `<button class="btn ghost" id="m2d">Turn off</button>`}</div>`
+        : `<p><span class="badge">off</span> A code from an authenticator app (TOTP) after your password.</p><button class="btn primary" id="m2e">Set up</button>`}
+      <div id="m2box"></div></div>
+    <div class="card"><h2>API tokens</h2><p class="small muted">For CI and scripts: <span class="mono">Authorization: Bearer sai_pat_…</span>. A token acts as you, limited to its scopes, and never more than your role (${esc(ME.role)}). Changes made with a token are written to the audit log.</p>
+      <div class="tbl-wrap"><table class="t"><thead><tr><th>Name</th><th>Scopes</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>
+      ${s.tokens.map((t) => `<tr><td><b>${esc(t.name)}</b><div class="mono small muted">${esc(t.prefix)}…</div></td><td class="small">${t.scopes.map((x) => `<span class="badge">${esc(x)}</span>`).join(" ")}</td><td class="small">${t.revoked ? `<span class="badge b-bad">revoked</span>` : t.active ? esc(when(t.expires)) : `<span class="badge">expired</span>`}</td><td class="small muted">${t.last_used ? `${esc(ago(t.last_used))}${t.last_ip ? ` · ${esc(t.last_ip)}` : ""}` : "never"}</td><td>${t.active ? `<button class="btn sm ghost" data-rv="${esc(t.id)}">Revoke</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="5" class="empty">No tokens</td></tr>`}</tbody></table></div>
+      <h3 style="margin-top:12px">New token</h3>
+      <div class="grid g2"><label class="f">Name<input id="tn" placeholder="e.g. nightly CI"></label><label class="f">Expires in (days)<input id="td" type="number" min="1" max="${esc(s.max_token_days)}" value="90"></label></div>
+      <div class="chips" style="margin-top:6px">${Object.entries(s.scopes).filter(([k]) => k !== "audit:read" || ME.perms.org_admin).map(([k, v]) => `<label class="check small" title="${esc(v)}"><input type="checkbox" class="tsc" value="${esc(k)}" ${k === "read" ? "checked" : ""}>${esc(k)}</label>`).join("")}</div>
+      <div class="row" style="margin-top:8px"><button class="btn primary" id="tc">Create token</button></div><div id="tok"></div></div></div>`;
+    $$("[data-rv]", el).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this token? Anything using it stops working.")) return; await api(`/api/me/tokens/${b.dataset.rv}/revoke`, { method: "POST" }); draw(); }));
+    $("#tc").onclick = () => busy($("#tc"), "Creating…", async () => {
+      try {
+        const t = await api("/api/me/tokens", { json: { name: $("#tn").value, days: Number($("#td").value), scopes: $$(".tsc", el).filter((x) => x.checked).map((x) => x.value) } });
+        await draw(`<div class="callout ok" style="margin-bottom:12px">Token <b>${esc(t.name)}</b> (copy now, it will not be shown again):<div class="log" style="margin-top:6px">${esc(t.token)}</div></div>`);
+      } catch (e) { toast(e.message); }
+    });
+    const box = $("#m2box");
+    if ($("#m2e")) $("#m2e").onclick = async () => {
+      try {
+        const e = await api("/api/me/2fa/enrol", { method: "POST" });
+        box.innerHTML = totpEnrolHtml(e) + `<div class="row"><input id="m2v" placeholder="6-digit code" autocomplete="one-time-code" style="max-width:160px"><button class="btn primary" id="m2ok">Confirm</button></div>`;
+        $("#m2ok").onclick = async () => { try { const r = await api("/api/me/2fa/confirm", { json: { code: $("#m2v").value } }); await draw(recoveryCodesHtml(r.recovery_codes)); } catch (ex) { toast(ex.message); } };
+      } catch (ex) { toast(ex.message); }
+    };
+    if ($("#m2r")) $("#m2r").onclick = async () => { try { const r = await api("/api/me/2fa/recovery-codes", { json: { code: $("#m2c").value } }); await draw(recoveryCodesHtml(r.recovery_codes)); } catch (ex) { toast(ex.message); } };
+    if ($("#m2d")) $("#m2d").onclick = async () => { if (!confirm("Turn off two-factor sign-in?")) return; try { await api("/api/me/2fa/disable", { json: { code: $("#m2c").value } }); toast("Two-factor sign-in is off"); draw(); } catch (ex) { toast(ex.message); } };
+  };
+  await draw();
+});
+
+/* the Admin console's "Security & SSO" tab: organisation policy, OpenID Connect set-up, everyone's API tokens */
+async function adminSecurity(box, redraw) {
+  const [s, toks] = await Promise.all([api("/api/org/security"), api("/api/admin/tokens")]);
+  const o = s.sso;
+  box.innerHTML = `<div class="grid g2"><div class="card"><h2>Single sign-on (OpenID Connect)</h2>
+      <p class="small muted">Register the platform as a web application at your identity provider (Okta, Microsoft Entra ID, Google Workspace, Keycloak, Auth0 …) with this redirect URI, then enter what it gives you.</p>
+      <label class="f">Redirect URI<input readonly class="mono" value="${esc(s.redirect_uri)}"></label>
+      <div class="grid g2" style="margin-top:8px"><label class="f">Issuer URL<input id="si" placeholder="https://login.example.com/realms/acme" value="${esc(o.issuer)}"></label><label class="f">Client ID<input id="sc" value="${esc(o.client_id)}"></label>
+      <label class="f">Client secret<input id="ss" type="password" autocomplete="new-password" placeholder="${o.client_secret_set ? "set (leave empty to keep)" : ""}"></label><label class="f">Allowed email domains<input id="sd" placeholder="example.com, example.de" value="${esc((o.domains || []).join(", "))}"></label>
+      <label class="f">Role of new members<select id="sr">${s.roles.map((r) => `<option ${r === o.default_role ? "selected" : ""}>${esc(r)}</option>`).join("")}</select></label>
+      <label class="check small" style="margin-top:22px"><input type="checkbox" id="se" ${o.enabled || !o.issuer ? "checked" : ""}>Enabled</label></div>
+      <div class="row" style="margin-top:10px"><button class="btn primary" id="ssave">Save</button><button class="btn" id="stest" ${o.issuer ? "" : "disabled"}>Test connection</button></div><div id="sres" class="small" style="margin-top:8px"></div>
+      <p class="small muted" style="margin-top:8px">New people from an allowed domain get an account at their first sign-in (just in time). SAML 2.0 is not offered in this build (see docs/ENTERPRISE.md).</p></div>
+    <div class="card"><h2>Policy</h2>
+      <label class="check"><input type="checkbox" id="p2" ${s.policy.require_2fa ? "checked" : ""}>Require two-factor sign-in for password sign-ins</label>
+      <label class="check" style="margin-top:8px"><input type="checkbox" id="psso" ${s.policy.sso_required ? "checked" : ""} ${s.policy.sso_enabled ? "" : "disabled"}>Require single sign-on (password sign-in off for members; platform admins excepted)</label>
+      <div class="row" style="margin-top:10px"><button class="btn" id="psave">Save policy</button></div></div></div>
+    <div class="card" style="margin-top:16px"><h2>API tokens in this organisation</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Owner</th><th>Name</th><th>Scopes</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>
+      ${toks.map((t) => `<tr><td class="small">${esc(t.email || t.user_id)}</td><td><b>${esc(t.name)}</b><div class="mono small muted">${esc(t.prefix)}…</div></td><td class="small">${t.scopes.map((x) => `<span class="badge">${esc(x)}</span>`).join(" ")}</td><td class="small">${t.revoked ? `<span class="badge b-bad">revoked</span>` : t.active ? esc(when(t.expires)) : `<span class="badge">expired</span>`}</td><td class="small muted">${t.last_used ? esc(ago(t.last_used)) : "never"}</td><td>${t.active ? `<button class="btn sm ghost" data-arv="${esc(t.id)}">Revoke</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No tokens</td></tr>`}</tbody></table></div></div>`;
+  $("#ssave").onclick = () => busy($("#ssave"), "Saving…", async () => {
+    try {
+      await api("/api/org/sso", { method: "PUT", json: { issuer: $("#si").value, client_id: $("#sc").value, client_secret: $("#ss").value, domains: $("#sd").value, default_role: $("#sr").value, enabled: $("#se").checked } });
+      toast("Single sign-on saved"); redraw();
+    } catch (e) { $("#sres").innerHTML = `<div class="callout bad">${esc(e.message)}</div>`; }
+  });
+  $("#stest").onclick = () => busy($("#stest"), "Testing…", async () => {
+    try { const r = await api("/api/org/sso/test", { method: "POST" }); $("#sres").innerHTML = `<div class="callout ok">Reached ${esc(r.issuer)}: ${fmt(r.signing_keys)} signing key(s), algorithms ${esc((r.algorithms || []).join(", ") || "–")}.</div>`; }
+    catch (e) { $("#sres").innerHTML = `<div class="callout bad">${esc(e.message)}</div>`; }
+  });
+  $("#psave").onclick = async () => {
+    try { await api("/api/org/security", { method: "PUT", json: { require_2fa: $("#p2").checked, sso_required: $("#psso").checked } }); toast("Policy saved"); redraw(); }
+    catch (e) { toast(e.message); }
+  };
+  $$("[data-arv]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this token?")) return; await api(`/api/admin/tokens/${b.dataset.arv}/revoke`, { method: "POST" }); redraw(); }));
+}
+
 /* ------------------------------------------------------------------------------------------------ admin */
 route(/^\/admin$/, async (el) => {
   const m = ME;
   if (!m.perms.org_admin) { el.innerHTML = `<div class="callout bad">Only admins can open the admin console (your role: <b>${esc(m.role)}</b>).</div>`; return; }
-  const tabs = [m.perms.org_admin && ["orgs", "Organisations"], m.perms.org_admin && ["users", "Users"], m.perms.farm_admin && ["agents", "Lab agents"], m.perms.org_admin && ["audit", "Audit log"], m.perms.org_admin && ["opgaps", "Operator gaps"], m.perms.org_admin && ["vpc", "VPC workers"], m.perms.platform_admin && ["queue", "Job queue"]].filter(Boolean);
+  const tabs = [m.perms.org_admin && ["orgs", "Organisations"], m.perms.org_admin && ["users", "Users"], m.perms.farm_admin && ["agents", "Lab agents"], m.perms.org_admin && ["audit", "Audit log"], m.perms.org_admin && ["security", "Security & SSO"], m.perms.org_admin && ["opgaps", "Operator gaps"], m.perms.org_admin && ["vpc", "VPC workers"], m.perms.platform_admin && ["queue", "Job queue"]].filter(Boolean);
   let tab = tabs[0][0];
   const draw = async () => {
     el.innerHTML = `<div class="page-h"><div><h1>Admin</h1><p class="muted">${m.mode === "single" ? "Single-organisation install" : "Multi-tenant"} · signed in as ${esc(m.email)} (${esc(m.role)})</p></div></div>
@@ -2253,10 +2332,21 @@ python tools/vpc_worker.py --server ${esc(location.origin)} --secrets vpc-secret
       $$("[data-ad]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this agent token? Its boards go offline.")) return; await api(`/api/admin/agents/${b.dataset.ad}/disable`, { method: "POST" }); draw(); }));
       $("#ac").onclick = async () => { const a = await api("/api/admin/agents", { json: { name: $("#an").value, partner: $("#apn").value } }); $("#atok").innerHTML = `<div class="callout ok" style="margin-top:10px">Token for <b>${esc(a.name)}</b> (copy now, it will not be shown again):<div class="log" style="margin-top:6px">${esc(a.token)}</div></div>`; };
     }
+    if (tab === "security") await adminSecurity(box, draw);
     if (tab === "audit") {
-      const log = await api("/api/admin/audit");
-      box.innerHTML = `<div class="card"><div class="tbl-wrap"><table class="t"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>
+      const [log, orgs] = await Promise.all([api("/api/admin/audit"), m.perms.platform_admin ? api("/api/admin/orgs") : Promise.resolve([])]);
+      const today = new Date().toISOString().slice(0, 10), monthAgo = new Date(Date.now() - 30 * 86400e3).toISOString().slice(0, 10);
+      box.innerHTML = `<div class="card" style="margin-bottom:16px"><h2>Export</h2><p class="small muted">The audit log for a date range (UTC, both days included) as CSV or JSON Lines, oldest first${m.perms.platform_admin ? "; any organisation or all of them" : " for your organisation"}. Also available to scripts with an API token that has the audit:read scope.</p>
+        <div class="row"><label class="f">From<input id="xf" type="date" value="${esc(monthAgo)}"></label><label class="f">To<input id="xt" type="date" value="${esc(today)}"></label><label class="f">Format<select id="xk"><option value="csv">CSV</option><option value="jsonl">JSON Lines</option></select></label>
+        ${m.perms.platform_admin ? `<label class="f">Organisation<select id="xo"><option value="${esc(m.org_id)}">${esc(m.org.name)}</option><option value="*">All organisations</option>${orgs.filter((o) => o.id !== m.org_id).map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select></label>` : ""}
+        <a class="btn" id="xgo" href="#" style="align-self:flex-end">Download</a></div></div>
+      <div class="card"><div class="tbl-wrap"><table class="t"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>
         ${log.map((x) => `<tr><td class="muted small">${new Date(x.ts * 1000).toLocaleString()}</td><td class="small">${esc(x.email || "–")}</td><td><span class="badge">${esc(x.action)}</span></td><td class="mono small">${esc(x.target)}</td><td class="mono small">${esc(x.detail ? JSON.stringify(x.detail) : "")}</td></tr>`).join("")}</tbody></table></div></div>`;
+    }
+    if (tab === "audit") {
+      const upd = () => { const q = new URLSearchParams({ format: $("#xk").value, from: $("#xf").value, to: $("#xt").value }); if ($("#xo")) q.set("org_id", $("#xo").value); $("#xgo").href = `/api/admin/audit/export?${q}`; };
+      ["#xf", "#xt", "#xk", "#xo"].forEach((k) => { if ($(k)) $(k).onchange = upd; });
+      upd();
     }
     if (tab === "queue") {
       const q = await api("/api/admin/queue");
@@ -2278,17 +2368,81 @@ function showLogin(msg) {
   document.body.classList.add("signed-out");
   $("#main").innerHTML = `<div class="login card"><div class="brand" style="padding:0 0 12px"><span class="logo">◆</span><span><b>SAI</b> Platform<small>Sign in to continue</small></span></div>
     <form id="lf" class="stack"><label class="f">Email<input id="le" type="email" autocomplete="username" required></label>
-    <label class="f">Password<input id="lp" type="password" autocomplete="current-password" required></label>
+    <label class="f">Password<input id="lp" type="password" autocomplete="current-password"></label>
     <div id="lerr">${msg ? `<div class="callout bad">${esc(msg)}</div>` : ""}</div><button class="btn primary" type="submit">Sign in</button>
-    <p class="small muted">Accounts are created by your administrator.</p></form></div>`;
+    <button class="btn" type="button" id="lsso">Sign in with SSO</button>
+    <p class="small muted">Accounts are created by your administrator. If your organisation uses single sign-on, enter your email and choose "Sign in with SSO".</p></form></div>`;
+  const err = (m) => { $("#lerr").innerHTML = `<div class="callout bad">${esc(m)}</div>`; };
+  $("#lsso").onclick = async () => {
+    const email = $("#le").value.trim();
+    if (!email) { err("Enter your work email first."); return; }
+    try {
+      const d = await api(`/api/auth/sso/discover?email=${encodeURIComponent(email)}`, { anyPage: true });
+      if (!d.sso) { err("No single sign-on is set up for this email domain: sign in with your password."); return; }
+      location.href = `${d.start}?next=${encodeURIComponent("/" + (location.hash || "#/"))}`;
+    } catch (e) { if (!(e instanceof Stale)) err(e.message); }
+  };
   $("#lf").onsubmit = async (e) => {
     e.preventDefault();
-    try { await api("/api/auth/login", { json: { email: $("#le").value, password: $("#lp").value }, anyPage: true }); document.body.classList.remove("signed-out"); boot(); }
-    catch (err) { if (!(err instanceof Stale)) $("#lerr").innerHTML = `<div class="callout bad">${esc(err.message)}</div>`; }
+    if (!$("#lp").value) { err("Enter your password (or use Sign in with SSO)."); return; }
+    try {
+      const r = await api("/api/auth/login", { json: { email: $("#le").value, password: $("#lp").value }, anyPage: true });
+      if (r.mfa_required) return showMfaStep(r.mfa_token);
+      if (r.mfa_enrol_required) return showMfaEnrol(r.mfa_token);
+      document.body.classList.remove("signed-out"); boot();
+    } catch (ex) { if (!(ex instanceof Stale)) err(ex.message); }
   };
 }
 
+function showMfaStep(ticket) {
+  $("#main").innerHTML = `<div class="login card"><h2>Two-factor sign-in</h2>
+    <form id="mf" class="stack"><label class="f">Code from your authenticator app (or a recovery code)<input id="mc" autocomplete="one-time-code" inputmode="text" required></label>
+    <div id="merr"></div><button class="btn primary" type="submit">Verify</button><a href="#" id="mback" class="small">Back to sign-in</a></form></div>`;
+  $("#mc").focus();
+  $("#mback").onclick = (e) => { e.preventDefault(); showLogin(); };
+  $("#mf").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api("/api/auth/2fa", { json: { mfa_token: ticket, code: $("#mc").value }, anyPage: true });
+      if (r.recovery_codes_left !== undefined && r.recovery_codes_left < 3) toast(`Only ${r.recovery_codes_left} recovery code(s) left: make new ones under Security.`);
+      document.body.classList.remove("signed-out"); boot();
+    } catch (ex) { if (!(ex instanceof Stale)) $("#merr").innerHTML = `<div class="callout bad">${esc(ex.message)}</div>`; }
+  };
+}
+
+function recoveryCodesHtml(codes) {
+  return `<div class="callout ok" style="margin-top:10px"><b>Recovery codes</b> — each works once if you lose your phone. Store them now; they will not be shown again.<div class="log" style="margin-top:6px">${codes.map(esc).join("\n")}</div></div>`;
+}
+
+function totpEnrolHtml(e) {
+  return `<p class="small">Add this account to an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, …): open the <b>otpauth</b> link on your phone, turn it into a QR code with your password manager, or type the secret.</p>
+    <label class="f">Secret<input readonly class="mono" value="${esc(e.secret)}"></label>
+    <label class="f">otpauth URI<input readonly class="mono" value="${esc(e.otpauth_uri)}"></label>
+    <p class="small"><a href="${esc(e.otpauth_uri)}">Open in authenticator app</a></p>`;
+}
+
+async function showMfaEnrol(ticket) {
+  let e;
+  try { e = await api("/api/auth/2fa/enrol", { json: { mfa_token: ticket }, anyPage: true }); }
+  catch (ex) { showLogin(ex.message); return; }
+  $("#main").innerHTML = `<div class="login card"><h2>Set up two-factor sign-in</h2><p class="small muted">Your organisation requires a second factor for every sign-in.</p>
+    ${totpEnrolHtml(e)}<form id="ef" class="stack"><label class="f">Enter the 6-digit code it shows<input id="ec" autocomplete="one-time-code" inputmode="numeric" required></label>
+    <div id="eerr"></div><button class="btn primary" type="submit">Confirm and sign in</button></form><div id="ecodes"></div></div>`;
+  $("#ef").onsubmit = async (ev) => {
+    ev.preventDefault();
+    try {
+      const r = await api("/api/auth/2fa/enrol/confirm", { json: { mfa_token: ticket, code: $("#ec").value }, anyPage: true });
+      $("#ef").hidden = true;
+      $("#ecodes").innerHTML = recoveryCodesHtml(r.recovery_codes) + `<button class="btn primary" id="econt" style="margin-top:10px">I stored them — continue</button>`;
+      $("#econt").onclick = () => { document.body.classList.remove("signed-out"); boot(); };
+    } catch (ex) { if (!(ex instanceof Stale)) $("#eerr").innerHTML = `<div class="callout bad">${esc(ex.message)}</div>`; }
+  };
+}
+
+
 async function boot() {
+  const ssoErr = new URLSearchParams(location.search).get("sso_error");     // a failed single sign-on comes back here
+  if (ssoErr) { history.replaceState(null, "", location.pathname + (location.hash || "#/")); showLogin(`Single sign-on failed: ${ssoErr}`); return; }
   try { ME = await api("/api/me"); } catch { return; }
   document.body.classList.remove("signed-out");
   $$("[data-perm]").forEach((a) => (a.hidden = !a.dataset.perm.split("|").some((p) => ME.perms[p])));

@@ -160,6 +160,29 @@ MIGRATIONS.append("""
     CREATE INDEX audit_target_i ON audit(target, ts);
     """)
 
+# enterprise access (round 17): per-organisation security policy and single sign-on (OIDC / SAML), the SSO login
+# states (state, nonce, PKCE verifier; single use), linked IdP identities, TOTP two-factor login with hashed recovery
+# codes and short-lived second-step challenges, and scoped personal API tokens for CI
+MIGRATIONS.append("""
+    CREATE TABLE org_security (org_id TEXT PRIMARY KEY, require_2fa INTEGER DEFAULT 0, sso_required INTEGER DEFAULT 0,
+                               sso_kind TEXT, sso_enabled INTEGER DEFAULT 0, sso_config TEXT, sso_secret TEXT,
+                               updated REAL, updated_by TEXT);
+    CREATE TABLE sso_states (state_hash TEXT PRIMARY KEY, org_id TEXT, nonce TEXT, verifier TEXT, next TEXT,
+                             created REAL, expires REAL);
+    CREATE TABLE sso_identities (issuer TEXT, subject TEXT, user_id TEXT, org_id TEXT, created REAL, last_login REAL,
+                                 PRIMARY KEY (issuer, subject));
+    CREATE TABLE user_mfa (user_id TEXT PRIMARY KEY, secret TEXT, enabled INTEGER DEFAULT 0, last_step INTEGER DEFAULT 0,
+                           created REAL, enabled_at REAL);
+    CREATE TABLE mfa_recovery (user_id TEXT, code_hash TEXT, used REAL);
+    CREATE INDEX mfa_recovery_i ON mfa_recovery(user_id);
+    CREATE TABLE mfa_challenges (token_hash TEXT PRIMARY KEY, user_id TEXT, purpose TEXT, created REAL, expires REAL,
+                                 attempts INTEGER DEFAULT 0);
+    CREATE TABLE api_tokens (id TEXT PRIMARY KEY, user_id TEXT, org_id TEXT, name TEXT, token_hash TEXT UNIQUE,
+                             prefix TEXT, scopes TEXT, created REAL, expires REAL, last_used REAL, last_ip TEXT,
+                             revoked REAL);
+    CREATE INDEX api_tokens_user_i ON api_tokens(user_id);
+    """)
+
 
 def postgres() -> bool:
     return bool(config.DB_URL)
