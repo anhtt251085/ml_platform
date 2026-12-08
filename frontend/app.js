@@ -1624,7 +1624,8 @@ route(/^\/automl$/, async (el) => {
         <div class="grid g2"><label class="f">Search strategy<select id="asmp"><option value="tpe">TPE (model-based)</option><option value="random">random</option><option value="evolution">evolution (architecture search: tick nas1d)</option></select></label>
           <div class="small" style="padding-top:18px"><label><input type="checkbox" id="aadv"> let the advisor propose settings</label> · <label title="noise, gain / offset drift, a dead channel, speed change and the physics model, on extra copies of the training windows"><input type="checkbox" id="aaug"> train with field variation</label> · <label title="rank configurations by the mean of clean and field-perturbed validation scores (declared, shown as the metric basis)"><input type="checkbox" id="arob"> select on robustness</label> · <label><input type="checkbox" id="ai4"> also report INT4 (research)</label></div></div>
       </div></details>
-      <button class="btn primary" id="ago">Start study</button></div></div>
+      <div class="row"><button class="btn" id="apvb" title="What the study would try first: each family's first configuration, its board fit before training and an accuracy prior from the benchmark">Preview</button><button class="btn primary" id="ago">Start study</button></div>
+      <div id="apv"></div></div></div>
     <div class="card"><h2>Forecasting (time series)</h2><div class="stack">
       <p class="small muted">Long-format data: one row per series and time (columns such as <span class="mono">series, time, value</span>). The last horizon of every series is the sealed test; development uses rolling-origin backtests. On-device forecasters (exponential smoothing, Theta, a per-series online bank) export as C for any MCU.</p>
       <label class="f">Time-series dataset<select id="fds">${dsets.filter((d) => d.kind === "series").map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${fmt(d.n_series)} series, ${fmt(d.n)} points)</option>`).join("") || `<option value="">none yet: upload or generate one</option>`}</select></label>
@@ -1679,6 +1680,26 @@ route(/^\/automl$/, async (el) => {
     const j = await api("/api/automl/studies", { json: { dataset_id: $("#fds").value, preset: $("#ap").value, deployable_only: $("#fdep").checked,
       horizon: +$("#fh").value || 12, season: +$("#fs").value || null, max_trials: +$("#fmt").value || null } });
     location.hash = `#/automl/${j.id}`;
+  });
+  // preview (before "Start study"): families in the defaults stage's order, their first configuration's board fit
+  // (SAI's plan, or the C front end's estimate only when SAI is unavailable: flagged) and the benchmark's prior
+  const pvBoard = (b) => {
+    if (!b || (b.ram_total_bytes == null && b.ram_bytes == null)) return `<span class="small muted" title="${esc((b && b.reason) || "")}">unknown</span>`;
+    const ram = b.ram_total_bytes != null ? b.ram_total_bytes : b.ram_bytes, fl = b.flash_total_bytes != null ? b.flash_total_bytes : b.flash_bytes;
+    const st = b.prescreen === "fails" ? `<span class="badge b-bad">does not fit</span>` : b.prescreen === "passes" ? `<span class="badge b-ok">fits</span>` : `<span class="badge b-warn">unknown fit</span>`;
+    const why = [...(b.violations || []), ...(b.constraint_violations || [])].join("; ");
+    return `${esc(bytes(ram))} RAM · ${esc(bytes(fl))} flash · ${esc(ms(b.latency_ms))} ${st}${b.status === "frontend_only" ? ` <span class="badge b-warn" title="${esc(b.reason || "")}">front end only (no SAI)</span>` : ""}${why ? `<div class="small" style="color:var(--bad)">${esc(why)}</div>` : ""}`;
+  };
+  const pvPrior = (p) => p ? `<span title="${esc(p.note)}: ${esc(p.datasets.join(", "))}">${esc(pct(p.low))}–${esc(pct(p.high))} <span class="muted">(median ${esc(pct(p.median))})</span></span>${p.after_search ? `<div class="small muted" title="${esc(p.after_search.note)}">after a smoke search: ${esc(pct(p.after_search.low))}–${esc(pct(p.after_search.high))}</div>` : ""}` : `<span class="small muted">no benchmark prior</span>`;
+  const pvCfg = (c) => Object.entries(c || {}).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(" ");
+  $("#apvb").onclick = () => busy($("#apvb"), "Previewing…", async () => {
+    const cons = { max_ram_bytes: +$("#acr").value || null, max_flash_bytes: +$("#acf").value || null, max_latency_ms: +$("#acl").value || null };
+    const pv = await api("/api/automl/preview", { json: { dataset_id: $("#ad").value, deployable_only: $("#adep").checked,
+      models: $$("[data-ac]").filter((x) => x.checked).map((x) => x.dataset.ac), targets: $$("[data-at]").filter((x) => x.checked).map((x) => x.dataset.at), constraints: cons } });
+    const tg = pv.targets || [];
+    $("#apv").innerHTML = `<div class="tbl-wrap" style="margin-top:10px"><table class="t"><thead><tr><th>#</th><th>Family · first configuration</th>${tg.map((t) => `<th>${esc(t)} (pre-screen)</th>`).join("")}<th>Expected accuracy (prior)</th></tr></thead><tbody>${(pv.families || []).map((f) => `<tr><td>${esc(f.order)}</td><td><b>${esc(f.candidate)}</b>${f.first ? ` <span class="badge b-info" title="best deployable method of the benchmark (docs/BENCHMARK.md): tried first">tried first</span>` : ""}<div class="small muted mono">${pvCfg(f.config)}</div>${f.fallback_from ? `<div class="small muted">${esc(`the benchmark configuration does not fit on ${tg[0] || "the board"}: a smaller streaming ring (max_channels ${f.config.max_channels || "all"}, max_dilation ${f.config.max_dilation || "any"})`)}</div>` : ""}</td>${tg.map((t) => `<td class="small">${pvBoard((f.boards || {})[t])}</td>`).join("")}<td class="small">${pvPrior(f.prior)}</td></tr>`).join("")}</tbody></table></div>
+      ${(pv.skipped || []).length ? `<p class="small muted">Not run: ${(pv.skipped || []).map((s) => `${esc(s.candidate)} (${esc(s.reason)})`).join("; ")}</p>` : ""}
+      ${(pv.notes || []).map((n) => `<p class="small muted">${esc(n)}</p>`).join("")}`;
   });
   $("#ago").onclick = () => busy($("#ago"), "Starting…", async () => {
     const cons = { max_ram_bytes: +$("#acr").value || null, max_flash_bytes: +$("#acf").value || null, max_latency_ms: +$("#acl").value || null };

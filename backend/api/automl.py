@@ -58,6 +58,33 @@ class AutoMLIn(BaseModel):
     arch_structure: bool = True               # also search their depth / kernel sizes / dilation (not only width)
 
 
+class AutoMLPreviewIn(BaseModel):
+    dataset_id: str
+    targets: list[str] = []
+    constraints: dict = {}
+    models: list[str] | None = None
+    deployable_only: bool = True
+
+
+@app.post("/api/automl/preview")
+def automl_preview(body: AutoMLPreviewIn, u: dict = Depends(auth.require("research"))):
+    """Before a study starts: the candidate families it would try (defaults-stage order and configuration), each
+    with its pre-screen board fit and an accuracy prior from the benchmark (backend/automl_preview)."""
+    from .. import automl_bridge, automl_preview as ap
+    d = _ds(body.dataset_id, u)
+    try:
+        h, task = automl_bridge.handle_for(body.dataset_id, d)
+    except (ValueError, data.DataError) as e:
+        _bad(e)
+    cons = {k: v for k, v in (body.constraints or {}).items() if v}
+    bad = [k for k, v in cons.items() if k not in ("max_ram_bytes", "max_flash_bytes", "max_latency_ms", "max_params")
+           or not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0]
+    if bad:
+        raise HTTPException(400, f"constraints: unknown or not a positive number: {', '.join(map(str, bad))[:200]}")
+    return ap.preview(h, task, body.targets, cons, body.models, body.deployable_only,
+                      workdir=config.DATA_DIR / "automl_preview" / str(u.get("org_id") or "default"))
+
+
 @app.post("/api/automl/studies")
 def automl_start(body: AutoMLIn, u: dict = Depends(auth.require("research"))):
     from .. import automl_bridge

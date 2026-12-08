@@ -35,16 +35,17 @@ BENCH = r"""
 #include "vec.h"
 static void puts_(const char *s) { while (*s) port_putc(*s++); }
 static void putu(uint32_t v) { char b[11]; int i = 10; b[i] = 0; do { b[--i] = (char)('0' + v % 10u); v /= 10u; } while (v); puts_(b + i); }
-static int16_t ring[SAI_FRONTEND_CHANNELS * SAI_FRONTEND_RING_LEN];
+static int16_t ring[SAI_FRONTEND_RING_CHANNELS * SAI_FRONTEND_RING_LEN];
 static uint16_t counts[NF];
 static float out[NF];
 int main(void) {
     port_init();
     sai_minirocket_stream_t s;
-    if (sai_minirocket_stream_init(&s, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_STRIDE,
+    if (sai_minirocket_stream_init_remap(&s, SAI_FRONTEND_CHANNELS, SAI_FRONTEND_RAW_LENGTH, SAI_FRONTEND_STRIDE,
             (int)(sizeof sai_frontend_units / sizeof sai_frontend_units[0]), sai_frontend_units,
-            sai_frontend_thresholds, sai_frontend_channels, sai_frontend_qa, sai_frontend_qb, sai_frontend_feat_a,
-            sai_frontend_feat_b, ring, SAI_FRONTEND_RING_LEN, counts)) { puts_("BAD\n"); port_exit(1); }
+            sai_frontend_thresholds, sai_frontend_ring_chans, sai_frontend_qa, sai_frontend_qb, sai_frontend_feat_a,
+            sai_frontend_feat_b, ring, SAI_FRONTEND_RING_LEN, counts, sai_frontend_ring_src,
+            SAI_FRONTEND_RING_CHANNELS)) { puts_("BAD\n"); port_exit(1); }
     uint32_t best = 0xffffffffu;
     for (int w = 0; w < 2; w++) {
         uint32_t t0 = port_cycles();
@@ -70,12 +71,17 @@ CONFIGS = [(c, t, f, k, md, s, sel, seed)
                                     (6720, 0.05, 8, 1, "units"), (6720, 0.05, 8, 2, "units"),
                                     (840, 0.25, 4, 4, "units"), (3360, 0.05, 0, 1, "units"),
                                     (840, 0.2, 8, 1, "unsorted"), (6720, 0.05, 8, 2, "unsorted")]]
+# many-channel data with the channel remap (round 17): the units read a few of 12 / 24 channels
+CONFIGS += [(c, t, 6720, 0.05, 8, s, sel, 20 + i)
+            for i, (c, t, s, sel) in enumerate([(24, 51, 1, "units:4"), (24, 51, 2, "units:2"), (12, 100, 1, "units:3"),
+                                                (24, 51, 1, "units"), (12, 100, 2, "units:6")])]
 
 
 def columns(p: dict, T: int, C: int) -> list:
     """The cost model's terms for one configuration (STREAM_COST order)."""
-    from sai_automl.adapters.rocket import stream_evaluations
+    from sai_automl.adapters.rocket import ring_channels, stream_evaluations
     ev = stream_evaluations(p, T)
+    C = len(ring_channels(p))                # the per-sample loop normalises the ring's channels only (round 17)
     g = sum(n for n, _ in ev["groups"])
     gc = sum(n * nch for n, nch in ev["groups"])
     u = sum(n for n, _, _ in ev["units"])
@@ -93,7 +99,13 @@ def measure(cfg, work: Path) -> tuple[list, int]:
     C, T, nfeat, keep, md, stride, sel, seed = cfg
     rng = np.random.default_rng(seed)
     X = (rng.normal(0, 1, (2, C, T)) + np.sin(np.arange(T) / 5)).astype(np.float32)
-    p = minirocket_fit(X, nfeat, seed, "int", "unit", md, stride)
+    mc = int(sel.split(":")[1]) if ":" in sel else 0
+    if mc:                                   # the units read mc of the C channels (max_channels): ring remap
+        chosen = sorted(rng.choice(C, mc, replace=False).tolist())
+        p = minirocket_fit(X[:, chosen], nfeat, seed, "int", "unit", md, stride)
+        p["units"] = [{**u, "channels": [chosen[c] for c in u["channels"]]} for u in p["units"]]
+    else:
+        p = minirocket_fit(X, nfeat, seed, "int", "unit", md, stride)
     n_keep = max(8, int(round(keep * p["n_features"])))
     if sel == "spread":                      # features spread at random (units with one or a few thresholds)
         cols = np.sort(rng.choice(p["n_features"], n_keep, replace=False))

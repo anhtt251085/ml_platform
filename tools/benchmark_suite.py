@@ -19,6 +19,13 @@ signed-rank p-values against cnn1d. Resources: SAI's plan on the MD6605 for ever
 (RAM / flash / latency of the model; the C front end added for MiniRocket).
 
     python tools/benchmark_suite.py [--jobs 4] [--only GunPoint ...] [--no-sai] [--recost]
+    python tools/benchmark_suite.py --search [--only NATOPS ...] [--trials 8] [--search-seeds 17] [--families ...]
+
+`--search` (round 17) replaces the fixed configurations by a small AutoML study per (dataset, family): the engine's
+smoke preset with a few configurations, inline backend, the official TRAIN split as development data and TEST as the
+sealed test, every configuration pre-screened for the MD6605 (SAI + C front end, or the front end's estimate alone
+without SAI). It writes the report's second section ("Benchmark with search") and keeps the first; cached in
+var/benchmark_search_cache.jsonl, the studies themselves run in the scratch data directory.
 
 Results of every run are cached (var/benchmark_cache.jsonl), so an interrupted run resumes. `--only` runs some
 datasets and merges them with the previous results (docs/BENCHMARK.json); `--replace` writes only those datasets.
@@ -271,6 +278,213 @@ def plan_costing(prev: dict, datasets: list, recost: list, done: dict) -> tuple[
     return res, missing
 
 
+# ---- benchmark with search (round 17) ---------------------------------------------------------------------------------
+SEARCH_FAMILIES = ["minirocket", "cnn1d"]
+SEARCH_CACHE = ROOT / "var" / "benchmark_search_cache.jsonl"
+SEARCH_HEAD = "## Benchmark with search"
+
+
+class Md6605FrontEndProfiler:
+    """The search's deployment profiler: SAI's plan + the C front end when SAI is available (what the platform
+    registers), else the C front end's estimate alone for ROCKET / MiniRocket (its RAM must fit the MD6605's 2 KB of
+    application memory; the head is not costed) and unknown resources for the others (no pre-screen)."""
+    name = "bench_md6605"
+
+    def __init__(self, workdir: Path):
+        from backend import automl_bridge, sai_engine
+        self.sai = automl_bridge.SaiProfiler(workdir) if sai_engine.available() else None
+
+    def evaluate(self, candidate_id, cfg, input_spec, targets):
+        if self.sai:
+            return self.sai.evaluate(candidate_id, cfg, input_spec, targets)
+        from backend import automl_bridge
+        fe = input_spec.get("front_end")
+        out = {}
+        for t in targets:
+            if isinstance(fe, dict):
+                rep = automl_bridge.add_frontend({"ram_bytes": 0, "flash_bytes": 0}, fe, t)
+                rep.update(status="frontend_only", reason="no SAI: the C front end's estimate only")
+                out[t] = rep
+            else:
+                out[t] = {"status": "unknown", "reason": "no SAI on this machine"}
+        return out
+
+
+def _search_handle(name: str, out: Path) -> tuple[dict, Path]:
+    """(engine handle, split manifest CSV): the official TRAIN rows are the study's development data, TEST its
+    sealed test (demo tasks: the independent train / test draws)."""
+    if name.startswith("demo:"):
+        Xtr, ytr, Xte, yte, _ = load(name)
+        X, y = np.concatenate([Xtr, Xte]), np.concatenate([ytr, yte])
+        classes = np.unique(y)
+        h = {"X": X.astype(np.float32), "y": np.searchsorted(classes, y), "classes": [str(c) for c in classes],
+             "groups": np.arange(len(X))}
+        man = {str(i): ("dev" if i < len(Xtr) else "test") for i in range(len(X))}
+    else:
+        from sai_automl import public
+        u = public.ucr(name)
+        h, man = u["handle"], u["manifest"]
+        h = {**h, "X": h["X"].astype(np.float32)}
+    p = out / "manifests" / f"{name.replace(':', '_')}.csv"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("unit,partition\n" + "\n".join(f"{u},{v}" for u, v in man.items()) + "\n")
+    return h, p
+
+
+def run_search(job: tuple) -> dict:
+    """One (dataset, family, seed): a smoke AutoML study restricted to the family (inline backend, `trials`
+    configurations, the defaults stage first), frozen and scored once on the official TEST split."""
+    name, family, seed, trials, root = job
+    import torch
+    torch.set_num_threads(1)
+    from backend import automl_bridge, features
+    automl_bridge.engine()
+    from sai_automl import config as C
+    from sai_automl import profiler
+    from sai_automl.study import SEARCH_STAGES, InlineExecutor, Study
+    out = Path(root)
+    profiler.register("bench_md6605", Md6605FrontEndProfiler(out / "profile"))
+    h, man = _search_handle(name, out)
+    sid = "".join(ch if ch.isalnum() else "_" for ch in f"{name}_{family}_{seed}")
+    t0 = time.time()
+    cfg = C.validate({"schema_version": 1, "study": sid, "task": "sequence_classification", "data": {"handle": True},
+                      "protocol": {"seeds": [seed], "test": "manifest", "split_manifest": str(man)},
+                      "models": [family],
+                      "search": {"preset": "smoke", "max_trials": int(trials), "seed": seed},
+                      "execution": {"backend": "inline", "cpu_threads_per_trial": 1},
+                      "deployment": {"profiler": "bench_md6605", "targets": ["md6605"], "deployable_only": True}})
+    st = Study.create(cfg, out / "studies", handle=h)
+    st.run(InlineExecutor())
+    st.freeze()
+    r = st.evaluate_sealed()
+    trials_ = st.store.trials()
+    sel = json.loads((st.dir / "selection_manifest.json").read_text())
+    row = {"dataset": name, "family": family, "seed": seed, "accuracy": float(r["metrics"]["accuracy"]),
+           "primary": r["primary"], "primary_metric": st.primary, "config": sel.get("config"),
+           "trials": sum(1 for t in trials_ if t["status"] == "COMPLETED" and t["stage"] in SEARCH_STAGES),
+           "prescreened": sum(1 for t in trials_ if (t["reason"] or "").startswith("pre-screen")),
+           "seconds": round(time.time() - t0, 1), "shape": list(h["X"].shape[1:]), "classes": len(h["classes"])}
+    fj = st.dir / "final" / "model" / "frontend.json"
+    if family == "minirocket" and fj.exists():     # the frozen front end's MD6605 RAM (streaming when integer)
+        p = json.loads(fj.read_text())
+        C_, T_ = row["shape"]
+        fe = {"type": "minirocket", "raw_length": T_, "channels": C_, "params": p,
+              **({"input": "int16", "input_scale": 1.0} if p.get("arith") == "int" else {})}
+        fr = features.resources(fe, C_)
+        row["frontend"] = {"ram_bytes": fr["ram_bytes"], "raw_bytes": fr["raw_bytes"], "kind": fr["kind"],
+                           "ring_channels": len(features.ring_channels(fe)) if p.get("arith") == "int" else C_,
+                           "fits_md6605": fr["ram_bytes"] <= 2048, "minstr": round(fr["ops"] / 1e6, 3)}
+    return row
+
+
+def search_markdown(sr: dict, fixed: dict) -> str:
+    """The second section of docs/BENCHMARK.md: per dataset and family, the test accuracy after a smoke search
+    next to the family's fixed configuration."""
+    rows = sr.get("runs") or []
+    acc: dict = {}
+    for r in rows:
+        acc.setdefault((r["dataset"], r["family"]), []).append(r)
+    fixed_acc: dict = {}
+    for r in fixed.get("runs") or []:
+        fixed_acc.setdefault((r["dataset"], r["method"]), []).append(r["accuracy"])
+    fams = sr.get("families") or SEARCH_FAMILIES
+    lines = ["", SEARCH_HEAD, "",
+             f"Generated by `tools/benchmark_suite.py --search` on {sr.get('generated', '?')}. Per dataset and family a "
+             f"small AutoML study instead of a fixed configuration: preset smoke, at most {sr.get('trials')} "
+             "configurations (the defaults stage first: for MiniRocket the benchmark configuration above), inline "
+             f"backend, seed(s) {', '.join(map(str, sr.get('seeds') or []))}, selection on the development folds "
+             "(macro-F1) of the official TRAIN split, scored once on the official TEST split (accuracy). The search "
+             "pre-screens every configuration for the MD6605: "
+             + ("with SAI's plan + the C front end." if sr.get("sai") else
+                "SAI was not available, so only the C front end's estimate (it must fit the 2 KB of application "
+                "RAM; the head is not costed) - the CNN is not pre-screened.") + " MiniRocket's space includes "
+             "`max_channels` (round 17: the units read at most 12 / 8 / 4 / 2 channels and the streaming front end "
+             "keeps a ring for those only) and max dilation 2; when the benchmark configuration does not fit, the "
+             "defaults stage tries smaller streaming rings of it, largest first. Front-end RAM: the frozen model's "
+             "streaming (integer) or batch (float) C front end, without the head.", "",
+             "| Dataset | C × T, classes | " + " | ".join(f"{f} fixed | {f} search" for f in fams)
+             + " | MiniRocket selected (front-end RAM, ring channels) |", "|---|---|" + "---|---|" * len(fams) + "---|"]
+    datasets = list(dict.fromkeys(r["dataset"] for r in rows))
+    means = {f: ([], []) for f in fams}
+    for d in datasets:
+        any_r = next(r for r in rows if r["dataset"] == d)
+        cells = []
+        for f in fams:
+            fx = fixed_acc.get((d, f))
+            se = [r["accuracy"] for r in acc.get((d, f), [])]
+            cells += [f"{np.mean(fx):.3f}" if fx else "–", f"{np.mean(se):.3f}" if se else "–"]
+            if fx and se:
+                means[f][0].append(np.mean(fx))
+                means[f][1].append(np.mean(se))
+        mr = (acc.get((d, "minirocket")) or [{}])[0]
+        fr = mr.get("frontend") or {}
+        cfg = mr.get("config") or {}
+        sel = (f"{cfg.get('features')} × {cfg.get('keep')}, {cfg.get('arith')}, md {cfg.get('max_dilation')}"
+               + (f", max_channels {cfg['max_channels']}" if cfg.get("max_channels") else "")
+               + (f" ({fr['ram_bytes']:,} B{'' if fr.get('fits_md6605') else ', does not fit'}, {fr['ring_channels']})"
+                  if fr else "")) if cfg else "–"
+        (c, t), k = any_r["shape"], any_r["classes"]
+        lines.append(f"| {d} | {c} × {t}, {k} | " + " | ".join(cells) + f" | {sel} |")
+    lines += ["", "Mean over the datasets with both: " + "; ".join(
+        f"{f} fixed {np.mean(a):.3f} vs search {np.mean(b):.3f} ({len(a)} datasets)" for f, (a, b) in means.items() if a)
+        + ". Fixed = the configuration of the first section (mean of its seeds); search = the frozen study's test "
+        "accuracy. The CNN's search runs the smoke preset's 12 epochs (the fixed CNN trains 40-400 epochs)."]
+    if sr.get("notes"):
+        lines += [""] + [f"- {n}" for n in sr["notes"]]
+    return "\n".join(lines) + "\n"
+
+
+def _with_search(md: str, sr: dict | None, fixed: dict) -> str:
+    """The fixed-config markdown with the search section (replaced, or appended)."""
+    i = md.find("\n" + SEARCH_HEAD)
+    base = md if i < 0 else md[:i].rstrip("\n") + "\n"
+    return base + search_markdown(sr, fixed) if sr and sr.get("runs") else base
+
+
+def main_search(a, prev: dict, prev_path: Path):
+    datasets = a.only or ["GunPoint", "ECG200", "CBF", "SyntheticControl", "BasicMotions", "ERing", "RacketSports",
+                          "NATOPS"]
+    seeds = a.search_seeds
+    fams = a.families or SEARCH_FAMILIES
+    root = Path(os.environ.get("SAI_PLATFORM_DATA") or ROOT / "var") / "benchmark_search"
+    root.mkdir(parents=True, exist_ok=True)
+    for d in datasets:                        # download / cache once in this process
+        _search_handle(d, root)
+    SEARCH_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    done = {}
+    if SEARCH_CACHE.exists():
+        for ln in SEARCH_CACHE.read_text().splitlines():
+            r = json.loads(ln)
+            if r.get("max_trials") == a.trials:
+                done[(r["dataset"], r["family"], r["seed"])] = r
+    todo = [(d, f, s, a.trials, str(root)) for d in datasets for f in fams for s in seeds if (d, f, s) not in done]
+    print(f"search: {len(done)} cached, {len(todo)} studies to run", flush=True)
+    with ProcessPoolExecutor(a.jobs) as ex, SEARCH_CACHE.open("a") as f:
+        futs = {ex.submit(run_search, j): j for j in todo}
+        from concurrent.futures import as_completed
+        for fu in as_completed(futs):
+            j = futs[fu]
+            try:
+                r = {**fu.result(), "max_trials": a.trials}
+            except Exception as e:            # noqa: BLE001 - reported, the others go on
+                print(f"{j[0]} {j[1]} {j[2]} failed: {type(e).__name__}: {e}", flush=True)
+                continue
+            done[(r["dataset"], r["family"], r["seed"])] = r
+            f.write(json.dumps(r, default=float) + "\n")
+            f.flush()
+            print(f"{r['dataset']:24s} {r['family']:12s} {r['seed']} acc {r['accuracy']:.3f} ({r['seconds']} s, "
+                  f"{r['trials']} trials, {r['prescreened']} pre-screened)", flush=True)
+    from backend import sai_engine
+    sr = {"generated": time.strftime("%Y-%m-%d"), "trials": a.trials, "seeds": seeds, "families": fams,
+          "sai": sai_engine.available(),
+          "runs": [r for k, r in done.items() if k[0] in datasets and k[1] in fams and k[2] in seeds]}
+    prev = {**prev, "search": sr}
+    prev_path.write_text(json.dumps(prev, indent=1, default=float))
+    md = Path(a.out).read_text() if Path(a.out).exists() else ""
+    Path(a.out).write_text(_with_search(md, sr, prev))
+    print(search_markdown(sr, prev))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--jobs", type=int, default=4)
@@ -281,6 +495,13 @@ def main():
                     "(default: reuse the previous ones and cost only the missing pairs)")
     ap.add_argument("--replace", action="store_true",
                     help="with --only: write only these datasets (default: merge with the previous results)")
+    ap.add_argument("--search", action="store_true",
+                    help="benchmark with search: a small AutoML study per (dataset, family) instead of the fixed "
+                         "configurations (default datasets: 8 of the suite; --only to choose); writes the second "
+                         "section of the report")
+    ap.add_argument("--trials", type=int, default=8, help="--search: configurations per study (smoke preset)")
+    ap.add_argument("--search-seeds", type=int, nargs="*", default=[17], help="--search: study seeds")
+    ap.add_argument("--families", nargs="*", help=f"--search: engine families (default {' '.join(SEARCH_FAMILIES)})")
     ap.add_argument(_toolenv.USE_PLATFORM_DATA, action="store_true", help=_toolenv.HELP)
     a = ap.parse_args()
     prev_path = Path(a.out).with_suffix(".json")
@@ -290,7 +511,9 @@ def main():
             prev = json.loads(prev_path.read_text())
         except ValueError:
             print(f"ignoring unreadable {prev_path}", flush=True)
-    datasets = a.only or (UCR + UEA + [f"demo:{d}" for d in DEMO])
+    if a.search:
+        return main_search(a, prev, prev_path)
+    datasets =a.only or (UCR + UEA + [f"demo:{d}" for d in DEMO])
     sources = {}
     for d in datasets:                        # download / cache in this process (and drop unloadable ones)
         try:
@@ -332,10 +555,12 @@ def main():
         else:
             print("SAI not available: no resource columns for the missing pairs", flush=True)
     st = stats(rows, datasets)
-    Path(a.out).write_text(table(rows, res, st, sources))
-    Path(a.out).with_suffix(".json").write_text(json.dumps(
-        {"stats": st, "resources": res, "sources": sources,
-         "runs": [{k: v for k, v in r.items() if k != "params"} for r in rows]}, indent=1, default=float))
+    out_j = {"stats": st, "resources": res, "sources": sources,
+             "runs": [{k: v for k, v in r.items() if k != "params"} for r in rows]}
+    if prev.get("search"):                    # the search section (--search) is kept
+        out_j["search"] = prev["search"]
+    Path(a.out).write_text(_with_search(table(rows, res, st, sources), out_j.get("search"), out_j))
+    Path(a.out).with_suffix(".json").write_text(json.dumps(out_j, indent=1, default=float))
     print(json.dumps(st["per_method"], indent=1))
 
 

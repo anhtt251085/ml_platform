@@ -571,17 +571,22 @@ static void unit_counts_from_histogram(sai_minirocket_stream_t *s, const sai_min
     }
 }
 
-sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int stride, int n_units,
-                                             const sai_minirocket_unit_t *units, const int32_t *thresholds,
-                                             const uint8_t *chans, const int32_t *qa, const int32_t *qb,
-                                             const float *feat_a, const float *feat_b, int16_t *ring, int ring_len,
-                                             uint16_t *counts) {
+sai_feat_status_t sai_minirocket_stream_init_remap(sai_minirocket_stream_t *s, int channels, int n, int stride,
+                                                   int n_units, const sai_minirocket_unit_t *units,
+                                                   const int32_t *thresholds, const uint8_t *chans,
+                                                   const int32_t *qa, const int32_t *qb, const float *feat_a,
+                                                   const float *feat_b, int16_t *ring, int ring_len, uint16_t *counts,
+                                                   const uint8_t *ring_src, int ring_channels) {
     if (!s || !units || !thresholds || !chans || !qa || !qb || !ring || !counts || channels < 1 || n < 9 ||
-        n_units < 1 || (feat_a == 0) != (feat_b == 0) || n > 65535 || (stride != 1 && stride != 2 && stride != 4))
+        n_units < 1 || (feat_a == 0) != (feat_b == 0) || n > 65535 || (stride != 1 && stride != 2 && stride != 4) ||
+        ring_channels < 1 || ring_channels > channels)
         return SAI_FEAT_BAD_ARG;
+    if (ring_src)
+        for (int r = 0; r < ring_channels; r++)
+            if (ring_src[r] >= channels) return SAI_FEAT_BAD_ARG;
     int reach = 0, nf = 0;
     for (int u = 0; u < n_units; u++) {
-        if (!check_unit(&units[u], chans, channels)) return SAI_FEAT_BAD_ARG;
+        if (!check_unit(&units[u], chans, ring_channels)) return SAI_FEAT_BAD_ARG;
         if (8 * units[u].dilation > reach) reach = 8 * units[u].dilation;
         if (units[u].b_off + units[u].n_bias > nf) nf = units[u].b_off + units[u].n_bias;
     }
@@ -589,6 +594,7 @@ sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int cha
     s->channels = channels; s->n = n; s->stride = stride; s->n_units = n_units; s->ring_len = ring_len; s->max_reach = reach;
     s->units = units; s->thresholds = thresholds; s->chans = chans; s->qa = qa; s->qb = qb;
     s->feat_a = feat_a; s->feat_b = feat_b; s->ring = ring; s->counts = counts; s->k = 0; s->sorted = 1;
+    s->ring_channels = ring_channels; s->ring_src = ring_src;
     for (int u = 0; u < n_units; u++)
         for (int j = 1; j < units[u].n_bias; j++)
             if (thresholds[units[u].b_off + j] < thresholds[units[u].b_off + j - 1]) s->sorted = 0;
@@ -596,14 +602,24 @@ sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int cha
     return SAI_FEAT_OK;
 }
 
+sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int stride, int n_units,
+                                             const sai_minirocket_unit_t *units, const int32_t *thresholds,
+                                             const uint8_t *chans, const int32_t *qa, const int32_t *qb,
+                                             const float *feat_a, const float *feat_b, int16_t *ring, int ring_len,
+                                             uint16_t *counts) {
+    return sai_minirocket_stream_init_remap(s, channels, n, stride, n_units, units, thresholds, chans, qa, qb, feat_a,
+                                            feat_b, ring, ring_len, counts, 0, channels);
+}
+
 int sai_minirocket_stream_push(sai_minirocket_stream_t *s, const int16_t *sample, float *out, int8_t *outq,
                                const sai_feat_q8_t *q) {
     if (!s || !sample || bad_out(out, outq, q)) return -1;
     int k = s->k, slot = k % s->ring_len;
     int32_t v[9], all = 0;
-    for (int c = 0; c < s->channels; c++) {             /* normalise and keep the sample */
+    for (int r = 0; r < s->ring_channels; r++) {        /* normalise and keep the channels the units read */
+        int c = s->ring_src ? s->ring_src[r] : r;
         int64_t x = ((int64_t)sample[c] * s->qa[c] + s->qb[c]) >> 15;
-        s->ring[c * s->ring_len + slot] = (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
+        s->ring[r * s->ring_len + slot] = (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
     }
     /* each unit's kernel at the position whose last tap is sample k (unpadded: position k - 8d, padded: k - 4d);
        consecutive units of a group (same dilation and channels) share the nine tap values */

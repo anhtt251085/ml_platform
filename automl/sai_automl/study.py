@@ -54,6 +54,62 @@ def total(rep: dict, key: str):
 SEARCH_STAGES = ("defaults", "warmstart", "random", "tpe", "thaw", "evolution")
 LEADER_STAGES = ("shortlist", "distill", "ensemble")
 
+# The defaults stage of a sequence classification / regression study tries this first (round 17). Why:
+# docs/BENCHMARK.md (tools/benchmark_suite.py, 30 UCR / UEA / demo datasets, fixed configurations, 3 seeds) ranks
+# integer MiniRocket with 336 features (5 % of 6,720, unit pruning) and max dilation 8 first among the
+# MD6605-deployable methods: mean accuracy 0.947, mean rank 1.72 (95 % CI 1.43-2.02), 20 / 4 / 6 wins / ties /
+# losses against cnn1d (0.842, rank 3.22; Wilcoxon p = 0.00036), and its streaming C front end fits the MD6605 on
+# 28 of 30 sets (median 1,226 B RAM). The other candidates keep their own defaults and order.
+SEQUENCE_FIRST = ("minirocket", {"features": 6720, "keep": 0.05, "arith": "int", "max_dilation": 8,
+                                 "prune": "unit", "mix": "unit", "stride": 1})
+SEQUENCE_TASKS = ("sequence_classification", "sequence_regression")
+
+
+def ring_fallbacks(cfg: dict, space: Space, channels: int, window: int) -> list:
+    """Integer MiniRocket configurations with a smaller streaming ring than cfg (channels the units read x
+    receptive field 8 * dilation + 1), largest ring first: the defaults stage tries them in this order when cfg
+    does not fit the board (many-channel data, round 17), so the first that fits keeps the most of the signal.
+    Varies max_channels (the units read at most that many channels) and max_dilation over the space's choices.
+    Measured on the benchmark's many-channel sets (fixed configuration, 3 seeds): NATOPS (24 x 51) 0.896 at 3,444 B
+    (does not fit) -> max_dilation 2: 0.870 at 1,908 B, max_channels 8: 0.839 at 1,876 B; ArticularyWord-
+    Recognition (9 x 144) 0.990 at 2,262 B -> max_dilation 4: 0.980 at 1,686 B, max_channels 4: 0.980 at 1,612 B."""
+    if cfg.get("arith") != "int" or channels < 1 or window < 9:
+        return []
+    ch = {p.name: p.choices for p in space.params if p.kind == "categorical"}
+    if "max_channels" not in ch or "max_dilation" not in ch:
+        return []
+
+    def eff(mc, md):              # (ring rows, largest dilation) the configuration ends up with
+        reach = (window - 1) / 8 if not md else min((window - 1) / 8, md)
+        return (min(channels, mc) if mc else channels), max(1, int(reach))
+
+    def ring(mc, md):
+        rows, d = eff(mc, md)
+        return rows * (8 * d + 1)
+
+    mc0, md0 = int(cfg.get("max_channels") or 0), int(cfg.get("max_dilation") or 0)
+    seen, out = {eff(mc0, md0)}, []
+    for mc in ch["max_channels"]:
+        for md in sorted(ch["max_dilation"], key=lambda v: v != md0):    # equivalent ones: keep cfg's value
+            if (mc and mc >= channels) or eff(mc, md) in seen or ring(mc, md) >= ring(mc0, md0):
+                continue
+            seen.add(eff(mc, md))
+            out.append((ring(mc, md), len(out), {**cfg, "max_channels": mc, "max_dilation": md}))
+    return [c for _, _, c in sorted(out, key=lambda x: (-x[0], x[1]))]
+
+
+def kernel_front_end(cid: str, cfg: dict, spec: dict, seed: int, input_format: str | None = None) -> dict:
+    """The C front end a ROCKET / MiniRocket configuration deploys with, before training (its structure: what the
+    profiler costs). spec: the input spec (window, channels)."""
+    inp = {"input": "int16"} if input_format == "int16" or (cid == "minirocket" and cfg.get("arith") == "int") else {}
+    return {"type": cid, "raw_length": int(spec["window"]), "channels": int(spec.get("channels") or 1),
+            **({"kernels": int(cfg.get("kernels", 500))} if cid == "rocket" else
+               {"n_features": int(cfg.get("features", 840)), "arith": cfg.get("arith", "float"),
+                "max_dilation": int(cfg.get("max_dilation", 0)),
+                **({"max_channels": int(cfg["max_channels"])} if cfg.get("max_channels") else {}),
+                "stride": int(cfg.get("stride", 1)) if cfg.get("arith", "float") == "int" else 1}),
+            "keep_fraction": float(cfg.get("keep", 1.0)), "seed": int(seed), **inp}
+
 
 # ---- environment ---------------------------------------------------------------------------------------------------
 def environment() -> dict:
@@ -343,6 +399,29 @@ class Study(ReleaseMixin):
             (skip.append((c.id, why)) if why else run.append(c))
         return run, skip
 
+    def defaults_order(self, run_c: list) -> list:
+        """The defaults stage's candidate order: SEQUENCE_FIRST's candidate first on sequence classification /
+        regression studies (when it can run), the others in registry order."""
+        if self.cfg["task"] not in SEQUENCE_TASKS:
+            return list(run_c)
+        return sorted(run_c, key=lambda c: c.id != SEQUENCE_FIRST[0])     # stable: the rest keep their order
+
+    def default_config(self, c, ctx: dict | None = None) -> dict:
+        """The configuration the defaults stage tries: the space's defaults, or on sequence classification /
+        regression studies SEQUENCE_FIRST's benchmark configuration for its candidate (pinned values win)."""
+        sp = self.space(c)
+        if self.cfg["task"] in SEQUENCE_TASKS and c.id == SEQUENCE_FIRST[0]:
+            return sp.defaults(ctx, prefer=SEQUENCE_FIRST[1])
+        return sp.defaults(ctx)
+
+    def default_fallbacks(self, c, cfg: dict) -> list:
+        """When the defaults stage's first configuration fails the pre-screen: smaller streaming rings of the same
+        configuration (see ring_fallbacks). Empty for other candidates and other tasks."""
+        if self.cfg["task"] not in SEQUENCE_TASKS or c.id != SEQUENCE_FIRST[0]:
+            return []
+        sp = self.input_spec(cfg)
+        return ring_fallbacks(cfg, self.space(c), int(sp.get("channels") or 1), int(sp.get("window") or 0))
+
     def space(self, c) -> Space:
         """The candidate's space plus the study's front-end choices (N5): window, decimation, spectral bands."""
         fe = self.cfg["search"].get("front_end") or {}
@@ -392,6 +471,8 @@ class Study(ReleaseMixin):
         fe_ = preprocess.front_end(self.cfg, cfg)
         st_ = fe_.get("stft")
         inp = {"input": "int16"} if fe_["input_format"] == "int16" else {}
+        if cid == "minirocket" and cfg.get("arith") == "int":
+            inp = {"input": "int16"}      # integer MiniRocket always deploys on int16 samples (streaming front end)
         if st_ and registry.get(cid).input_kind == "image_raw" and spec.get("window"):
             hop = max(1, st_["n_fft"] // 2)
             spec = {**spec, "kind": "image", "height": min(st_["bands"], st_["n_fft"] // 2 + 1),
@@ -399,17 +480,9 @@ class Study(ReleaseMixin):
                     "front_end": {"type": "logband_stft", "raw_length": int(spec["window"]), "n_fft": st_["n_fft"],
                                   "bands": st_["bands"], "channels": int(spec.get("channels") or 1), **inp}}
         if cid in ("rocket", "minirocket") and spec.get("window"):
-            spec = {**spec, "front_end": {"type": cid, "raw_length": int(spec["window"]),
-                                          "channels": int(spec.get("channels") or 1),
-                                          **({"kernels": int(cfg.get("kernels", 500))} if cid == "rocket" else
-                                             {"n_features": int(cfg.get("features", 840)),
-                                              "arith": cfg.get("arith", "float"),
-                                              "max_dilation": int(cfg.get("max_dilation", 0)),
-                                              "stride": int(cfg.get("stride", 1))
-                                              if cfg.get("arith", "float") == "int" else 1}),
-                                          "keep_fraction": float(cfg.get("keep", 1.0)),
-                                          "seed": int(self.cfg["protocol"]["seeds"][0]), **inp}}
-        key = json.dumps([cid, cfg, spec], sort_keys=True, default=str)
+            spec = {**spec, "front_end": kernel_front_end(cid, cfg, spec, int(self.cfg["protocol"]["seeds"][0]),
+                                                          inp.get("input"))}
+        key =json.dumps([cid, cfg, spec], sort_keys=True, default=str)
         cache_f = self.dir / "profile_cache.json"
         cache = json.loads(cache_f.read_text()) if cache_f.exists() else {}
         if key in cache:
@@ -633,13 +706,18 @@ class Study(ReleaseMixin):
 
         # stage 1: fixed defaults, one per runnable candidate
         have = {(t["stage"], t["candidate"]) for t in self.store.trials()}
-        for c in run_c:
+        for c in self.defaults_order(run_c):
             if ("defaults", c.id) in have:
                 continue
             if not budget_left():
                 break
-            d = self.space(c).defaults(ctx)
+            d = self.default_config(c, ctx)
             ok, _ = screen("defaults", c, d)
+            for d2 in ([] if ok else self.default_fallbacks(c, d)):
+                ok, _ = screen("defaults", c, d2)       # e.g. fewer channels on many-channel data
+                if ok:
+                    d = d2
+                    break
             if not ok:
                 continue
             tid = self.store.add("defaults", c.id, d, seed0, 1.0)
