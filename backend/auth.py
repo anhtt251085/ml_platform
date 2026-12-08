@@ -15,6 +15,8 @@ Passwords: scrypt. Sessions: random 32-byte tokens, only their SHA-256 is stored
 single sign-on per organisation (backend/sso.py) maps an ID token to a user and calls `new_session`; a TOTP second
 step (backend/mfa.py) sits between the password and the session; personal API tokens (backend/apitokens.py) are
 accepted as `Authorization: Bearer sai_pat_...` by `current`, limited to their scopes and to the user's role.
+Round 18: SAML 2.0 sign-in (backend/saml.py) next to OIDC, SCIM 2.0 provisioning (backend/scim.py), and the
+organisation IP allowlist (backend/ipallow.py), checked by `current` for sessions and API tokens and at every sign-in.
 """
 
 from __future__ import annotations
@@ -200,15 +202,16 @@ def verify_password(email: str, password: str, client: str | None = None) -> dic
 
 # ---- organisation security policy ---------------------------------------------------------------------------------
 def security(org_id: str | None) -> dict:
-    """The organisation's policy: require_2fa, sso_required, and whether single sign-on is configured and enabled."""
+    """The organisation's policy: require_2fa, sso_required, and whether single sign-on (OIDC or SAML) is enabled."""
     r = None
     if org_id:
         with db.conn() as c:
-            r = db.row(c.execute("SELECT require_2fa, sso_required, sso_kind, sso_enabled FROM org_security"
-                                 " WHERE org_id=?", (org_id,)).fetchone())
+            r = db.row(c.execute("SELECT require_2fa, sso_required, sso_kind, sso_enabled, saml_enabled"
+                                 " FROM org_security WHERE org_id=?", (org_id,)).fetchone())
     r = r or {}
+    oidc, saml = bool(r.get("sso_enabled")), bool(r.get("saml_enabled"))
     return {"require_2fa": bool(r.get("require_2fa")), "sso_required": bool(r.get("sso_required")),
-            "sso_kind": r.get("sso_kind"), "sso_enabled": bool(r.get("sso_enabled"))}
+            "sso_kind": r.get("sso_kind"), "sso_enabled": oidc or saml, "oidc_enabled": oidc, "saml_enabled": saml}
 
 
 def set_policy(org_id: str, by: str, require_2fa: bool | None = None, sso_required: bool | None = None) -> dict:
@@ -235,9 +238,11 @@ def login(email: str, password: str, client: str | None = None) -> dict:
     True, "mfa_token"} (enrolled user) or {"mfa_enrol_required": True, "mfa_token"} (the organisation requires 2FA
     and the user has none yet): backend/mfa.py creates the session once the second step succeeds."""
     from . import mfa
+    from . import ipallow
     r = verify_password(email, password, client)
     if not password_login_allowed(r):
         raise PermissionError("your organisation signs in with single sign-on (SSO): use 'Sign in with SSO'")
+    ipallow.check(r, ipallow.get(r["org_id"]), ipallow.parse_ip(client))
     with db.conn() as c:
         c.execute("DELETE FROM sessions WHERE expires<?", (db.now(),))
     if mfa.enabled(r["id"]):
@@ -291,16 +296,23 @@ def current(request: Request, authorization: str | None = Header(None)) -> dict:
     if token.startswith("sai_pat_"):                 # a personal API token (CI): its scopes, never more than the role
         from . import apitokens
         return apitokens.authenticate(token, request)
-    with db.conn() as c:                    # session, user and organisation in one query
+    with db.conn() as c:                    # session, user, organisation and its IP allowlist in one query
         r = c.execute("SELECT s.expires, u.id, u.org_id, u.email, u.name, u.role, u.created, u.disabled,"
-                      " o.id AS o_id, o.name AS o_name, o.tier AS o_tier FROM sessions s"
+                      " o.id AS o_id, o.name AS o_name, o.tier AS o_tier, sec.ip_allowlist FROM sessions s"
                       " LEFT JOIN users u ON u.id = s.user_id LEFT JOIN orgs o ON o.id = u.org_id"
+                      " LEFT JOIN org_security sec ON sec.org_id = u.org_id"
                       " WHERE s.token_hash=?", (_th(token),)).fetchone()
     if not r or r["expires"] < db.now():
         raise HTTPException(401, "session expired; sign in again")
     if r["id"] is None or r["disabled"]:
         raise HTTPException(401, "account disabled")
     u = {k: r[k] for k in ("id", "org_id", "email", "name", "role", "created", "disabled")}
+    if r["ip_allowlist"]:
+        from . import ipallow
+        try:
+            ipallow.check(u, r["ip_allowlist"], ipallow.client_ip(request))
+        except PermissionError as e:
+            raise HTTPException(403, str(e)) from None
     return context(u, token, {"id": r["o_id"], "name": r["o_name"], "tier": r["o_tier"]})
 
 

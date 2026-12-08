@@ -134,14 +134,42 @@ def attach(net, qat: bool = False, weight_bits: int = 8):
         def remove(self):
             for h in hooks:
                 h.remove()
-    return Handle()
+    hd = Handle()
+    hd.acts = acts
+    return hd
 
 
 def int8_copy(adapter, X_calib: np.ndarray, n: int = 256, weight_bits: int = 8):
     """A deep adapter's simulated quantized twin (PTQ): copy, attach fake-quant, calibrate on up to n examples.
-    weight_bits=4 gives the research-only INT4-weight twin (SAI deploys INT8 today)."""
+    A model fine-tuned with QAT (round 18) keeps the activation ranges it was trained with (meta["qat_ranges"],
+    the ranges an export would ship) instead of recalibrating. weight_bits=4 gives the research-only INT4-weight
+    twin (SAI deploys INT8 today)."""
     q = copy.deepcopy(adapter)
     h = attach(q.net, weight_bits=weight_bits)
-    h.calibrate(X_calib[:n])
+    rr = (getattr(adapter, "meta", None) or {}).get("qat_ranges")
+    if rr and weight_bits == 8 and len(rr) == len(h.acts):
+        for a, (lo, hi) in zip(h.acts, rr):
+            a.lo, a.hi = float(lo), float(hi)
+        h.freeze()
+    else:
+        h.calibrate(X_calib[:n])
     q.net.eval()
     return q, h
+
+
+def int8_twin(adapter, X_calib: np.ndarray, n: int = 256):
+    """The INT8 twin the engine scores: the adapter's own (`adapter.int8_twin`, e.g. a platform architecture that
+    quantizes exactly as its exporter does) or the generic simulated one (int8_copy)."""
+    own = getattr(adapter, "int8_twin", None)
+    if callable(own):
+        return own(X_calib, n)
+    return int8_copy(adapter, X_calib, n)
+
+
+def drop(float_v, int8_v, lower_better: bool, relative: bool = False):
+    """How much INT8 loses against float (positive: worse), in the metric's units; relative to |float| for
+    lower-is-better error metrics (relative=True). None when either is undefined."""
+    if float_v is None or int8_v is None:
+        return None
+    d = (float(int8_v) - float(float_v)) if lower_better else (float(float_v) - float(int8_v))
+    return d / max(abs(float(float_v)), 1e-12) if relative else d

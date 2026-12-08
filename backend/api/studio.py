@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 from .. import archspec, auth, pipeline
-from ..web import _bad, _busy, app
+from ..web import _bad, _busy, _one_start, app
 from .datasets import MAX_MODEL_BYTES, _ds, _stage_upload, _tpl
 
 # ---- researcher studio & explorer ---------------------------------------------------------------------------------
@@ -43,9 +43,10 @@ def studio_basetrain(body: BaseTrainIn, u: dict = Depends(auth.require("publish"
     _tpl(body.template_id)
     if body.dataset_id:
         _ds(body.dataset_id, u)
-    _busy(pipeline.active_jobs("basetrain", lambda p: p.get("template_id") == body.template_id),
-          "base-weight training for this model type")
-    j = pipeline.create("basetrain", body.model_dump(), org_id=u["org_id"], user_id=u["id"])
+    with _one_start():
+        _busy(pipeline.active_jobs("basetrain", lambda p: p.get("template_id") == body.template_id),
+              "base-weight training for this model type")
+        j = pipeline.create("basetrain", body.model_dump(), org_id=u["org_id"], user_id=u["id"])
     auth.audit(u, "basetrain_requested", body.template_id, {"job": j["id"]})
     return j
 

@@ -478,6 +478,92 @@ cheaper per inference than that CNN.
   flagged, without SAI) and an accuracy prior from the 5 nearest benchmark datasets (channels, length, classes,
   training windows); a prior, not a prediction.
 
+### Round 18 (engine 0.19.0): quantization-aware fine-tuning and the Pareto view
+
+- **QAT kept only when it helps** (`quantization.qat`: `auto` (default) | `always` | `off`; `qat_min_drop` 0.01,
+  `qat_epochs` 3, `qat_min_steps` 200; the legacy `mode: qat` means `always`). Per fold, after the fit: the INT8
+  twin is scored on the fold's early-stopping part (held out of the fit, never the scored validation fold); `auto`
+  fine-tunes when INT8 loses more than `qat_min_drop` against float there (relative loss for error metrics). The
+  fine-tune runs on a copy: activation ranges calibrated once and fixed, weights fake-quantized per output channel
+  (per tensor for recurrent matrices), straight-through gradients, a tenth of the learning rate, within what is left
+  of the fold's time share (the study deadline included), so it counts against the study budget and never exceeds
+  it. The copy replaces the model only when its INT8 twin is strictly better on that part; otherwise PTQ stays.
+  Every fold records PTQ and QAT INT8 on the validation fold (both measured, whichever is kept), every trial
+  `primary_float`, `primary_int8_ptq`, `primary_int8_qat` and a `qat` summary (folds ran / kept, seconds, reasons);
+  the refit repeats QAT when it was kept on most folds, and a project built from the selection inherits it
+  (`training.qat`: always / auto / off).
+- **INT8 of your architectures exactly as deployed:** for SAI Core architectures (library, pool / Studio and inline
+  specs) the twin and QAT now use the platform exporter's scheme (BatchNorm folded, the exporter's calibration with
+  its percentile clipping, per-channel weights, pools keeping their input's scale). Checked against SAI's bit-exact
+  host program on the TEST sets (training seed 17; PTQ and QAT models):
+
+  | Dataset | Architecture | Model | Twin accuracy | SAI bit-exact accuracy | Argmax agreement |
+  |---|---|---|---|---|---|
+  | GunPoint (150) | CNN-1D S | PTQ / QAT | 0.900 / 0.987 | 0.900 / 0.987 | 100 % / 100 % |
+  | Meat (60) | CNN-1D S | PTQ / QAT | 0.533 / 0.750 | 0.517 / 0.733 | 98.3 % / 98.3 % |
+  | Meat (60) | Res-TCN S | PTQ / QAT | 0.617 / 0.667 | 0.617 / 0.633 | 96.7 % / 91.7 % |
+  | Beef (30) | Res-TCN S | PTQ / QAT | 0.567 / 0.767 | 0.567 / 0.767 | 100 % / 100 % |
+  | Coffee (28) | DS-TCN S | PTQ / QAT | 0.929 / 0.893 | 0.929 / 0.893 | 100 % / 100 % |
+  | FaceFour (88) | Res-TCN S | PTQ / QAT | 0.625 / 0.682 | 0.659 / 0.693 | 96.6 % / 98.9 % |
+
+  The built-in cnn1d and recurrent networks keep the engine's generic simulation (min / max ranges, BatchNorm not
+  folded); SAI's front end quantizes recurrent / attention networks itself.
+- **Measured** (`tools/qat_benchmark.py`: the 30 benchmark datasets, 5 networks, seeds 17 / 18 / 19 = 450 runs,
+  benchmark_suite's training recipe, accuracy on the official TEST sets; QAT 3 epochs / at least 200 steps, always
+  run so its effect is visible, and the engine's `auto` rule applied on the 20 % early-stopping part):
+
+  | Network (INT8 twin) | Float | PTQ | QAT (always kept) | Auto (engine rule) | Auto fine-tuned / kept (runs) | QAT s |
+  |---|---|---|---|---|---|---|
+  | cnn1d (generic) | 0.842 | 0.825 | 0.850 | 0.840 | 16 / 13 of 90 | 3.8 |
+  | CNN-1D S (exporter) | 0.856 | 0.849 | 0.853 | 0.852 | 8 / 5 of 90 | 1.5 |
+  | DS-TCN S (exporter) | 0.801 | 0.790 | 0.805 | 0.795 | 7 / 5 of 90 | 2.0 |
+  | Res-TCN S (exporter) | 0.863 | 0.854 | 0.864 | 0.861 | 7 / 6 of 90 | 2.6 |
+  | GRU S (generic) | 0.595 | 0.597 | 0.602 | 0.597 | 4 / 2 of 90 | 14.7 |
+  | **all 450 runs** | 0.792 | 0.783 | 0.795 | 0.789 | 42 / 31 | 4.9 (fit 10.7) |
+
+  Where PTQ loses more than 1 point on TEST (mean of 3 seeds; cost: SAI's MD6605 plan from docs/BENCHMARK.json,
+  unchanged by QAT, which only moves weights):
+
+  | Dataset | Network | Float | PTQ | QAT | Δ QAT - PTQ | Auto | Auto kept | QAT s | MD6605 RAM / flash / latency |
+  |---|---|---|---|---|---|---|---|---|---|
+  | Meat | cnn1d | 0.611 | 0.333 | 0.611 | +0.278 | 0.611 | 3/3 | 8.6 | 2,072 B / 9,190 B / 74.4 ms |
+  | Meat | DS-TCN S | 0.733 | 0.494 | 0.628 | +0.133 | 0.628 | 3/3 | 3.9 | 920 B / 5,552 B / 4.0 ms |
+  | Meat | Res-TCN S | 0.667 | 0.461 | 0.578 | +0.117 | 0.578 | 2/3 | 6.1 | – |
+  | GunPoint | cnn1d | 0.858 | 0.682 | 0.796 | +0.113 | 0.809 | 2/3 | 0.9 | 1,232 B / 9,100 B / 24.9 ms |
+  | Meat | CNN-1D S | 0.794 | 0.606 | 0.706 | +0.100 | 0.678 | 1/3 | 3.1 | 1,016 B / 5,778 B / 7.3 ms |
+  | Beef | DS-TCN S | 0.289 | 0.278 | 0.367 | +0.089 | 0.278 | 0/3 | 2.0 | 960 B / 5,544 B / 4.2 ms |
+  | Beef | Res-TCN S | 0.444 | 0.411 | 0.489 | +0.078 | 0.478 | 1/3 | 2.7 | – |
+  | ECGFiveDays | DS-TCN S | 0.710 | 0.642 | 0.715 | +0.073 | 0.642 | 0/3 | 0.9 | 648 B / 5,216 B / 1.2 ms |
+  | ECGFiveDays | cnn1d | 0.648 | 0.612 | 0.677 | +0.065 | 0.612 | 0/3 | 1.5 | 1,232 B / 9,064 B / 22.6 ms |
+  | FaceFour | Res-TCN S | 0.636 | 0.614 | 0.678 | +0.064 | 0.625 | 1/3 | 2.0 | – |
+  | Plane | cnn1d | 1.000 | 0.965 | 1.000 | +0.035 | 1.000 | 1/3 | 3.4 | 1,208 B / 9,322 B / 24.0 ms |
+  | GunPoint | DS-TCN S | 0.900 | 0.887 | 0.913 | +0.027 | 0.887 | 0/3 | 0.8 | 664 B / 5,276 B / 1.3 ms |
+  | TwoLeadECG | cnn1d | 0.958 | 0.927 | 0.950 | +0.024 | 0.927 | 0/3 | 0.6 | 1,040 B / 9,064 B / 13.6 ms |
+  | Trace | cnn1d | 0.943 | 0.907 | 0.930 | +0.023 | 0.957 | 1/3 | 7.5 | 1,592 B / 9,234 B / 45.5 ms |
+  | GunPoint | CNN-1D S | 0.964 | 0.938 | 0.958 | +0.020 | 0.967 | 1/3 | 0.5 | 696 B / 5,474 B / 2.4 ms |
+  | ToeSegmentation1 | DS-TCN S | 0.817 | 0.807 | 0.825 | +0.018 | 0.807 | 0/3 | 1.7 | 744 B / 5,394 B / 2.5 ms |
+  | Coffee | cnn1d | 0.857 | 0.845 | 0.857 | +0.012 | 0.869 | 1/3 | 1.3 | 1,616 B / 9,136 B / 47.5 ms |
+  | Coffee | Res-TCN S | 0.988 | 0.964 | 0.976 | +0.012 | 0.964 | 0/3 | 0.9 | – |
+  | FaceFour | cnn1d | 0.549 | 0.534 | 0.538 | +0.004 | 0.534 | 0/3 | 2.8 | 1,784 B / 9,234 B / 58.2 ms |
+  | Coffee | DS-TCN S | 0.964 | 0.952 | 0.952 | +0.000 | 0.952 | 0/3 | 1.0 | 752 B / 5,396 B / 2.5 ms |
+
+  Findings: PTQ loses more than 1 point on 20 of 150 (dataset, network) pairs; there QAT never did worse than PTQ
+  (19 better, 1 equal), by +0.064 on average. Over all runs QAT is not free of risk (worse than PTQ on 136 of 450
+  runs, better on 185): hence the keep rule. The `auto` rule recovers part of it (+0.6 points over PTQ on average)
+  but misses many cases: on these small UCR training sets the 20 % early-stopping part holds from 6 to a few dozen windows, too few
+  to see a 1-point loss, and 8 of 31 kept fine-tunes were worse than PTQ on TEST (21 better). `always` with the same
+  keep rule would have averaged 0.7915 (equal to float); `auto` stays the default because it spends no time where
+  INT8 already matches float. A fine-tune costs about half a fit here (4.9 s vs 10.7 s, single thread).
+- **Pareto view** (`sai_automl.pareto`, `GET /api/automl/studies/{id}/pareto`, study page): every evaluated
+  configuration (leaderboard rows and search trials not re-evaluated on the shortlist) as its INT8 metric against
+  SAI's planned RAM, flash and latency per board; the front over every known cost axis and one front per axis;
+  ties never dominate each other, a configuration with an unknown cost is on no front for that axis (listed, not
+  guessed). The response carries the board budget lines (AI arena + stack, AI ROM), the study's limits, and the
+  pick with why (pick rule, on the front or dominated by which trial). The page draws an SVG scatter with an axis
+  selector (RAM / flash / latency), the front as a staircase, budget lines, hover details (float / PTQ / QAT, costs,
+  feasibility) and "Use this model", which freezes that trial exactly as "Freeze the best feasible" does (any
+  completed trial can now be frozen), after which "Build it with SAI" makes the project.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

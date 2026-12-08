@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from fastapi import Depends, HTTPException, Request, Response
 from pydantic import BaseModel
-from .. import auth, commercial, config, db
+from .. import auth, commercial, config, db, ipallow
 from ..web import _bad, app
 
 # ---- auth --------------------------------------------------------------------------------------------------------
@@ -38,7 +38,7 @@ def login(body: LoginIn, response: Response, request: Request):
     ticket instead of a session: {"mfa_required": true, "mfa_token"} -> POST /api/auth/2fa, or
     {"mfa_enrol_required": true, "mfa_token"} -> POST /api/auth/2fa/enrol and /api/auth/2fa/enrol/confirm."""
     try:
-        r = auth.login(body.email, body.password, request.client.host if request.client else None)
+        r = auth.login(body.email, body.password, ipallow.client_str(request))
     except PermissionError as e:
         auth.audit(None, "login_failed", body.email.lower())
         raise HTTPException(401, str(e)) from None

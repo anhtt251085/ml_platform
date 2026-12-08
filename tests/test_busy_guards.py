@@ -18,6 +18,7 @@ os.environ.setdefault("SAI_PLATFORM_ADMIN_PASSWORD", "admin-pass-123")
 import pytest  # noqa: E402
 
 from backend import config, db, pipeline  # noqa: E402
+from tests import lab_helper  # noqa: E402
 
 
 @pytest.fixture()
@@ -88,6 +89,14 @@ def test_model_type_in_use_cannot_be_deleted(client):
 
 
 def test_rebuild_and_board_runs_one_at_a_time(client):
+    # the in-process lab (started by the first app startup of this test process, polling every second) would claim
+    # the hand-written queued run below; the emulated one fails it at once (no build), and a request that read the
+    # run after that saw no open run (400 from start_board_run instead of 409): keep the lab off it meanwhile
+    with lab_helper.quiet_labs():
+        _rebuild_and_board_runs_one_at_a_time(client)
+
+
+def _rebuild_and_board_runs_one_at_a_time(client):
     org = client.get("/api/me").json()["org_id"]
     jid = _finished_job(org)
     queued = pipeline.create("train", {"template_id": "gas-sense", "dataset_id": "d", "name": "x"}, org_id=org)

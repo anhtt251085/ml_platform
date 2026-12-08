@@ -13,9 +13,11 @@ from ..web import FRONT, app
 async def _unhandled(request, exc):
     """Log the details server-side; the client gets an id to quote, not a stack trace or file paths."""
     import logging
-    eid = uuid.uuid4().hex[:8]
-    logging.getLogger("sai-platform").exception("unhandled error %s on %s %s", eid, request.method, request.url.path)
-    return JSONResponse({"detail": f"internal error (reference {eid})"}, status_code=500)
+    eid = request.scope.get("sai.request_id") or uuid.uuid4().hex[:8]     # the request id: one reference everywhere
+    logging.getLogger("sai-platform").exception("unhandled error %s on %s %s", eid, request.method, request.url.path,
+                                                extra={"request_id": eid})
+    return JSONResponse({"detail": f"internal error (reference {eid})"}, status_code=500,
+                        headers={"X-Request-ID": eid})
 
 
 @app.middleware("http")

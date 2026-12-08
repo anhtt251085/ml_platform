@@ -46,7 +46,13 @@ the workers (priority above training), never in the API request; the run stays `
   (upsert on the key in `db.UPSERT_KEYS`; a test fails when a new table uses it without one) and booleans; the
   migrations run with PostgreSQL types (`DOUBLE PRECISION` timestamps, `BIGINT` counters, `BIGSERIAL` ids).
 - Connections are pooled per process (`psycopg_pool`): `SAI_PLATFORM_DB_POOL` connections at most (default 10),
-  2 kept open; a request waits up to 30 s for a free one. Budget `max_connections` for every API process and worker.
+  2 kept open; a request waits up to 30 s for a free one. Budget `max_connections` for every API process and worker,
+  plus one per API process for the job-start lock below.
+- Requests guarded "one at a time" (a second recommendation for the same question, a second board run of a project,
+  a second rebuild, ...: 409 naming the running job) check and create as one step under `db.exclusive("job-start")`
+  (a PostgreSQL advisory lock on its own short-lived connection; on SQLite a file lock next to the database), taken
+  by one thread per process at a time. Before, two requests at once (a double click, two API replicas) could both
+  pass the check.
 - The whole test suite runs on PostgreSQL as well as on SQLite (see Verification below).
 
 ## Object storage (`backend/blobstore.py`)
@@ -98,6 +104,19 @@ the workers (priority above training), never in the API request; the run stays `
   schedule (monthly); keep its output.
 - Suggested schedule: nightly backup kept 14 days, weekly kept 3 months; PostgreSQL point-in-time recovery from the
   managed service in addition; object-store versioning on.
+
+## Monitoring (`docs/OBSERVABILITY.md`)
+
+- **Probes:** `/healthz` (liveness, no database) and `/readyz` (database, migrations at head, data directory
+  writable, object store when configured; 503 with the failing checks). `/api/health` is unchanged.
+- **Metrics:** set `SAI_PLATFORM_METRICS_TOKEN` and scrape `/metrics` with `Authorization: Bearer <token>` (without
+  the token `/metrics` is 404). Workers serve their own on `SAI_PLATFORM_METRICS_PORT`; several uvicorn processes in
+  one container need `PROMETHEUS_MULTIPROC_DIR`. Scrape config, alert rules (`deploy/prometheus/`) and a Grafana
+  dashboard (`deploy/grafana/`) are in the repository.
+- **Logs:** `SAI_PLATFORM_LOG_FORMAT=json` for one JSON object per line; every response has an `X-Request-ID` that
+  the jobs it creates and the worker log lines for them carry. Secrets are redacted in both formats.
+- **Worker heartbeats:** every worker thread refreshes its row in the `workers` table every 30 s (Admin > Health &
+  queue lists them); `sai_platform_worker_capacity{kind}` shows a kind no live worker takes (e.g. `boardprep`).
 
 ## Load test (`tools/load_test.py`)
 
@@ -156,6 +175,14 @@ Measured in this repository's 4-core container (API, PostgreSQL 16 and the load 
   ones get faster; with 4 API processes (`uvicorn --workers 4`, the production layout) that effect disappears and
   everything is as fast or faster. Run several API processes per machine; size `SAI_PLATFORM_DB_POOL` so that
   processes x pool size (API and workers) stays under PostgreSQL's `max_connections`.
+- **Concurrency stress (`tests/test_concurrency_stress.py`, every CI run, ~12 s):** 16 clients against a real
+  uvicorn server for 8 s (sign-ins, reads, job creation with immediate read-back and cancel, the same
+  recommendation question and board runs of one project from everyone at once). No 5xx, no "database is locked",
+  no stale read of a just-committed row, and the PostgreSQL pool stays within `SAI_PLATFORM_DB_POOL` (run with a
+  pool of 4 when `SAI_TEST_PG_URL` is set). Measured here: ~1,000 requests per run on SQLite, ~800 on PostgreSQL
+  (pool 4/4 in use). **Found and fixed by it:** the one-at-a-time guards were check-then-create in two steps, so
+  concurrent duplicates all passed (up to 6 open board runs of one project at once, several active jobs for one
+  recommendation question, on both databases); they now run under the job-start lock (above).
 - **Found and fixed by the load test:** several API processes starting at once on an empty install raced to create
   the default organisation and one crashed (stopping the whole server); start-up work now runs under
   `db.exclusive()` (a PostgreSQL advisory lock or a file lock), tested with four processes starting together.

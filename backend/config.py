@@ -47,8 +47,25 @@ COOKIE_SECURE = os.environ.get("SAI_PLATFORM_COOKIE_SECURE", "auto").lower()
 # the platform's public base URL (https://sai.example.com): the single sign-on redirect URI is built from it; unset,
 # the URL each request came in on is used (behind a proxy: uvicorn --proxy-headers)
 PUBLIC_URL = os.environ.get("SAI_PLATFORM_PUBLIC_URL", "").strip().rstrip("/")
+# reverse proxies / load balancers (comma-separated addresses or CIDRs) whose X-Forwarded-For is believed when the
+# client address is checked against an organisation's IP allowlist (backend/ipallow.py); empty: none (the TCP peer)
+TRUSTED_PROXIES = os.environ.get("SAI_PLATFORM_TRUSTED_PROXIES", "")
+# break-glass: platform admins are let through organisation IP allowlists (set on the server, audited; unset it again)
+IP_ALLOWLIST_BYPASS = os.environ.get("SAI_PLATFORM_IP_ALLOWLIST_BYPASS", "0").lower() in ("1", "true", "yes")
 BRAND_NAME =os.environ.get("SAI_PLATFORM_BRAND", "SAI Platform")         # white-label (M6)
 SIGNING_KEY = os.environ.get("SAI_PLATFORM_SIGNING_KEY", "")                # Ed25519 PEM; generated when unset
+
+# Observability (docs/OBSERVABILITY.md). /metrics answers only with `Authorization: Bearer <METRICS_TOKEN>` and is
+# off (404) while no token is set; worker processes serve their own metrics on METRICS_PORT (0 = off, needs the token).
+METRICS_TOKEN = os.environ.get("SAI_PLATFORM_METRICS_TOKEN", "").strip()
+METRICS_PORT = int(os.environ.get("SAI_PLATFORM_METRICS_PORT", "0") or 0)
+METRICS_ADDR = os.environ.get("SAI_PLATFORM_METRICS_ADDR", "0.0.0.0")
+METRICS_PER_AGENT = os.environ.get("SAI_PLATFORM_METRICS_PER_AGENT", "0") == "1"   # one series per lab agent (id)
+METRICS_CACHE_S = float(os.environ.get("SAI_PLATFORM_METRICS_CACHE_S", "10"))     # database-derived gauges
+LOG_FORMAT = os.environ.get("SAI_PLATFORM_LOG_FORMAT", "text").strip().lower()    # text (default) | json
+LOG_LEVEL = os.environ.get("SAI_PLATFORM_LOG_LEVEL", "INFO").strip().upper()
+READY_MIN_FREE_MB = int(os.environ.get("SAI_PLATFORM_READY_MIN_FREE_MB", "0") or 0)  # /readyz: data-dir free space
+READY_TIMEOUT_S = float(os.environ.get("SAI_PLATFORM_READY_TIMEOUT_S", "3"))        # per /readyz check
 
 
 def multi_machine() -> bool:

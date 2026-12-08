@@ -1346,28 +1346,34 @@ class Study(ReleaseMixin):
         kind = meta["kind"] if meta["kind"] in ("tabular", "series", "image") else "sequence"
         return dict(c.deploy) if registry.deployable(c, kind) else {**c.deploy, "sai": None}
 
+    def _row(self, t) -> dict:
+        """The leaderboard row of a completed trial (any stage)."""
+        r = t["result"]
+        ok, viol, info = self.feasibility(t["resources"])
+        extra_ = {}
+        if t["stage"] == "distill":
+            extra_["teacher"] = {"candidate": r["teacher"]["candidate"], "trial": r["teacher"].get("trial")}
+        if t["stage"] == "ensemble":
+            extra_["members"] = t["config"]["members"]
+        return {"trial": t["id"], "candidate": t["candidate"], "config": t["config"], "stage": t["stage"],
+                "primary": r["primary"], "primary_std": r["primary_std"], "worst_group": r.get("worst_group"),
+                "primary_float": r.get("primary_float"), "primary_int8": r.get("primary_int8"),
+                "primary_int4": r.get("primary_int4"), "primary_robust": r.get("primary_robust"),
+                "primary_int8_ptq": r.get("primary_int8_ptq"), "primary_int8_qat": r.get("primary_int8_qat"),
+                "qat": r.get("qat"),
+                "augmented": r.get("augmented"),
+                "metric_basis": r.get("metric_basis", "float"),
+                "seeds": r["seeds"], "folds": r["folds"], "cost": r.get("cost"), "feasible": ok,
+                "violations": viol, "resources": t["resources"],
+                "deploy": self._deploy(t["candidate"], t["config"]),
+                "objectives": self.objective_values(r["primary"], t["resources"]), **info, **extra_}
+
     def leaderboard(self) -> list[dict]:
         rows = []
         for t in self.store.trials():
             if t["status"] != "COMPLETED" or t["stage"] not in LEADER_STAGES:
                 continue
-            r = t["result"]
-            ok, viol, info = self.feasibility(t["resources"])
-            extra_ = {}
-            if t["stage"] == "distill":
-                extra_["teacher"] = {"candidate": r["teacher"]["candidate"], "trial": r["teacher"].get("trial")}
-            if t["stage"] == "ensemble":
-                extra_["members"] = t["config"]["members"]
-            rows.append({"trial": t["id"], "candidate": t["candidate"], "config": t["config"], "stage": t["stage"],
-                         "primary": r["primary"], "primary_std": r["primary_std"], "worst_group": r.get("worst_group"),
-                         "primary_float": r.get("primary_float"), "primary_int8": r.get("primary_int8"),
-                         "primary_int4": r.get("primary_int4"), "primary_robust": r.get("primary_robust"),
-                         "augmented": r.get("augmented"),
-                         "metric_basis": r.get("metric_basis", "float"),
-                         "seeds": r["seeds"], "folds": r["folds"], "cost": r.get("cost"), "feasible": ok,
-                         "violations": viol, "resources": t["resources"],
-                         "deploy": self._deploy(t["candidate"], t["config"]),
-                         "objectives": self.objective_values(r["primary"], t["resources"]), **info, **extra_})
+            rows.append(self._row(t))
         if not rows:                              # no shortlist yet (interrupted early): search trials, marked as such
             for t in self._ranked_search():
                 r = t["result"]

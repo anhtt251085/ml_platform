@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import numpy as np
 from .. import approvals, archspec, auth, boards, commercial, config, data, db, features, opgaps, pipeline, sai_engine, store
-from ..web import _approval_call, _bad, _busy, _job, _strip_paths, app
+from ..web import _approval_call, _bad, _busy, _one_start, _job, _strip_paths, app
 from .projects import ProjectIn, project_create
 from .datasets import _ds
 
@@ -37,6 +37,9 @@ class AutoMLIn(BaseModel):
     objectives: list[str] = []                # extra objectives: ram_bytes, flash_bytes, latency_ms (N2)
     pick: str = "primary"                     # primary | pareto_knee
     quantization: str = "ptq"                 # none | ptq | qat (N3)
+    qat: str | None = None                    # round 18: auto (INT8 loses > qat_min_drop) | always | off
+    qat_min_drop: float | None = None         # auto threshold in metric units (0.01 = 1 point of accuracy)
+    qat_epochs: int | None = None             # QAT fine-tune epochs (default 3)
     front_end: dict = {}                      # {"window": [...], "decimate": [...]} (N5)
     anomaly_far: float = 0.01                 # target false-alarm rate per window (N6 / N7)
     ensemble: bool = False                    # resource-aware post-hoc ensemble (X2)
@@ -109,9 +112,10 @@ def automl_start(body: AutoMLIn, u: dict = Depends(auth.require("research"))):
     if (body.architectures or body.templates or body.custom_specs) and not customs:
         raise HTTPException(400, "none of the chosen architectures builds on this dataset: "
                                  + "; ".join(f"{s['name']}: {s['reason']}" for s in skipped)[:600])
-    _busy(pipeline.active_jobs("automl", lambda q: q.get("dataset_id") == body.dataset_id, u["org_id"]),
-          "an AutoML study on this dataset")
-    j = pipeline.create("automl", {**p, "template_id": d.get("template")}, org_id=u["org_id"], user_id=u["id"])
+    with _one_start():
+        _busy(pipeline.active_jobs("automl", lambda q: q.get("dataset_id") == body.dataset_id, u["org_id"]),
+              "an AutoML study on this dataset")
+        j = pipeline.create("automl", {**p, "template_id": d.get("template")}, org_id=u["org_id"], user_id=u["id"])
     auth.audit(u, "automl_started", j["id"], {"dataset": body.dataset_id, "preset": body.preset,
                                                "architectures": [m["options"]["name"] for m in customs]})
     return {**j, "architectures": [{"id": m["id"], "name": m["options"]["name"]} for m in customs],
@@ -173,6 +177,23 @@ def automl_freeze(jid: str, body: dict | None = None, u: dict = Depends(auth.req
         _bad(e)
     auth.audit(u, "automl_frozen", jid, {"trial": man["trial"], "candidate": man["candidate"]})
     return man
+
+
+@app.get("/api/automl/studies/{jid}/pareto")
+def automl_pareto(jid: str, u: dict = Depends(auth.require("research"))):
+    """Round 18: every evaluated configuration's INT8 metric against its SAI-planned RAM / flash / latency per
+    target, the non-dominated fronts, the board budget lines and which point the study picked and why."""
+    from .. import automl_bridge
+    j = _automl_job(jid, u)
+    try:
+        st = automl_bridge.open_study(jid)
+    except Exception:                         # noqa: BLE001 - not created yet (queued) or failed before the split
+        raise HTTPException(409, "the study has no results yet") from None
+    import json as _json
+    f = st.dir / "selection_manifest.json"
+    out = automl_bridge.pareto(st, _json.loads(f.read_text()) if f.exists() else None)
+    out["can_promote"] = j["status"] == "succeeded" and not f.exists()
+    return out
 
 
 @app.post("/api/automl/studies/{jid}/evaluate")
@@ -281,17 +302,21 @@ def automl_c_package_board_run(jid: str, body: dict | None = None, u: dict = Dep
     target = (body or {}).get("target") or "md6605"
     if target not in sai_engine.MCU_TARGETS:
         raise HTTPException(400, f"target must be one of {sai_engine.MCU_TARGETS}")
-    if boards.open_runs(job_id=jid):
-        raise HTTPException(409, "a board run of this study is already queued or running")
+    busy = "a board run of this study is already queued or running"
+    if boards.open_runs(job_id=jid):        # early answer; checked again with the write below
+        raise HTTPException(409, busy)
     plan = commercial.check_board_run(u, "emulated")
     allowed = None if plan["farm"] == "all" else ["emulated", "simulated"]
     try:
-        exp = hil.forecaster_expected(Path(info["c_dir"]), jd / "fc_host")
+        exp = hil.forecaster_expected(Path(info["c_dir"]), jd / "fc_host")      # a host build: outside the lock
     except hil.HilError as e:
         raise HTTPException(400, str(e)) from None
-    r = boards.request_run(jid, target, None, {"forecaster": True, "forecaster_dir": info["c_dir"],
-                                               "expected_outputs": exp, "allowed_kinds": allowed,
-                                               "family": info.get("family")}, j.get("org_id"))
+    with _one_start():
+        if boards.open_runs(job_id=jid):
+            raise HTTPException(409, busy)
+        r = boards.request_run(jid, target, None, {"forecaster": True, "forecaster_dir": info["c_dir"],
+                                                   "expected_outputs": exp, "allowed_kinds": allowed,
+                                                   "family": info.get("family")}, j.get("org_id"))
     auth.audit(u, "board_run_requested", r["id"], {"job": jid, "target": target, "forecaster": True})
     return r
 
@@ -385,6 +410,14 @@ def dataset_relabeled_copy(did: str, body: RelabelIn, u: dict = Depends(auth.cur
     store.add_dataset(new, d.get("org_id") or u["org_id"])
     auth.audit(u, "dataset_relabeled_copy", new["id"], {"parent": did, "changes": len(done)})
     return {"id": new["id"], "name": new["name"], "changes": len(done)}
+
+
+def _project_qat(cfg: dict, man: dict) -> str:
+    """The project's QAT setting from the study: off when the study turned it off, always when the frozen model was
+    fine-tuned with QAT, else the pipeline's auto rule (INT8 loses more than 1 point)."""
+    if ((cfg.get("quantization") or {}).get("qat")) == "off":
+        return "off"
+    return "always" if "QAT" in str((man.get("refit") or {}).get("quantization") or "") else "auto"
 
 
 @app.post("/api/automl/studies/{jid}/project")
@@ -485,7 +518,10 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
                     dataset_id=dataset_id, targets=targets, sizes=["small"], goal="balanced",
                     custom_variants={"small": spec["layers"]}, preprocess=pre,
                     training={"lr": man["config"].get("lr", 1e-3), "batch_size": man["config"].get("batch", 64),
-                              "weight_decay": man["config"].get("weight_decay", 1e-4)})
+                              "weight_decay": man["config"].get("weight_decay", 1e-4),
+                              # round 18: the study's QAT decision carries over (the pipeline still keeps QAT only
+                              # when its INT8 beats PTQ on validation)
+                              "qat": _project_qat(st.cfg, man)})
     pin.automl_calibration = man.get("calibration") or {}      # N7 constants ship in the package
     te = man.get("distilled_from")
     if te:                                     # the project keeps the distillation (teacher on its train split)
@@ -545,8 +581,9 @@ def job_rebuild(jid: str, u: dict = Depends(auth.current)):
     src = _job(jid, u)
     if src["kind"] != "train" or src["status"] != "succeeded":
         raise HTTPException(400, "only a finished project can be rebuilt")
-    _busy(pipeline.active_jobs("rebuild", lambda p: p.get("job_id") == jid), "a rebuild of this project")
-    j = pipeline.create("rebuild", {"job_id": jid}, org_id=u["org_id"], user_id=u["id"], priority=1)
+    with _one_start():
+        _busy(pipeline.active_jobs("rebuild", lambda p: p.get("job_id") == jid), "a rebuild of this project")
+        j = pipeline.create("rebuild", {"job_id": jid}, org_id=u["org_id"], user_id=u["id"], priority=1)
     auth.audit(u, "rebuild_requested", jid, {"rebuild_job": j["id"]})
     return j
 

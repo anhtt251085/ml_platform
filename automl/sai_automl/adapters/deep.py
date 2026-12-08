@@ -246,32 +246,82 @@ class DeepAdapter:
         if best_state is not None:
             self.net.load_state_dict(best_state)
         qat = int(budget.get("qat_epochs", 0))
-        if qat > 0:                                   # quantization-aware fine-tuning (N3): INT8 fake-quant in the loop
-            from torch.nn.utils import parametrize
+        if qat > 0:                                   # quantization-aware fine-tuning (N3, round 18)
+            self.net.to("cpu")
+            self.qat_finetune((X, y), config, {**budget, "qat_epochs": qat})
+        self.net.to("cpu").eval()
+        return {"params": int(sum(p.numel() for p in self.net.parameters())), "epochs_run": len(hist),
+                "best_epoch": best_epoch or len(hist), "best_valid_loss": best, "curve": [float(v) for v in hist]}
 
-            from .quant import attach
-            h = attach(self.net, qat=True)
-            opt_q = torch.optim.AdamW(self.net.parameters(), lr=float(config.get("lr", 1e-3)) / 10)
-            self.net.train()
-            for _ in range(qat):
+    def qat_finetune(self, train, config: dict, budget: dict) -> dict:
+        """Quantization-aware fine-tuning (round 18) of the fitted network, in place: the INT8 activation ranges are
+        calibrated once (as PTQ does) and kept fixed, weights are fake-quantized per output channel (per tensor for
+        recurrent matrices) with straight-through gradients, for `qat_epochs` epochs at a tenth of the learning
+        rate (at least budget["qat_min_steps"] optimiser steps on small data), stopping at budget["deadline"] (an
+        absolute time). The ranges are kept in meta["qat_ranges"] so the
+        INT8 twin and an export use the ones the weights were trained against.
+        Returns {"epochs", "seconds", "stopped"}."""
+        torch = _torch()
+        t0 = time.time()
+        X, y = train
+        N = len(X)
+        bs = int(config.get("batch", 64))
+        epochs = max(0, int(budget.get("qat_epochs", 3)))
+        if epochs and budget.get("qat_min_steps"):  # small data: at least this many optimiser steps (<= 100 epochs)
+            epochs = max(epochs, min(100, math.ceil(int(budget["qat_min_steps"]) / max(1, math.ceil(N / bs)))))
+        deadline = float(budget.get("deadline") or 1e18)
+        lossf = torch.nn.CrossEntropyLoss() if self.classification else torch.nn.MSELoss()
+        y_mu, y_sd = self.meta.get("y_mu", 0.0), self.meta.get("y_sd", 1.0)
+        xt = torch.tensor(X, dtype=torch.float32)
+        yt = torch.tensor(y, dtype=torch.long) if self.classification else \
+            torch.tensor((np.asarray(y, np.float64) - y_mu) / y_sd, dtype=torch.float32)
+        finish = self._qat_begin(np.asarray(X[:int(budget.get("calibration_examples", 256))], np.float32))
+        g = torch.Generator().manual_seed(int(budget.get("seed", 0)) + 7)
+        opt = torch.optim.AdamW(self.net.parameters(), lr=float(config.get("lr", 1e-3)) / 10,
+                                weight_decay=float(config.get("weight_decay", 1e-4)))
+        done, stopped = 0, None
+        try:
+            for _ in range(epochs):
+                if time.time() > deadline:
+                    stopped = "time budget"
+                    break
+                self.net.train()
                 perm = torch.randperm(N, generator=g)
                 for i in range(0, N, bs):
                     b = perm[i:i + bs]
                     if len(b) < 2 and N >= 2:
                         continue
-                    opt_q.zero_grad()
-                    out = self.net(xt[b].to(dev))
-                    loss = lossf(out, yt[b].to(dev)) if self.classification else lossf(out[:, 0], yt[b].to(dev))
+                    opt.zero_grad()
+                    out = self.net(xt[b])
+                    loss = lossf(out, yt[b]) if self.classification else lossf(out[:, 0], yt[b])
                     loss.backward()
-                    opt_q.step()
+                    torch.nn.utils.clip_grad_norm_(self.net.parameters(), 5.0)
+                    opt.step()
+                done += 1
+        finally:
+            finish()
+            self.net.eval()
+        self.meta["qat_epochs"] = done
+        return {"epochs": done, "seconds": round(time.time() - t0, 3), "stopped": stopped}
+
+    def _qat_begin(self, X_calib):
+        """Put the fake-quant of the INT8 twin on the network with calibrated, fixed ranges; returns the function
+        that removes it (keeping the trained float weights and recording the ranges). A subclass whose network
+        has an exact export scheme puts that one on instead."""
+        from torch.nn.utils import parametrize
+
+        from .quant import attach
+        h = attach(self.net)
+        h.calibrate(X_calib)
+
+        def finish():
+            self.meta["qat_ranges"] = [[float(lo), float(hi)] for lo, hi in h.ranges()]
             h.remove()
-            for mod in self.net.modules():                # keep the QAT-trained float weights, drop the fake-quant
+            for mod in self.net.modules():            # keep the QAT-trained float weights, drop the fake-quant
                 if parametrize.is_parametrized(mod):
                     for name in list(mod.parametrizations.keys()):
                         parametrize.remove_parametrizations(mod, name, leave_parametrized=False)
-        self.net.to("cpu").eval()
-        return {"params": int(sum(p.numel() for p in self.net.parameters())), "epochs_run": len(hist),
-                "best_epoch": best_epoch or len(hist), "best_valid_loss": best, "curve": [float(v) for v in hist]}
+        return finish
 
     def predict(self, X, *, output_kind: str = "auto") -> np.ndarray:
         torch = _torch()

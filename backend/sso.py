@@ -1,5 +1,6 @@
 # Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
-"""Single sign-on per organisation: OpenID Connect (authorization-code flow with PKCE).
+"""Single sign-on per organisation: OpenID Connect (authorization-code flow with PKCE). SAML 2.0: backend/saml.py
+(shares `provision`, the identity links and the just-in-time rules).
 
 An organisation admin configures the identity provider (issuer URL, client id, client secret, allowed email domains,
 the role of new members). The platform's redirect URI is `<public URL>/api/auth/sso/callback` (SAI_PLATFORM_PUBLIC_URL,
@@ -127,22 +128,26 @@ def set_config(org_id: str, by: str, body: dict) -> dict:
                   " sso_kind=excluded.sso_kind, sso_enabled=excluded.sso_enabled, sso_config=excluded.sso_config,"
                   " sso_secret=excluded.sso_secret, updated=excluded.updated, updated_by=excluded.updated_by",
                   (org_id, "oidc", int(enabled), db.j(cfg), blob, db.now(), by))
-        if not enabled:        # SSO off: password sign-in must work again
-            c.execute("UPDATE org_security SET sso_required=0 WHERE org_id=?", (org_id,))
+        if not enabled:        # SSO off (and SAML not on): password sign-in must work again
+            c.execute("UPDATE org_security SET sso_required=0 WHERE org_id=? AND COALESCE(saml_enabled, 0)=0",
+                      (org_id,))
     return config(org_id)
 
 
 def for_email(email: str) -> dict | None:
-    """The organisation whose enabled SSO covers this email's domain (sign-in page: 'Sign in with SSO')."""
+    """The organisation whose enabled SSO covers this email's domain (sign-in page: 'Sign in with SSO'), and its
+    method: SAML when the organisation has SAML enabled for the domain, else OIDC."""
     dom = email.strip().lower().rpartition("@")[2]
     if not dom:
         return None
     with db.conn() as c:
-        rows = [db.row(r) for r in c.execute("SELECT org_id, sso_config FROM org_security WHERE sso_enabled=1")]
-    for r in rows:
-        if dom in (db.uj(r["sso_config"], {}) or {}).get("domains", []):
-            o = auth.org(r["org_id"])
-            return {"org_id": r["org_id"], "org_name": o["name"] if o else r["org_id"]}
+        rows = [db.row(r) for r in c.execute("SELECT org_id, sso_enabled, sso_config, saml_enabled, saml_config"
+                                             " FROM org_security WHERE sso_enabled=1 OR saml_enabled=1")]
+    for kind, en, col in (("saml", "saml_enabled", "saml_config"), ("oidc", "sso_enabled", "sso_config")):
+        for r in rows:
+            if r[en] and dom in (db.uj(r[col], {}) or {}).get("domains", []):
+                o = auth.org(r["org_id"])
+                return {"org_id": r["org_id"], "org_name": o["name"] if o else r["org_id"], "kind": kind}
     return None
 
 
@@ -311,8 +316,9 @@ def _exchange(doc: dict, cfg: dict, secret: str, code: str, redirect_uri: str, v
     return d
 
 
-def finish(state: str, code: str, redirect_uri: str, cookie_state: str | None) -> tuple[str, dict, str]:
-    """The IdP redirected back: (session token, user, next path)."""
+def finish(state: str, code: str, redirect_uri: str, cookie_state: str | None,
+           client: str | None = None) -> tuple[str, dict, str]:
+    """The IdP redirected back: (session token, user, next path). `client`: the browser's address (IP allowlist)."""
     if not cookie_state or not hmac.compare_digest(cookie_state, state or ""):
         raise SSOError("this sign-in was not started in this browser; start again", 400)
     st = _take_state(state)
@@ -323,7 +329,17 @@ def finish(state: str, code: str, redirect_uri: str, cookie_state: str | None) -
     tok = _exchange(doc, cfg, _secret(st["org_id"]), code, redirect_uri, st["verifier"])
     claims = validate_id_token(tok["id_token"], doc, cfg["client_id"], st["nonce"])
     u = provision(st["org_id"], cfg, doc["issuer"], claims)
+    check_network(u, client)
     return auth.new_session(u["id"]), u, st["next"] or "/"
+
+
+def check_network(u: dict, client: str | None):
+    """The organisation's IP allowlist, before a single sign-on session is created."""
+    from . import ipallow
+    try:
+        ipallow.check(u, ipallow.get(u["org_id"]), ipallow.parse_ip(client))
+    except PermissionError as e:
+        raise SSOError(str(e), 403) from None
 
 
 def provision(org_id: str, cfg: dict, issuer: str, claims: dict) -> dict:

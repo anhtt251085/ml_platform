@@ -11,6 +11,9 @@ x-common: &common
     SAI_PLATFORM_ADMIN_PASSWORD: ${SAI_PLATFORM_ADMIN_PASSWORD:?set an admin password}
     SAI_PLATFORM_SIM_BOARDS: ${SAI_PLATFORM_SIM_BOARDS:-1}
     SAI_PLATFORM_COOKIE_SECURE: ${SAI_PLATFORM_COOKIE_SECURE:-auto}    # Secure whenever served over HTTPS
+    # monitoring (docs/OBSERVABILITY.md): /metrics stays off (404) until a token is set; text or json logs
+    SAI_PLATFORM_METRICS_TOKEN: ${SAI_PLATFORM_METRICS_TOKEN:-}
+    SAI_PLATFORM_LOG_FORMAT: ${SAI_PLATFORM_LOG_FORMAT:-text}
     SAI_REPO: /opt/sai
   volumes:
     - platform-data:/data
@@ -34,6 +37,7 @@ services:
     environment:
       <<: *env
       SAI_PLATFORM_SIM_BOARDS: "0"               # the simulated lab agent lives in the API process
+      SAI_PLATFORM_METRICS_PORT: ${WORKER_METRICS_PORT:-0}   # e.g. 9464: this worker's /metrics (needs the token)
     # The image's HEALTHCHECK probes the API's HTTP port, which a worker never opens (it would always be unhealthy):
     # a worker is healthy while its process is PID 1 and the job queue (the database) answers.
     healthcheck:

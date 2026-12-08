@@ -288,6 +288,76 @@ class SpecAdapter(_deep_adapter()):
                  if isinstance(T, list) else {"kind": "sequence", "channels": int(c_in), "window": int(T)})
         return _torch_module(spec_for(self.options["layers"], ispec, n_out, float(config.get("width", 1.0)), config))
 
+    # ---- INT8 exactly as the platform exports it (round 18) ------------------------------------------------------
+    def _exact(self):
+        """The SpecNet when it is a SAI Core network (the platform's QDQ exporter quantizes it); None for sequence
+        networks (SAI's front end quantizes those itself: the engine's generic INT8 twin stands in)."""
+        sn = getattr(self.net, "net", None)
+        return sn if sn is not None and not getattr(sn, "sequence", True) else None
+
+    def int8_twin(self, X_calib, n: int = 256):
+        """The INT8 twin of a SAI Core architecture, with backend/qexport's scheme: BatchNorm folded, weights
+        symmetric per output channel ([-127, 127]), activations asymmetric per tensor with the exporter's
+        calibration (99.99th percentile, full range at the input, global pooling and head; pools keep their
+        input's scale), or the fixed ranges a QAT fine-tune trained against."""
+        import copy
+
+        from sai_automl.adapters.quant import int8_copy
+        if self._exact() is None:
+            return int8_copy(self, X_calib, n)
+        q = copy.deepcopy(self)
+        sn = q.net.net
+        sn.fold_bn()
+        act = _act_from_meta(self.meta.get("qat_act")) or _calibrate(sn, X_calib[:n])
+        sn.set_qat(act)
+        q.net.eval()
+        return q, act
+
+    def _qat_begin(self, X_calib):
+        """QAT the way the platform pipeline fine-tunes (backend/trainer.qat_finetune): on the BN-folded network,
+        the exporter's calibrated activation ranges fixed, weights fake-quantized per output channel."""
+        sn = self._exact()
+        if sn is None:
+            return super()._qat_begin(X_calib)
+        sn.fold_bn()
+        act = _calibrate(sn, X_calib)
+        sn.set_qat(act)
+
+        def finish():
+            sn.set_qat(None)
+            _identity_bn(sn)                     # the folded weights in the network's own (BatchNorm) structure
+            self.meta["qat_act"] = {k: [float(v[0]), int(v[1])] for k, v in act.items()}
+        return finish
+
+
+def _act_from_meta(m):
+    return {k: (float(v[0]), int(v[1])) for k, v in m.items()} if m else None
+
+
+def _calibrate(sn, X):
+    """qexport's activation calibration on engine inputs ([N, C, T] windows or [N, C, H, W] frames)."""
+    import numpy as np
+
+    from . import qexport
+    X = np.asarray(X, np.float32)
+    if X.ndim == 3:
+        X = X[:, :, None, :]
+    act, _ = qexport.calibrate(sn, np.ascontiguousarray(X))
+    return act
+
+
+def _identity_bn(sn):
+    """Give every BN-folded convolution an identity BatchNorm again (weight 1, bias 0, mean 0, variance 1 - eps),
+    so the network keeps its state-dict layout (checkpoints load) and computes exactly the folded convolution."""
+    import torch
+    for m in sn.modules():
+        if isinstance(m, archspec._Conv) and isinstance(m.bn, torch.nn.Identity):
+            bn = torch.nn.BatchNorm2d(m.conv.out_channels)
+            with torch.no_grad():
+                bn.running_var.fill_(1.0 - bn.eps)
+            bn.eval()
+            m.bn = bn
+
 
 def _ae_base():
     from .automl_bridge import engine
