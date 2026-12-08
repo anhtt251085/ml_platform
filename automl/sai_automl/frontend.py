@@ -56,7 +56,9 @@ def cost(fe: dict) -> dict:
         p = fe.get("params")
         if not p:
             from .adapters.rocket import prune_minirocket
-            p = minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840), int(fe.get("seed", 0)),
+            mc = int(fe.get("max_channels") or 0)       # the units read at most mc channels (round 17)
+            p = minirocket_fit(np.zeros((1, min(C, mc) if mc > 0 else C, T)), int(fe.get("n_features") or 840),
+                               int(fe.get("seed", 0)),
                                fe.get("arith") or "float", "unit", int(fe.get("max_dilation") or 0),
                                int(fe.get("stride") or 1))
             if p["n_features"] > n_feat:          # pruned: features spread over the units
@@ -66,20 +68,18 @@ def cost(fe: dict) -> dict:
         ops = sum(len(x["channels"]) * T + max(0, T + 2 * x["pad"] - 8 * x["dilation"]) * (11 + len(x["biases"]))
                   for x in u)
         if p.get("arith") == "int" and i16:            # the streaming C front end: its fitted instruction count
-            from .adapters.rocket import stream_cost
-            ops = stream_cost(p, T, C)
+            from .adapters.rocket import ring_channels, stream_cost
+            ops = stream_cost(p, T, len(ring_channels(p)))
+            table += len(ring_channels(p))                # the ring's channel remap
     feat = 0 if i16 else 4 * n_feat
     p_ = fe.get("params") or {}
     if fe["type"] == "minirocket" and i16 and (p_.get("arith") or fe.get("arith")) == "int":
-        # streaming integer MiniRocket: the receptive field per channel and one uint16 count per feature
-        if p_.get("units"):
-            dmax = max(int(u["dilation"]) for u in p_["units"])
-        else:
-            md = int(fe.get("max_dilation") or 0)
-            reach = (T - 1) / 8 if not md else min((T - 1) / 8, md)
-            dmax = max(1, int(np.floor(2.0 ** np.log2(max(1.0, reach)) + 1e-9)))
-        raw = 2 * C * (8 * dmax + 1)
-        work = (2 * n_feat + 76 + 3) // 4           # 2 bytes per feature + the stream state (17 words + 8), in floats below
+        # streaming integer MiniRocket: the receptive field of every channel the units read (the ring keeps only
+        # those: channel remap, round 17) and one uint16 count per feature
+        from .adapters.rocket import ring_channels
+        dmax = max(int(x["dilation"]) for x in p["units"])
+        raw = 2 * len(ring_channels(p)) * (8 * dmax + 1)
+        work = (2 * n_feat + 84 + 3) // 4           # 2 bytes per feature + the stream state (19 words + 8), in floats below
     return {"type": fe["type"], "input": "int16" if i16 else "float32", "raw_bytes": raw, "work_bytes": 4 * work,
             "feature_bytes": feat, "input_bytes": n_feat, "ram_bytes": raw + 4 * work + feat + n_feat,
             "table_bytes": table, "code_bytes": None, "flash_bytes": table, "ops": int(ops),

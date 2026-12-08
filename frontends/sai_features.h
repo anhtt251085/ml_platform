@@ -158,6 +158,8 @@ typedef struct {
     uint16_t *counts;
     int k;
     int sorted;         /* 1: thresholds sorted within every unit, counts hold histograms (set by init) */
+    int ring_channels;  /* rows of the ring: the channels the units read (= channels without a remap) */
+    const uint8_t *ring_src;    /* ring row r holds input channel ring_src[r] (NULL: row r = channel r) */
 } sai_minirocket_stream_t;
 
 sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int channels, int n, int stride, int n_units,
@@ -165,6 +167,16 @@ sai_feat_status_t sai_minirocket_stream_init(sai_minirocket_stream_t *s, int cha
                                              const uint8_t *chans, const int32_t *qa, const int32_t *qb,
                                              const float *feat_a, const float *feat_b, int16_t *ring, int ring_len,
                                              uint16_t *counts);
+/* Channel remap (many-channel data): the ring keeps only the ring_channels input channels the units read, row r
+   = input channel ring_src[r] (ring: ring_channels * ring_len int16); chans then holds ring rows (< ring_channels),
+   not input channels. qa / qb stay indexed by input channel and sample[] still carries every input channel.
+   sai_minirocket_stream_init is this with ring_src = NULL and ring_channels = channels. */
+sai_feat_status_t sai_minirocket_stream_init_remap(sai_minirocket_stream_t *s, int channels, int n, int stride,
+                                                   int n_units, const sai_minirocket_unit_t *units,
+                                                   const int32_t *thresholds, const uint8_t *chans,
+                                                   const int32_t *qa, const int32_t *qb, const float *feat_a,
+                                                   const float *feat_b, int16_t *ring, int ring_len, uint16_t *counts,
+                                                   const uint8_t *ring_src, int ring_channels);
 int sai_minirocket_stream_push(sai_minirocket_stream_t *s, const int16_t *sample, float *out, int8_t *outq,
                                const sai_feat_q8_t *q);
 

@@ -70,16 +70,23 @@ def _raw_windows(job: dict, m: inference.ProjectModel, inputs: dict) -> tuple[np
     raise ValueError("source must be dataset, recording or values")
 
 
+def hil_build_path(jobdir, target: str, objective: str, plan: str | None = None,
+                   candidate: str | None = None) -> "Path":
+    """Where hil_build_for keeps that build (it is ready once its manifest.json exists)."""
+    import hashlib
+    import json
+    from pathlib import Path
+    key = hashlib.sha256(json.dumps([objective, plan, candidate]).encode()).hexdigest()[:12]
+    return Path(jobdir) / f"hil_build_{target}_{key}"
+
+
 def hil_build_for(jobdir, target: str, objective: str, plan: str | None = None,
                   candidate: str | None = None) -> "Path":
     """The job's model compiled for another target, cached per (target, objective, plan, candidate): the fast
     devboard build and a plan-specific board run never share a directory, so a board run's measurement is stored
     under the plan digest of the program it actually ran (read from the build's manifest)."""
-    import hashlib
-    import json
     from pathlib import Path
-    key = hashlib.sha256(json.dumps([objective, plan, candidate]).encode()).hexdigest()[:12]
-    d = Path(jobdir) / f"hil_build_{target}_{key}"
+    d = hil_build_path(jobdir, target, objective, plan, candidate)
     if not (d / "manifest.json").exists():
         if d.exists():                        # a half-written earlier attempt
             shutil.rmtree(d, ignore_errors=True)

@@ -293,10 +293,10 @@ function dur(sec) {
 function jobTitle(job) {
   const p = job.params || {};
   return { train: p.name || "Project", fitcheck: "Studio fit check", rebuild: "Reproducibility rebuild", regression: "Pool regression",
-    basetrain: "Pool base weights", recommend: "Architecture recommendation", archverify: "Architecture library SAI check", multimodel: p.name || "Multi-model build", ingest: `Import ${p.filename || "dataset"}` }[job.kind] || `Analyze ${p.filename || "model"}`;
+    basetrain: "Pool base weights", recommend: "Architecture recommendation", archverify: "Architecture library SAI check", multimodel: p.name || "Multi-model build", ingest: `Import ${p.filename || "dataset"}`, calibration: `Calibration of ${p.board_id || "a board"}`, boardprep: `Board-run build for ${p.target || "a board"}` }[job.kind] || `Analyze ${p.filename || "model"}`;
 }
 function statusBadge(s, p) {
-  const c = { succeeded: "b-ok", failed: "b-bad", running: "b-acc", queued: "", cancelled: "b-warn" }[s] || "";
+  const c = { succeeded: "b-ok", failed: "b-bad", running: "b-acc", queued: "", preparing: "b-info", cancelled: "b-warn" }[s] || "";
   return `<span class="badge ${c}">${esc(s || "?")}${s === "running" && p !== undefined ? ` ${Math.round(p * 100)}%` : ""}</span>`;
 }
 
@@ -875,7 +875,7 @@ route(/^\/packages$/, async (el) => {
 route(/^\/jobs$/, async (el) => {
   let timer = null, kind = "", status = "";
   el.innerHTML = `<div class="page-h"><div><h1>Jobs &amp; logs</h1><p class="muted">Every training run, recommendation, import, rebuild and regression, live. Open a job for its training monitor and full log.</p></div></div>
-    <div class="row" style="margin-bottom:12px"><select id="jk"><option value="">All kinds</option>${["train", "multimodel", "recommend", "archverify", "ingest", "fitcheck", "analyze", "rebuild", "basetrain", "regression"].map((k) => `<option>${k}</option>`).join("")}</select>
+    <div class="row" style="margin-bottom:12px"><select id="jk"><option value="">All kinds</option>${["train", "multimodel", "recommend", "archverify", "ingest", "fitcheck", "analyze", "rebuild", "basetrain", "regression", "calibration"].map((k) => `<option>${k}</option>`).join("")}</select>
     <select id="js"><option value="">Any status</option>${["running", "queued", "succeeded", "failed", "cancelled"].map((k) => `<option>${k}</option>`).join("")}</select><span class="spacer"></span><span class="small muted" id="jupd"></span></div>
     <div class="card"><div class="tbl-wrap" id="jt"></div></div>`;
   async function load() {
@@ -909,6 +909,10 @@ route(/^\/job\/([\w]+)$/, async (el, jid) => {
       if (["succeeded", "failed", "cancelled"].includes(job.status)) {
         if (job.kind === "recommend" && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; return drawRecommend(job.result); }
         if (job.kind === "archverify" && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; const r = job.result; $("#res").innerHTML = `<div class="card" style="margin-top:16px"><h2>SAI check</h2><p class="small">${r.checked} architecture(s) checked on ${r.targets.map(esc).join(", ")}${r.failed.length ? `; <b>${r.failed.length} failed</b>: ${r.failed.map((f) => esc(f.id + ": " + f.error)).join("; ")}` : ""}.</p><table class="t small"><tbody>${Object.entries(r.fits).map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${r.targets.map((t) => v.includes(t) ? `<span class="badge b-ok">✓ ${esc(t)}</span>` : `<span class="badge b-bad">✗ ${esc(t)}</span>`).join(" ")}</td></tr>`).join("")}</tbody></table><p class="small"><a href="#/architectures">Open the architecture library</a></p></div>`; return; }
+        if (job.kind === "calibration" && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; const r = job.result; $("#res").innerHTML = `<div class="card" style="margin-top:16px"><h2>Calibration of ${esc(r.board_id)} <span class="badge ${r.board_kind === "physical" ? "b-ok" : "b-info"}">${esc(r.board_kind)}</span></h2>
+          <p class="small">${r.points.length} point(s) from ${r.runs.length} run(s) on ${esc(r.target)}${r.failures.length ? `; <b>${r.failures.length} without a point</b>: ${r.failures.map((f) => esc(`${f.item} (${f.key}): ${f.error}`)).join("; ")}` : ""}.</p>
+          <div class="tbl-wrap"><table class="t"><thead><tr><th>Fit</th><th>Evidence</th><th class="n">slope</th><th class="n">overhead</th><th class="n">points</th><th class="n">residual</th></tr></thead><tbody>${r.fits.map((f) => `<tr><td>${esc(f.target)} : ${esc(f.key)}</td><td><span class="badge ${f.evidence === "measured" ? "b-ok" : "b-info"}">${esc(f.evidence)}</span></td><td class="n">${f.slope.toFixed(4)} ${f.scope === "model" ? "cycles/MAC" : "cycles/op"}</td><td class="n">${fmt(f.overhead)}</td><td class="n">${f.samples}</td><td class="n">${pct(f.residual)}</td></tr>`).join("")}</tbody></table></div>
+          ${calibrationTable(r.report)}<p class="small"><a href="#/boards">Board Farm</a> shows the report across all calibration runs.</p></div>`; return; }
         if (job.kind === "ingest" && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; $("#res").innerHTML = `<div class="callout ok" style="margin-top:16px">Dataset imported: <a href="#/data/${esc(job.result.dataset_id)}">open it</a>.</div>`; return; }
         if (["rebuild", "regression", "basetrain"].includes(job.kind) && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; return drawPlansOnly(job.result); }
         if (rendered !== job.status) { rendered = job.status; drawResult(); if (job.kind === "train" && job.status === "succeeded") drawPackageButton().catch(() => {}); }
@@ -1030,6 +1034,7 @@ route(/^\/job\/([\w]+)$/, async (el, jid) => {
     const r = job.result;
     if (job.kind === "fitcheck" || job.kind === "analyze") return drawPlansOnly(r);
     if (job.kind === "multimodel") return drawMulti(r);
+    if (job.kind === "boardprep") { $("#res").innerHTML = `<div class="callout ${r.queued ? "ok" : "info"}" style="margin-top:16px">Board run ${esc(r.run_id)} ${r.queued ? "built and queued for the board farm" : "was no longer waiting for this build"}. <a href="#/job/${esc(job.params.job_id)}">Open the project</a>.</div>`; return; }
     const sel = r.selected, v = r.variants.find((x) => x.size === sel.size), task = r.template.task;
     const mt = (m) => task === "classification" ? pct(m.value) : fmt(m.value, 3);
     $("#res").innerHTML = `
@@ -1068,7 +1073,7 @@ route(/^\/job\/([\w]+)$/, async (el, jid) => {
     <div class="card" style="margin-top:16px" id="hil"></div>`;
     const rb = $("#rebuild");
     if (rb) rb.onclick = () => busy(rb, "Queuing…", async () => { const j = await api(`/api/jobs/${jid}/rebuild`, { method: "POST" }); toast("Rebuild queued"); location.hash = `#/job/${j.id}`; });
-    drawHil();
+    drawHil().then((pending) => { if (pending) pollHil(); }).catch((e) => { if (!(e instanceof Stale)) toast(e.message); });   // a run still preparing / queued / running: keep its row live
     drawInsight();
   }
   /* insight: what-if sliders, battery life & power, drift */
@@ -1208,18 +1213,19 @@ route(/^\/job\/([\w]+)$/, async (el, jid) => {
       <button class="btn primary" id="hrun">Flash & measure</button></div>
       <p class="small muted" style="margin:8px 0">The board builds the HIL harness firmware around the SAI package for its own target, runs the test vectors, and reports outputs, cycles and painted stack. Outputs are compared bit-exactly with the host build; real boards turn the plan's latency into <b>measured</b>. Emulated boards (QEMU) prove the program on the target ISA; their cycles are not latency.</p>
       ${runs.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Run</th><th>Board</th><th>Status</th><th class="n">Estimated</th><th class="n">Measured</th><th class="n">Error</th><th class="n" title="C feature front end, run on the board from raw windows">Front end</th><th>Outputs</th><th>Stack (painted)</th></tr></thead><tbody>
-      ${runs.map((x) => { const res = x.result || {}, est = x.request.estimated_ms, got = res.latency_ms; return `<tr><td class="mono small">${esc(x.id)}</td><td>${esc(x.board_id || "queued")} ${res.simulated ? `<span class="badge b-warn">simulated</span>` : res.emulated ? `<span class="badge b-info" title="real firmware on QEMU: outputs are real, cycles are QEMU's instruction clock">emulated</span>` : ""}</td><td>${statusBadge(x.status)}</td><td class="n">${ms(est)}</td><td class="n">${res.emulated ? `<span class="small muted">${fmt(res.cycles)} emu. cycles</span>` : ms(got)}</td><td class="n">${est && got && !res.emulated ? `${((got - est) / est * 100).toFixed(1)}%` : "–"}</td><td class="n small">${res.frontend_latency_ms != null ? ms(res.frontend_latency_ms) : res.frontend_ratio != null ? `<span title="front end / model on the emulated ISA (QEMU instruction clock), times SAI's model estimate">${(res.frontend_ratio * 100).toFixed(0)}% of model · ≈${ms(res.frontend_latency_ms_estimate)} ${ev("estimate")}</span>${res.frontend_ms_lower_bound != null ? `<div class="muted" title="instructions on the emulated ISA / board clock: a scalar core needs at least one cycle per instruction">≥ ${ms(res.frontend_ms_lower_bound)} (instruction count)</div>` : ""}` : "–"}</td><td>${res.outputs_match === undefined ? "–" : res.outputs_match ? `<span class="badge b-ok">✓ ${fmt(res.n_vectors)} match</span>` : `<span class="badge b-bad">mismatch</span>`}</td><td>${bytes(res.stack_painted)}</td></tr>`; }).join("")}</tbody></table></div>` : ""}`;
-    const openRun = runs.find((x) => x.status === "queued" || x.status === "running");
+      ${runs.map((x) => { const res = x.result || {}, est = x.request.estimated_ms, got = res.latency_ms; return `<tr><td class="mono small">${esc(x.id)}</td><td>${esc(x.board_id || "queued")} ${res.simulated ? `<span class="badge b-warn">simulated</span>` : res.emulated ? `<span class="badge b-info" title="real firmware on QEMU: outputs are real, cycles are QEMU's instruction clock">emulated</span>` : ""}</td><td>${statusBadge(x.status)}${x.status === "preparing" ? `<div class="small muted">compiling for ${esc(x.target)}</div>` : x.status === "failed" && res.error && res.outputs_match === undefined ? `<div class="small muted" title="${esc(res.error)}">${esc(res.error.slice(0, 80))}</div>` : ""}</td><td class="n">${ms(est)}</td><td class="n">${res.emulated ? `<span class="small muted">${fmt(res.cycles)} emu. cycles</span>` : ms(got)}</td><td class="n">${est && got && !res.emulated ? `${((got - est) / est * 100).toFixed(1)}%` : "–"}</td><td class="n small">${res.frontend_latency_ms != null ? ms(res.frontend_latency_ms) : res.frontend_ratio != null ? `<span title="front end / model on the emulated ISA (QEMU instruction clock), times SAI's model estimate">${(res.frontend_ratio * 100).toFixed(0)}% of model · ≈${ms(res.frontend_latency_ms_estimate)} ${ev("estimate")}</span>${res.frontend_ms_lower_bound != null ? `<div class="muted" title="instructions on the emulated ISA / board clock: a scalar core needs at least one cycle per instruction">≥ ${ms(res.frontend_ms_lower_bound)} (instruction count)</div>` : ""}` : "–"}</td><td>${res.outputs_match === undefined ? "–" : res.outputs_match ? `<span class="badge b-ok">✓ ${fmt(res.n_vectors)} match</span>` : `<span class="badge b-bad">mismatch</span>`}</td><td>${bytes(res.stack_painted)}</td></tr>`; }).join("")}</tbody></table></div>` : ""}`;
+    const isOpen = (x) => ["preparing", "queued", "running"].includes(x.status);
+    const openRun = runs.find(isOpen);
     $("#hrun").disabled = !!openRun;
     $("#hrun").title = openRun ? `Run ${openRun.id} is ${openRun.status}; the next one can start when it finishes` : "";
     $("#hrun").onclick = () => busy($("#hrun"), "Queuing…", async () => {
       const o = $("#hb").selectedOptions[0];
-      await api("/api/boards/runs", { json: { job_id: jid, board_id: o.value || null, target: o.dataset.t || null } });
-      toast("Queued on the board farm");
+      const run = await api("/api/boards/runs", { json: { job_id: jid, board_id: o.value || null, target: o.dataset.t || null } });
+      toast(run.status === "preparing" ? `Preparing: SAI compiles the model for ${run.target}, then the run is queued` : "Queued on the board farm");
       pollHil();
     });
     if (keep && [...$("#hb").options].some((o) => o.value === keep)) $("#hb").value = keep;
-    return runs.some((x) => x.status === "queued" || x.status === "running");
+    return runs.some(isOpen);
   }
   function drawPlansOnly(r) {
     if (job.kind === "regression" || job.kind === "basetrain") {
@@ -1444,9 +1450,26 @@ route(/^\/explorer$/, async (el) => {
 });
 
 /* ------------------------------------------------------------------------------------------------ board farm */
+function calibrationTable(rep) {
+  const err = (v) => v === null || v === undefined ? "–" : `<span class="${Math.abs(v) > 0.25 ? "bad" : ""}">${v > 0 ? "+" : ""}${(v * 100).toFixed(1)}%</span>`;
+  const ev = (e) => `<span class="badge ${e === "measured" ? "b-ok" : e === "calibrated" ? "b-info" : ""}">${esc(e)}</span>`;
+  if (!rep || !rep.rows.length) return `<p class="small muted">No calibration run yet. Pick a board and press <b>Run calibration</b>: it runs the reference programs (built-in model types, MLPerf Tiny graphs, the spectrogram and streaming MiniRocket front ends) and fits cycles per MAC per plan objective and cycles per front-end operation.</p>`;
+  return `${rep.note ? `<div class="callout info" style="margin:8px 0">${esc(rep.note)}</div>` : ""}
+    ${rep.summary.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Target : objective / front end</th><th class="n">planning</th><th class="n">emulated fit</th><th class="n">measured fit</th><th class="n">emulation off by</th></tr></thead><tbody>${rep.summary.map((x) => `<tr><td>${esc(x.target)} : ${esc(x.key)} <span class="small muted">${esc(x.unit)}</span></td><td class="n" title="${esc(x.planning_basis || "")}">${x.planning === null || x.planning === undefined ? "–" : fmt(x.planning, 3)}</td><td class="n">${x.emulated ? `${fmt(x.emulated.slope, 3)} <span class="small muted">(${x.emulated.samples} pt)</span>` : "–"}</td><td class="n">${x.measured ? `${fmt(x.measured.slope, 3)} <span class="small muted">(${x.measured.samples} pt)</span>` : "–"}</td><td class="n">${err(x.emulation_off_by)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+    <div class="tbl-wrap" style="margin-top:10px"><table class="t"><thead><tr><th>Program</th><th>Target : key</th><th class="n">MACs / ops</th><th class="n">Emulated count</th><th class="n">Fitted</th><th class="n">Planning</th><th class="n">Measured</th><th class="n">Emu. error</th><th class="n">Fit error</th><th class="n">Planning error</th></tr></thead><tbody>
+    ${rep.rows.map((r) => `<tr><td>${esc(r.item)}</td><td>${esc(r.target)} : ${esc(r.key)}</td><td class="n">${fmt(r.macs ?? r.ops)}</td>
+      <td class="n">${r.emulated ? `${fmt(r.emulated.count)} <div class="small muted">${esc(r.emulated.evidence)}</div>` : "–"}</td>
+      <td class="n">${r.fit ? `${fmt(r.fit.cycles)} <div class="small muted">${esc(r.fit.evidence)} fit</div>` : "–"}</td>
+      <td class="n">${fmt(r.planning.cycles)} <div>${ev(r.planning.evidence)}</div></td>
+      <td class="n">${r.measured ? `${fmt(r.measured.cycles)} <div class="small muted">${r.measured.runs} run(s) · ${esc(r.measured.boards.join(", "))}</div>` : `<span class="small muted">no physical board yet</span>`}</td>
+      <td class="n">${err(r.error.emulated_vs_measured)}</td><td class="n">${r.measured ? err(r.error.fit_vs_measured) : `<span class="small muted" title="fit vs emulated count">${err(r.error.fit_vs_emulated)}</span>`}</td><td class="n">${err(r.error.planning_vs_measured)}</td></tr>`).join("")}
+    </tbody></table></div><p class="small muted">Emulated counts are QEMU instruction counts (never <code>measured</code>); errors are against the physical measurement (before one exists, the fit error is against the emulated count). Evidence always comes from the board's registration, never from the agent.</p>`;
+}
+
 route(/^\/boards$/, async (el) => {
   const draw = async () => {
-    const [b, reg, pb] = await Promise.all([api("/api/boards"), api("/api/regressions"), api("/api/partner-boards")]);
+    const [b, reg, pb, cal] = await Promise.all([api("/api/boards"), api("/api/regressions"), api("/api/partner-boards"), api("/api/calibration/report")]);
+    const calBoards = b.boards.filter((x) => x.kind === "physical" || x.kind === "emulated");
     const kind = (x) => x.kind === "physical" ? "" : `<span class="badge ${x.kind === "emulated" ? "b-info" : "b-warn"}">${esc(x.kind)}</span>`;
     const dot = (x) => x.status === "quarantined" ? "off" : x.status === "busy" ? "busy" : x.online ? "on" : "off";
     el.innerHTML = `<div class="page-h"><div><h1>Board Farm</h1><p class="muted">MCU boards on lab agents. Every run builds the HIL harness around the SAI package, checks outputs bit-exactly, and — on physical boards — measures cycles and stack.</p></div>
@@ -1458,10 +1481,13 @@ route(/^\/boards$/, async (el) => {
         <td>${x.status === "quarantined" && ME.perms.farm_admin ? `<button class="btn sm" data-reset="${esc(x.id)}">Reset</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No boards registered</td></tr>`}
     </tbody></table></div><p class="small muted" style="margin-top:8px">A board that fails 3 runs in a row is quarantined until the lab resets it; agents power-cycle a failing board once (uhubctl) before reporting.</p></div>
     <div class="card"><h2>Latency calibration</h2>${Object.keys(b.calibration).length ? `<table class="t"><thead><tr><th>Target : objective</th><th class="n">cycles/MAC</th><th class="n">overhead</th><th class="n">runs</th></tr></thead><tbody>${Object.entries(b.calibration).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n">${v.cycles_per_mac.toFixed(3)}</td><td class="n">${fmt(v.overhead)}</td><td class="n">${v.samples}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">No physical-board measurements yet. Until then latency comes from SAI's kernel cost model where it has one, else a MACs × cycles/MAC heuristic, and is labelled that way everywhere.</p>`}
-      <h3 style="margin-top:14px">Connect a lab agent</h3><p class="small">Create a token in Admin → Lab agents, list the boards in <code>boards.json</code> (driver <code>pyocd</code>, <code>jlink</code> or <code>qemu</code>), then on the lab PC:</p>
-      <div class="log">pip install numpy pyserial pyocd
-python agent/board_agent.py --server ${esc(location.origin)} \\
-  --token $SAI_AGENT_TOKEN --boards boards.json</div></div></div>
+      <h3 style="margin-top:14px">Connect a lab agent</h3><p class="small">Create a token in Admin → Lab agents, then on the Linux lab PC (guide: <code>docs/LAB_SETUP.md</code>): the installer writes <code>boards.json</code>, registers the boards, runs the agent as a systemd service and ends with <code>doctor</code> (toolchains, probes, serial ports, clock, platform connection).</p>
+      <div class="log">sudo agent/install.sh --server ${esc(location.origin)} \\
+  --token $SAI_AGENT_TOKEN --target cortex-m7 --serial /dev/ttyACM0
+python agent/board_agent.py doctor --boards /etc/sai-agent/boards.json</div><p class="small muted">Then pick the new board under Calibration and press <b>Run calibration</b>.</p></div></div>
+    <div class="card" style="margin-top:16px"><h2>Calibration: emulated vs measured</h2><p class="small muted">A calibration run builds the fixed reference set for the board's target, runs every program on that board (bit-exact checked), and fits cycles per MAC per plan objective and cycles per operation per front end. On a physical board at the reference clock the points are <b>measured</b> and replace the latency heuristic; on an emulated board they stay labelled emulated.</p>
+      ${ME.perms.farm_admin ? `<div class="row" style="margin:8px 0"><select id="calb">${calBoards.map((x) => `<option value="${esc(x.id)}">${esc(x.name)} (${esc(x.kind)}, ${esc(x.target)})${x.online ? "" : " – offline"}</option>`).join("")}</select><button class="btn" id="calrun" ${calBoards.length ? "" : "disabled"}>Run calibration</button></div>` : ""}
+      ${calibrationTable(cal)}</div>
     <div class="card" style="margin-top:16px"><h2>Partner boards</h2><p class="small muted">Boards beyond the reference ones, mapped to the SAI build they run. A partner can host them in their own lab with a partner lab agent (Admin → Lab agents, with a partner name); they then appear above and take runs like any board.</p>
       ${pb.boards.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Board</th><th>Partner</th><th>MCU</th><th>SAI build</th><th>Status</th><th>In the farm</th>${ME.perms.farm_admin ? "<th></th>" : ""}</tr></thead><tbody>${pb.boards.map((x) => `<tr><td><b>${esc(x.board)}</b>${x.url ? ` <a class="small" href="${esc(x.url)}" target="_blank" rel="noopener">info</a>` : ""}<div class="small muted">${esc(x.vendor)}</div></td><td>${esc(x.partner)}</td><td class="small">${esc(x.mcu)} ${esc(x.core)}</td><td><span style="color:${TARGET_COLOR[x.target]}">●</span> ${esc(x.target)}</td><td><span class="badge ${x.status === "certified" ? "b-ok" : x.status === "community" ? "b-info" : ""}">${esc(x.status)}</span></td><td class="small">${x.online_boards.length ? esc(x.online_boards.join(", ")) : `<span class="muted">not connected</span>`}</td>${ME.perms.farm_admin ? `<td><button class="btn sm ghost" data-pbdel="${esc(x.id)}">Remove</button></td>` : ""}</tr>`).join("")}</tbody></table></div>` : `<div class="empty small">No partner boards yet.</div>`}
       ${ME.perms.farm_admin ? `<details style="margin-top:8px"><summary class="small">Add a partner board</summary><div class="grid g3" style="margin-top:8px"><label class="f">Partner<input id="pbp"></label><label class="f">Board<input id="pbb"></label><label class="f">Vendor<input id="pbv"></label><label class="f">MCU / core<input id="pbm"></label><label class="f">SAI build<select id="pbt">${pb.targets.map((t) => `<option>${t}</option>`).join("")}</select></label><label class="f">Status<select id="pbs"><option>planned</option><option>community</option><option>certified</option></select></label></div><button class="btn sm primary" id="pbadd" style="margin-top:8px">Add</button></details>` : ""}</div>
@@ -1477,6 +1503,12 @@ python agent/board_agent.py --server ${esc(location.origin)} \\
       catch (e) { if (!confirm(`${e.message}\n\nReset anyway and fail that run?`)) return; await api(`/api/boards/${bt.dataset.reset}/reset`, { json: { force: true } }); }
       draw();
     })));
+    const cr = $("#calrun");
+    if (cr) {
+      if (draw.calSel && [...$("#calb").options].some((o) => o.value === draw.calSel)) $("#calb").value = draw.calSel;
+      $("#calb").onchange = () => { draw.calSel = $("#calb").value; };
+      cr.onclick = () => busy(cr, "Starting…", async () => { const j = await api(`/api/boards/${encodeURIComponent($("#calb").value)}/calibrate`, { json: {} }); location.hash = `#/job/${j.id}`; });
+    }
     const rr = $("#regrun");
     if (rr) rr.onclick = () => busy(rr, "Starting…", async () => { const j = await api("/api/admin/regression", { json: {} }); location.hash = `#/job/${j.id}`; });
     $$("[data-pbdel]").forEach((x) => (x.onclick = () => busy(x, "…", async () => { await api(`/api/partner-boards/${x.dataset.pbdel}`, { method: "DELETE" }); draw(); })));
@@ -1594,7 +1626,8 @@ route(/^\/automl$/, async (el) => {
         <div class="grid g2"><label class="f">Search strategy<select id="asmp"><option value="tpe">TPE (model-based)</option><option value="random">random</option><option value="evolution">evolution (architecture search: tick nas1d)</option></select></label>
           <div class="small" style="padding-top:18px"><label><input type="checkbox" id="aadv"> let the advisor propose settings</label> · <label title="noise, gain / offset drift, a dead channel, speed change and the physics model, on extra copies of the training windows"><input type="checkbox" id="aaug"> train with field variation</label> · <label title="rank configurations by the mean of clean and field-perturbed validation scores (declared, shown as the metric basis)"><input type="checkbox" id="arob"> select on robustness</label> · <label><input type="checkbox" id="ai4"> also report INT4 (research)</label></div></div>
       </div></details>
-      <button class="btn primary" id="ago">Start study</button></div></div>
+      <div class="row"><button class="btn" id="apvb" title="What the study would try first: each family's first configuration, its board fit before training and an accuracy prior from the benchmark">Preview</button><button class="btn primary" id="ago">Start study</button></div>
+      <div id="apv"></div></div></div>
     <div class="card"><h2>Forecasting (time series)</h2><div class="stack">
       <p class="small muted">Long-format data: one row per series and time (columns such as <span class="mono">series, time, value</span>). The last horizon of every series is the sealed test; development uses rolling-origin backtests. On-device forecasters (exponential smoothing, Theta, a per-series online bank) export as C for any MCU.</p>
       <label class="f">Time-series dataset<select id="fds">${dsets.filter((d) => d.kind === "series").map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${fmt(d.n_series)} series, ${fmt(d.n)} points)</option>`).join("") || `<option value="">none yet: upload or generate one</option>`}</select></label>
@@ -1649,6 +1682,26 @@ route(/^\/automl$/, async (el) => {
     const j = await api("/api/automl/studies", { json: { dataset_id: $("#fds").value, preset: $("#ap").value, deployable_only: $("#fdep").checked,
       horizon: +$("#fh").value || 12, season: +$("#fs").value || null, max_trials: +$("#fmt").value || null } });
     location.hash = `#/automl/${j.id}`;
+  });
+  // preview (before "Start study"): families in the defaults stage's order, their first configuration's board fit
+  // (SAI's plan, or the C front end's estimate only when SAI is unavailable: flagged) and the benchmark's prior
+  const pvBoard = (b) => {
+    if (!b || (b.ram_total_bytes == null && b.ram_bytes == null)) return `<span class="small muted" title="${esc((b && b.reason) || "")}">unknown</span>`;
+    const ram = b.ram_total_bytes != null ? b.ram_total_bytes : b.ram_bytes, fl = b.flash_total_bytes != null ? b.flash_total_bytes : b.flash_bytes;
+    const st = b.prescreen === "fails" ? `<span class="badge b-bad">does not fit</span>` : b.prescreen === "passes" ? `<span class="badge b-ok">fits</span>` : `<span class="badge b-warn">unknown fit</span>`;
+    const why = [...(b.violations || []), ...(b.constraint_violations || [])].join("; ");
+    return `${esc(bytes(ram))} RAM · ${esc(bytes(fl))} flash · ${esc(ms(b.latency_ms))} ${st}${b.status === "frontend_only" ? ` <span class="badge b-warn" title="${esc(b.reason || "")}">front end only (no SAI)</span>` : ""}${why ? `<div class="small" style="color:var(--bad)">${esc(why)}</div>` : ""}`;
+  };
+  const pvPrior = (p) => p ? `<span title="${esc(p.note)}: ${esc(p.datasets.join(", "))}">${esc(pct(p.low))}–${esc(pct(p.high))} <span class="muted">(median ${esc(pct(p.median))})</span></span>${p.after_search ? `<div class="small muted" title="${esc(p.after_search.note)}">after a smoke search: ${esc(pct(p.after_search.low))}–${esc(pct(p.after_search.high))}</div>` : ""}` : `<span class="small muted">no benchmark prior</span>`;
+  const pvCfg = (c) => Object.entries(c || {}).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(" ");
+  $("#apvb").onclick = () => busy($("#apvb"), "Previewing…", async () => {
+    const cons = { max_ram_bytes: +$("#acr").value || null, max_flash_bytes: +$("#acf").value || null, max_latency_ms: +$("#acl").value || null };
+    const pv = await api("/api/automl/preview", { json: { dataset_id: $("#ad").value, deployable_only: $("#adep").checked,
+      models: $$("[data-ac]").filter((x) => x.checked).map((x) => x.dataset.ac), targets: $$("[data-at]").filter((x) => x.checked).map((x) => x.dataset.at), constraints: cons } });
+    const tg = pv.targets || [];
+    $("#apv").innerHTML = `<div class="tbl-wrap" style="margin-top:10px"><table class="t"><thead><tr><th>#</th><th>Family · first configuration</th>${tg.map((t) => `<th>${esc(t)} (pre-screen)</th>`).join("")}<th>Expected accuracy (prior)</th></tr></thead><tbody>${(pv.families || []).map((f) => `<tr><td>${esc(f.order)}</td><td><b>${esc(f.candidate)}</b>${f.first ? ` <span class="badge b-info" title="best deployable method of the benchmark (docs/BENCHMARK.md): tried first">tried first</span>` : ""}<div class="small muted mono">${pvCfg(f.config)}</div>${f.fallback_from ? `<div class="small muted">${esc(`the benchmark configuration does not fit on ${tg[0] || "the board"}: a smaller streaming ring (max_channels ${f.config.max_channels || "all"}, max_dilation ${f.config.max_dilation || "any"})`)}</div>` : ""}</td>${tg.map((t) => `<td class="small">${pvBoard((f.boards || {})[t])}</td>`).join("")}<td class="small">${pvPrior(f.prior)}</td></tr>`).join("")}</tbody></table></div>
+      ${(pv.skipped || []).length ? `<p class="small muted">Not run: ${(pv.skipped || []).map((s) => `${esc(s.candidate)} (${esc(s.reason)})`).join("; ")}</p>` : ""}
+      ${(pv.notes || []).map((n) => `<p class="small muted">${esc(n)}</p>`).join("")}`;
   });
   $("#ago").onclick = () => busy($("#ago"), "Starting…", async () => {
     const cons = { max_ram_bytes: +$("#acr").value || null, max_flash_bytes: +$("#acf").value || null, max_latency_ms: +$("#acl").value || null };
@@ -2195,11 +2248,90 @@ route(/^\/plan$/, async (el) => {
   if (bs) bs.onclick = async () => { await api("/api/org/brand", { method: "PUT", json: { product_name: $("#bn").value, accent: $("#ba").value, logo_text: $("#bl").value } }); toast("Branding saved"); boot(); };
 });
 
+/* ------------------------------------------------------------------------------------------------ security (user) */
+const when = (t) => t ? new Date(t * 1000).toLocaleString() : "–";
+route(/^\/security$/, async (el) => {
+  const draw = async (flash = "") => {
+    const s = await api("/api/me/security");
+    const m = s.mfa;
+    el.innerHTML = `<div class="page-h"><div><h1>Security</h1><p class="muted">Two-factor sign-in and API tokens for ${esc(ME.email)}.</p></div></div>
+    ${flash}
+    <div class="grid g2"><div class="card"><h2>Two-factor sign-in</h2>
+      ${s.policy.require_2fa ? `<div class="callout info">Your organisation requires two-factor sign-in.</div>` : ""}
+      ${s.policy.sso_required ? `<div class="callout info">Your organisation signs in with single sign-on; your identity provider handles the second factor.</div>` : ""}
+      ${m.enabled ? `<p><span class="badge b-ok">on</span> since ${esc(when(m.enabled_at))} · ${fmt(m.recovery_codes_left)} recovery code(s) left</p>
+        <div class="row"><input id="m2c" placeholder="current code" autocomplete="one-time-code" style="max-width:160px"><button class="btn" id="m2r">New recovery codes</button>${s.policy.require_2fa ? "" : `<button class="btn ghost" id="m2d">Turn off</button>`}</div>`
+        : `<p><span class="badge">off</span> A code from an authenticator app (TOTP) after your password.</p><button class="btn primary" id="m2e">Set up</button>`}
+      <div id="m2box"></div></div>
+    <div class="card"><h2>API tokens</h2><p class="small muted">For CI and scripts: <span class="mono">Authorization: Bearer sai_pat_…</span>. A token acts as you, limited to its scopes, and never more than your role (${esc(ME.role)}). Changes made with a token are written to the audit log.</p>
+      <div class="tbl-wrap"><table class="t"><thead><tr><th>Name</th><th>Scopes</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>
+      ${s.tokens.map((t) => `<tr><td><b>${esc(t.name)}</b><div class="mono small muted">${esc(t.prefix)}…</div></td><td class="small">${t.scopes.map((x) => `<span class="badge">${esc(x)}</span>`).join(" ")}</td><td class="small">${t.revoked ? `<span class="badge b-bad">revoked</span>` : t.active ? esc(when(t.expires)) : `<span class="badge">expired</span>`}</td><td class="small muted">${t.last_used ? `${esc(ago(t.last_used))}${t.last_ip ? ` · ${esc(t.last_ip)}` : ""}` : "never"}</td><td>${t.active ? `<button class="btn sm ghost" data-rv="${esc(t.id)}">Revoke</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="5" class="empty">No tokens</td></tr>`}</tbody></table></div>
+      <h3 style="margin-top:12px">New token</h3>
+      <div class="grid g2"><label class="f">Name<input id="tn" placeholder="e.g. nightly CI"></label><label class="f">Expires in (days)<input id="td" type="number" min="1" max="${esc(s.max_token_days)}" value="90"></label></div>
+      <div class="chips" style="margin-top:6px">${Object.entries(s.scopes).filter(([k]) => k !== "audit:read" || ME.perms.org_admin).map(([k, v]) => `<label class="check small" title="${esc(v)}"><input type="checkbox" class="tsc" value="${esc(k)}" ${k === "read" ? "checked" : ""}>${esc(k)}</label>`).join("")}</div>
+      <div class="row" style="margin-top:8px"><button class="btn primary" id="tc">Create token</button></div><div id="tok"></div></div></div>`;
+    $$("[data-rv]", el).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this token? Anything using it stops working.")) return; await api(`/api/me/tokens/${b.dataset.rv}/revoke`, { method: "POST" }); draw(); }));
+    $("#tc").onclick = () => busy($("#tc"), "Creating…", async () => {
+      try {
+        const t = await api("/api/me/tokens", { json: { name: $("#tn").value, days: Number($("#td").value), scopes: $$(".tsc", el).filter((x) => x.checked).map((x) => x.value) } });
+        await draw(`<div class="callout ok" style="margin-bottom:12px">Token <b>${esc(t.name)}</b> (copy now, it will not be shown again):<div class="log" style="margin-top:6px">${esc(t.token)}</div></div>`);
+      } catch (e) { toast(e.message); }
+    });
+    const box = $("#m2box");
+    if ($("#m2e")) $("#m2e").onclick = async () => {
+      try {
+        const e = await api("/api/me/2fa/enrol", { method: "POST" });
+        box.innerHTML = totpEnrolHtml(e) + `<div class="row"><input id="m2v" placeholder="6-digit code" autocomplete="one-time-code" style="max-width:160px"><button class="btn primary" id="m2ok">Confirm</button></div>`;
+        $("#m2ok").onclick = async () => { try { const r = await api("/api/me/2fa/confirm", { json: { code: $("#m2v").value } }); await draw(recoveryCodesHtml(r.recovery_codes)); } catch (ex) { toast(ex.message); } };
+      } catch (ex) { toast(ex.message); }
+    };
+    if ($("#m2r")) $("#m2r").onclick = async () => { try { const r = await api("/api/me/2fa/recovery-codes", { json: { code: $("#m2c").value } }); await draw(recoveryCodesHtml(r.recovery_codes)); } catch (ex) { toast(ex.message); } };
+    if ($("#m2d")) $("#m2d").onclick = async () => { if (!confirm("Turn off two-factor sign-in?")) return; try { await api("/api/me/2fa/disable", { json: { code: $("#m2c").value } }); toast("Two-factor sign-in is off"); draw(); } catch (ex) { toast(ex.message); } };
+  };
+  await draw();
+});
+
+/* the Admin console's "Security & SSO" tab: organisation policy, OpenID Connect set-up, everyone's API tokens */
+async function adminSecurity(box, redraw) {
+  const [s, toks] = await Promise.all([api("/api/org/security"), api("/api/admin/tokens")]);
+  const o = s.sso;
+  box.innerHTML = `<div class="grid g2"><div class="card"><h2>Single sign-on (OpenID Connect)</h2>
+      <p class="small muted">Register the platform as a web application at your identity provider (Okta, Microsoft Entra ID, Google Workspace, Keycloak, Auth0 …) with this redirect URI, then enter what it gives you.</p>
+      <label class="f">Redirect URI<input readonly class="mono" value="${esc(s.redirect_uri)}"></label>
+      <div class="grid g2" style="margin-top:8px"><label class="f">Issuer URL<input id="si" placeholder="https://login.example.com/realms/acme" value="${esc(o.issuer)}"></label><label class="f">Client ID<input id="sc" value="${esc(o.client_id)}"></label>
+      <label class="f">Client secret<input id="ss" type="password" autocomplete="new-password" placeholder="${o.client_secret_set ? "set (leave empty to keep)" : ""}"></label><label class="f">Allowed email domains<input id="sd" placeholder="example.com, example.de" value="${esc((o.domains || []).join(", "))}"></label>
+      <label class="f">Role of new members<select id="sr">${s.roles.map((r) => `<option ${r === o.default_role ? "selected" : ""}>${esc(r)}</option>`).join("")}</select></label>
+      <label class="check small" style="margin-top:22px"><input type="checkbox" id="se" ${o.enabled || !o.issuer ? "checked" : ""}>Enabled</label></div>
+      <div class="row" style="margin-top:10px"><button class="btn primary" id="ssave">Save</button><button class="btn" id="stest" ${o.issuer ? "" : "disabled"}>Test connection</button></div><div id="sres" class="small" style="margin-top:8px"></div>
+      <p class="small muted" style="margin-top:8px">New people from an allowed domain get an account at their first sign-in (just in time). SAML 2.0 is not offered in this build (see docs/ENTERPRISE.md).</p></div>
+    <div class="card"><h2>Policy</h2>
+      <label class="check"><input type="checkbox" id="p2" ${s.policy.require_2fa ? "checked" : ""}>Require two-factor sign-in for password sign-ins</label>
+      <label class="check" style="margin-top:8px"><input type="checkbox" id="psso" ${s.policy.sso_required ? "checked" : ""} ${s.policy.sso_enabled ? "" : "disabled"}>Require single sign-on (password sign-in off for members; platform admins excepted)</label>
+      <div class="row" style="margin-top:10px"><button class="btn" id="psave">Save policy</button></div></div></div>
+    <div class="card" style="margin-top:16px"><h2>API tokens in this organisation</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Owner</th><th>Name</th><th>Scopes</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>
+      ${toks.map((t) => `<tr><td class="small">${esc(t.email || t.user_id)}</td><td><b>${esc(t.name)}</b><div class="mono small muted">${esc(t.prefix)}…</div></td><td class="small">${t.scopes.map((x) => `<span class="badge">${esc(x)}</span>`).join(" ")}</td><td class="small">${t.revoked ? `<span class="badge b-bad">revoked</span>` : t.active ? esc(when(t.expires)) : `<span class="badge">expired</span>`}</td><td class="small muted">${t.last_used ? esc(ago(t.last_used)) : "never"}</td><td>${t.active ? `<button class="btn sm ghost" data-arv="${esc(t.id)}">Revoke</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No tokens</td></tr>`}</tbody></table></div></div>`;
+  $("#ssave").onclick = () => busy($("#ssave"), "Saving…", async () => {
+    try {
+      await api("/api/org/sso", { method: "PUT", json: { issuer: $("#si").value, client_id: $("#sc").value, client_secret: $("#ss").value, domains: $("#sd").value, default_role: $("#sr").value, enabled: $("#se").checked } });
+      toast("Single sign-on saved"); redraw();
+    } catch (e) { $("#sres").innerHTML = `<div class="callout bad">${esc(e.message)}</div>`; }
+  });
+  $("#stest").onclick = () => busy($("#stest"), "Testing…", async () => {
+    try { const r = await api("/api/org/sso/test", { method: "POST" }); $("#sres").innerHTML = `<div class="callout ok">Reached ${esc(r.issuer)}: ${fmt(r.signing_keys)} signing key(s), algorithms ${esc((r.algorithms || []).join(", ") || "–")}.</div>`; }
+    catch (e) { $("#sres").innerHTML = `<div class="callout bad">${esc(e.message)}</div>`; }
+  });
+  $("#psave").onclick = async () => {
+    try { await api("/api/org/security", { method: "PUT", json: { require_2fa: $("#p2").checked, sso_required: $("#psso").checked } }); toast("Policy saved"); redraw(); }
+    catch (e) { toast(e.message); }
+  };
+  $$("[data-arv]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this token?")) return; await api(`/api/admin/tokens/${b.dataset.arv}/revoke`, { method: "POST" }); redraw(); }));
+}
+
 /* ------------------------------------------------------------------------------------------------ admin */
 route(/^\/admin$/, async (el) => {
   const m = ME;
   if (!m.perms.org_admin) { el.innerHTML = `<div class="callout bad">Only admins can open the admin console (your role: <b>${esc(m.role)}</b>).</div>`; return; }
-  const tabs = [m.perms.org_admin && ["orgs", "Organisations"], m.perms.org_admin && ["users", "Users"], m.perms.farm_admin && ["agents", "Lab agents"], m.perms.org_admin && ["audit", "Audit log"], m.perms.org_admin && ["opgaps", "Operator gaps"], m.perms.org_admin && ["vpc", "VPC workers"], m.perms.platform_admin && ["queue", "Job queue"]].filter(Boolean);
+  const tabs = [m.perms.org_admin && ["orgs", "Organisations"], m.perms.org_admin && ["users", "Users"], m.perms.farm_admin && ["agents", "Lab agents"], m.perms.org_admin && ["audit", "Audit log"], m.perms.org_admin && ["security", "Security & SSO"], m.perms.org_admin && ["opgaps", "Operator gaps"], m.perms.org_admin && ["vpc", "VPC workers"], m.perms.platform_admin && ["queue", "Job queue"]].filter(Boolean);
   let tab = tabs[0][0];
   const draw = async () => {
     el.innerHTML = `<div class="page-h"><div><h1>Admin</h1><p class="muted">${m.mode === "single" ? "Single-organisation install" : "Multi-tenant"} · signed in as ${esc(m.email)} (${esc(m.role)})</p></div></div>
@@ -2253,10 +2385,21 @@ python tools/vpc_worker.py --server ${esc(location.origin)} --secrets vpc-secret
       $$("[data-ad]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this agent token? Its boards go offline.")) return; await api(`/api/admin/agents/${b.dataset.ad}/disable`, { method: "POST" }); draw(); }));
       $("#ac").onclick = async () => { const a = await api("/api/admin/agents", { json: { name: $("#an").value, partner: $("#apn").value } }); $("#atok").innerHTML = `<div class="callout ok" style="margin-top:10px">Token for <b>${esc(a.name)}</b> (copy now, it will not be shown again):<div class="log" style="margin-top:6px">${esc(a.token)}</div></div>`; };
     }
+    if (tab === "security") await adminSecurity(box, draw);
     if (tab === "audit") {
-      const log = await api("/api/admin/audit");
-      box.innerHTML = `<div class="card"><div class="tbl-wrap"><table class="t"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>
+      const [log, orgs] = await Promise.all([api("/api/admin/audit"), m.perms.platform_admin ? api("/api/admin/orgs") : Promise.resolve([])]);
+      const today = new Date().toISOString().slice(0, 10), monthAgo = new Date(Date.now() - 30 * 86400e3).toISOString().slice(0, 10);
+      box.innerHTML = `<div class="card" style="margin-bottom:16px"><h2>Export</h2><p class="small muted">The audit log for a date range (UTC, both days included) as CSV or JSON Lines, oldest first${m.perms.platform_admin ? "; any organisation or all of them" : " for your organisation"}. Also available to scripts with an API token that has the audit:read scope.</p>
+        <div class="row"><label class="f">From<input id="xf" type="date" value="${esc(monthAgo)}"></label><label class="f">To<input id="xt" type="date" value="${esc(today)}"></label><label class="f">Format<select id="xk"><option value="csv">CSV</option><option value="jsonl">JSON Lines</option></select></label>
+        ${m.perms.platform_admin ? `<label class="f">Organisation<select id="xo"><option value="${esc(m.org_id)}">${esc(m.org.name)}</option><option value="*">All organisations</option>${orgs.filter((o) => o.id !== m.org_id).map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select></label>` : ""}
+        <a class="btn" id="xgo" href="#" style="align-self:flex-end">Download</a></div></div>
+      <div class="card"><div class="tbl-wrap"><table class="t"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>
         ${log.map((x) => `<tr><td class="muted small">${new Date(x.ts * 1000).toLocaleString()}</td><td class="small">${esc(x.email || "–")}</td><td><span class="badge">${esc(x.action)}</span></td><td class="mono small">${esc(x.target)}</td><td class="mono small">${esc(x.detail ? JSON.stringify(x.detail) : "")}</td></tr>`).join("")}</tbody></table></div></div>`;
+    }
+    if (tab === "audit") {
+      const upd = () => { const q = new URLSearchParams({ format: $("#xk").value, from: $("#xf").value, to: $("#xt").value }); if ($("#xo")) q.set("org_id", $("#xo").value); $("#xgo").href = `/api/admin/audit/export?${q}`; };
+      ["#xf", "#xt", "#xk", "#xo"].forEach((k) => { if ($(k)) $(k).onchange = upd; });
+      upd();
     }
     if (tab === "queue") {
       const q = await api("/api/admin/queue");
@@ -2278,17 +2421,81 @@ function showLogin(msg) {
   document.body.classList.add("signed-out");
   $("#main").innerHTML = `<div class="login card"><div class="brand" style="padding:0 0 12px"><span class="logo">◆</span><span><b>SAI</b> Platform<small>Sign in to continue</small></span></div>
     <form id="lf" class="stack"><label class="f">Email<input id="le" type="email" autocomplete="username" required></label>
-    <label class="f">Password<input id="lp" type="password" autocomplete="current-password" required></label>
+    <label class="f">Password<input id="lp" type="password" autocomplete="current-password"></label>
     <div id="lerr">${msg ? `<div class="callout bad">${esc(msg)}</div>` : ""}</div><button class="btn primary" type="submit">Sign in</button>
-    <p class="small muted">Accounts are created by your administrator.</p></form></div>`;
+    <button class="btn" type="button" id="lsso">Sign in with SSO</button>
+    <p class="small muted">Accounts are created by your administrator. If your organisation uses single sign-on, enter your email and choose "Sign in with SSO".</p></form></div>`;
+  const err = (m) => { $("#lerr").innerHTML = `<div class="callout bad">${esc(m)}</div>`; };
+  $("#lsso").onclick = async () => {
+    const email = $("#le").value.trim();
+    if (!email) { err("Enter your work email first."); return; }
+    try {
+      const d = await api(`/api/auth/sso/discover?email=${encodeURIComponent(email)}`, { anyPage: true });
+      if (!d.sso) { err("No single sign-on is set up for this email domain: sign in with your password."); return; }
+      location.href = `${d.start}?next=${encodeURIComponent("/" + (location.hash || "#/"))}`;
+    } catch (e) { if (!(e instanceof Stale)) err(e.message); }
+  };
   $("#lf").onsubmit = async (e) => {
     e.preventDefault();
-    try { await api("/api/auth/login", { json: { email: $("#le").value, password: $("#lp").value }, anyPage: true }); document.body.classList.remove("signed-out"); boot(); }
-    catch (err) { if (!(err instanceof Stale)) $("#lerr").innerHTML = `<div class="callout bad">${esc(err.message)}</div>`; }
+    if (!$("#lp").value) { err("Enter your password (or use Sign in with SSO)."); return; }
+    try {
+      const r = await api("/api/auth/login", { json: { email: $("#le").value, password: $("#lp").value }, anyPage: true });
+      if (r.mfa_required) return showMfaStep(r.mfa_token);
+      if (r.mfa_enrol_required) return showMfaEnrol(r.mfa_token);
+      document.body.classList.remove("signed-out"); boot();
+    } catch (ex) { if (!(ex instanceof Stale)) err(ex.message); }
   };
 }
 
+function showMfaStep(ticket) {
+  $("#main").innerHTML = `<div class="login card"><h2>Two-factor sign-in</h2>
+    <form id="mf" class="stack"><label class="f">Code from your authenticator app (or a recovery code)<input id="mc" autocomplete="one-time-code" inputmode="text" required></label>
+    <div id="merr"></div><button class="btn primary" type="submit">Verify</button><a href="#" id="mback" class="small">Back to sign-in</a></form></div>`;
+  $("#mc").focus();
+  $("#mback").onclick = (e) => { e.preventDefault(); showLogin(); };
+  $("#mf").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api("/api/auth/2fa", { json: { mfa_token: ticket, code: $("#mc").value }, anyPage: true });
+      if (r.recovery_codes_left !== undefined && r.recovery_codes_left < 3) toast(`Only ${r.recovery_codes_left} recovery code(s) left: make new ones under Security.`);
+      document.body.classList.remove("signed-out"); boot();
+    } catch (ex) { if (!(ex instanceof Stale)) $("#merr").innerHTML = `<div class="callout bad">${esc(ex.message)}</div>`; }
+  };
+}
+
+function recoveryCodesHtml(codes) {
+  return `<div class="callout ok" style="margin-top:10px"><b>Recovery codes</b> — each works once if you lose your phone. Store them now; they will not be shown again.<div class="log" style="margin-top:6px">${codes.map(esc).join("\n")}</div></div>`;
+}
+
+function totpEnrolHtml(e) {
+  return `<p class="small">Add this account to an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, …): open the <b>otpauth</b> link on your phone, turn it into a QR code with your password manager, or type the secret.</p>
+    <label class="f">Secret<input readonly class="mono" value="${esc(e.secret)}"></label>
+    <label class="f">otpauth URI<input readonly class="mono" value="${esc(e.otpauth_uri)}"></label>
+    <p class="small"><a href="${esc(e.otpauth_uri)}">Open in authenticator app</a></p>`;
+}
+
+async function showMfaEnrol(ticket) {
+  let e;
+  try { e = await api("/api/auth/2fa/enrol", { json: { mfa_token: ticket }, anyPage: true }); }
+  catch (ex) { showLogin(ex.message); return; }
+  $("#main").innerHTML = `<div class="login card"><h2>Set up two-factor sign-in</h2><p class="small muted">Your organisation requires a second factor for every sign-in.</p>
+    ${totpEnrolHtml(e)}<form id="ef" class="stack"><label class="f">Enter the 6-digit code it shows<input id="ec" autocomplete="one-time-code" inputmode="numeric" required></label>
+    <div id="eerr"></div><button class="btn primary" type="submit">Confirm and sign in</button></form><div id="ecodes"></div></div>`;
+  $("#ef").onsubmit = async (ev) => {
+    ev.preventDefault();
+    try {
+      const r = await api("/api/auth/2fa/enrol/confirm", { json: { mfa_token: ticket, code: $("#ec").value }, anyPage: true });
+      $("#ef").hidden = true;
+      $("#ecodes").innerHTML = recoveryCodesHtml(r.recovery_codes) + `<button class="btn primary" id="econt" style="margin-top:10px">I stored them — continue</button>`;
+      $("#econt").onclick = () => { document.body.classList.remove("signed-out"); boot(); };
+    } catch (ex) { if (!(ex instanceof Stale)) $("#eerr").innerHTML = `<div class="callout bad">${esc(ex.message)}</div>`; }
+  };
+}
+
+
 async function boot() {
+  const ssoErr = new URLSearchParams(location.search).get("sso_error");     // a failed single sign-on comes back here
+  if (ssoErr) { history.replaceState(null, "", location.pathname + (location.hash || "#/")); showLogin(`Single sign-on failed: ${ssoErr}`); return; }
   try { ME = await api("/api/me"); } catch { return; }
   document.body.classList.remove("signed-out");
   $$("[data-perm]").forEach((a) => (a.hidden = !a.dataset.perm.split("|").some((p) => ME.perms[p])));

@@ -9,16 +9,19 @@ SQLite-flavoured SQL (`?` placeholders, `INSERT OR REPLACE`); on PostgreSQL the 
 
 from __future__ import annotations
 
+import atexit
 import json
+import os
 import re
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 
 from . import config
 
-_lock = threading.RLock()
+_lock = threading.RLock()                  # migrations of this process run one at a time
 
 MIGRATIONS: list[str] = [
     # 1: prototype v0.1
@@ -160,6 +163,43 @@ MIGRATIONS.append("""
     CREATE INDEX audit_target_i ON audit(target, ts);
     """)
 
+# enterprise access (round 17): per-organisation security policy and single sign-on (OIDC / SAML), the SSO login
+# states (state, nonce, PKCE verifier; single use), linked IdP identities, TOTP two-factor login with hashed recovery
+# codes and short-lived second-step challenges, and scoped personal API tokens for CI
+MIGRATIONS.append("""
+    CREATE TABLE org_security (org_id TEXT PRIMARY KEY, require_2fa INTEGER DEFAULT 0, sso_required INTEGER DEFAULT 0,
+                               sso_kind TEXT, sso_enabled INTEGER DEFAULT 0, sso_config TEXT, sso_secret TEXT,
+                               updated REAL, updated_by TEXT);
+    CREATE TABLE sso_states (state_hash TEXT PRIMARY KEY, org_id TEXT, nonce TEXT, verifier TEXT, next TEXT,
+                             created REAL, expires REAL);
+    CREATE TABLE sso_identities (issuer TEXT, subject TEXT, user_id TEXT, org_id TEXT, created REAL, last_login REAL,
+                                 PRIMARY KEY (issuer, subject));
+    CREATE TABLE user_mfa (user_id TEXT PRIMARY KEY, secret TEXT, enabled INTEGER DEFAULT 0, last_step INTEGER DEFAULT 0,
+                           created REAL, enabled_at REAL);
+    CREATE TABLE mfa_recovery (user_id TEXT, code_hash TEXT, used REAL);
+    CREATE INDEX mfa_recovery_i ON mfa_recovery(user_id);
+    CREATE TABLE mfa_challenges (token_hash TEXT PRIMARY KEY, user_id TEXT, purpose TEXT, created REAL, expires REAL,
+                                 attempts INTEGER DEFAULT 0);
+    CREATE TABLE api_tokens (id TEXT PRIMARY KEY, user_id TEXT, org_id TEXT, name TEXT, token_hash TEXT UNIQUE,
+                             prefix TEXT, scopes TEXT, created REAL, expires REAL, last_used REAL, last_ip TEXT,
+                             revoked REAL);
+    CREATE INDEX api_tokens_user_i ON api_tokens(user_id);
+    """)
+
+
+# real-hardware readiness (round 17): calibration runs of the reference set on one board. Every point keeps the
+# board it ran on and its evidence (from the boards row: measured / emulated_instructions / emulated_icount); fits
+# are per target and plan objective (cycles per MAC) or front-end kind (cycles per operation), never mixing evidence.
+MIGRATIONS.append("""
+    CREATE TABLE calibration_points (job_id TEXT, run_id TEXT, board_id TEXT, target TEXT, item TEXT, scope TEXT,
+                                     key TEXT, macs INTEGER, ops INTEGER, counted INTEGER, evidence TEXT,
+                                     plan_digest TEXT, created REAL);
+    CREATE INDEX calibration_points_i ON calibration_points(target, scope, key, created);
+    CREATE TABLE calibration_fits (job_id TEXT, board_id TEXT, target TEXT, scope TEXT, key TEXT, slope REAL,
+                                   overhead REAL, samples INTEGER, evidence TEXT, residual REAL, created REAL);
+    CREATE INDEX calibration_fits_i ON calibration_fits(target, scope, key, created);
+    """)
+
 
 def postgres() -> bool:
     return bool(config.DB_URL)
@@ -248,29 +288,161 @@ except ImportError:                           # pragma: no cover
     _psycopg = None
 
 
+# ---- connections ---------------------------------------------------------------------------------------------------
+# `with db.conn() as c:` is one transaction: committed when the block ends, rolled back when it raises. Connections
+# are reused, not opened per block: PostgreSQL through a bounded pool per process (config.DB_POOL, psycopg_pool),
+# SQLite through one connection per thread (WAL: readers never wait; writers wait on SQLite's busy timeout). A
+# block opened inside another block of the same thread gets a connection of its own, as before (its own
+# transaction; never a second pool slot a busy pool could deadlock on).
+_local = threading.local()
+_pools: dict = {}
+_pools_lock = threading.Lock()
+try:                                          # optional, like psycopg: without it every block opens a connection
+    from psycopg_pool import ConnectionPool as _ConnectionPool
+except ImportError:                           # pragma: no cover
+    _ConnectionPool = None
+
+
+class _SqliteConn(sqlite3.Connection):
+    """A reusable SQLite connection: remembers the cursors of the current block so that releasing it closes them
+    (an unfinished SELECT would otherwise keep a WAL read snapshot open into the thread's next block)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._cursors = weakref.WeakSet()
+
+    def _track(self, cur):
+        self._cursors.add(cur)
+        return cur
+
+    def cursor(self, *a, **k):
+        return self._track(super().cursor(*a, **k))
+
+    def execute(self, *a, **k):
+        return self._track(super().execute(*a, **k))
+
+    def executemany(self, *a, **k):
+        return self._track(super().executemany(*a, **k))
+
+    def executescript(self, *a, **k):
+        return self._track(super().executescript(*a, **k))
+
+    def release(self):
+        for cur in list(self._cursors):
+            try:
+                cur.close()
+            except sqlite3.Error:
+                pass
+        self._cursors.clear()
+
+
+def _sqlite_open(path: str) -> _SqliteConn:
+    c = sqlite3.connect(path, timeout=30, factory=_SqliteConn, check_same_thread=True)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _held() -> set:
+    h = getattr(_local, "held", None)
+    if h is None:
+        h = _local.held = set()
+    return h
+
+
 @contextmanager
-def conn():
-    if postgres():
-        if _psycopg is None:
-            raise RuntimeError("SAI_PLATFORM_DB_URL is set but psycopg is not installed (pip install psycopg[binary])")
-        raw = _psycopg.connect(config.DB_URL, row_factory=_row_factory)
+def _sqlite_conn():
+    path, pid = str(config.DB_PATH), os.getpid()
+    held = _held()
+    cache = getattr(_local, "sqlite", None)
+    if cache is None or cache[0] != pid:      # first use in this thread (or a forked child: never share a handle)
+        cache = _local.sqlite = (pid, {})
+    nested = path in held
+    c = _sqlite_open(path) if nested else cache[1].get(path)
+    if c is None:
+        c = cache[1][path] = _sqlite_open(path)
+    if not nested:
+        held.add(path)
+    ok = False
+    try:
+        yield c
+        c.commit()
+        ok = True
+    finally:
         try:
-            yield _PG(raw)
-            raw.commit()
-        except Exception:
-            raw.rollback()
-            raise
-        finally:
-            raw.close()
-        return
-    with _lock:
-        c = sqlite3.connect(config.DB_PATH, timeout=30)
-        c.row_factory = sqlite3.Row
-        try:
-            yield c
-            c.commit()
-        finally:
+            c.release()
+            if not ok:
+                c.rollback()
+        except sqlite3.Error:                 # a broken handle is not reused
+            cache[1].pop(path, None)
+            nested = True
+        if nested:
             c.close()
+        else:
+            held.discard(path)
+
+
+def _pool():
+    """This process's pool for config.DB_URL (None: psycopg_pool not installed)."""
+    if _ConnectionPool is None:
+        return None
+    key = (os.getpid(), config.DB_URL)
+    p = _pools.get(key)
+    if p is None:
+        with _pools_lock:
+            p = _pools.get(key)
+            if p is None:
+                extra = {"check": _ConnectionPool.check_connection} if hasattr(_ConnectionPool, "check_connection") \
+                    else {}                   # a connection the server dropped is replaced, not handed out
+                p = _ConnectionPool(config.DB_URL, min_size=min(2, config.DB_POOL), max_size=config.DB_POOL,
+                                    kwargs={"row_factory": _row_factory}, timeout=30, name="sai-platform",
+                                    open=True, **extra)
+                _pools[key] = p
+    return p
+
+
+def close_pools():
+    """Close this process's PostgreSQL pools (at exit; tests that switch databases)."""
+    with _pools_lock:
+        for key in list(_pools):
+            try:
+                _pools.pop(key).close()
+            except Exception:                 # noqa: BLE001 - shutting down
+                pass
+
+
+atexit.register(close_pools)
+
+
+@contextmanager
+def _pg_conn():
+    if _psycopg is None:
+        raise RuntimeError("SAI_PLATFORM_DB_URL is set but psycopg is not installed (pip install psycopg[binary])")
+    held = _held()
+    key = ("pg", config.DB_URL)
+    pool = None if key in held else _pool()
+    raw = pool.getconn() if pool is not None else _psycopg.connect(config.DB_URL, row_factory=_row_factory)
+    if pool is not None:
+        held.add(key)
+    try:
+        yield _PG(raw)
+        raw.commit()
+    except BaseException:
+        try:
+            raw.rollback()
+        except Exception:                     # noqa: BLE001 - a broken connection: the pool discards it
+            pass
+        raise
+    finally:
+        if pool is not None:
+            held.discard(key)
+            pool.putconn(raw)
+        else:
+            raw.close()
+
+
+def conn():
+    """One transaction on a reused connection (see above): `with db.conn() as c: c.execute(...)`."""
+    return _pg_conn() if postgres() else _sqlite_conn()
 
 
 def _statements(sql: str) -> list[str]:

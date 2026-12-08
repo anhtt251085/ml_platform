@@ -11,8 +11,10 @@ Roles (every organisation has the same four; the SAI organisation's admins are t
 Legacy role names are accepted and mapped: platform_admin / org_admin -> admin, member / lab -> engineer.
 
 Org tiers (commercial edition, M6): free (pool, fit check, estimates; no package download), standard, professional.
-Passwords: scrypt. Sessions: random 32-byte tokens, only their SHA-256 is stored. OIDC plugs in by mapping an ID
-token to a user and calling `new_session` (not wired in this build).
+Passwords: scrypt. Sessions: random 32-byte tokens, only their SHA-256 is stored. Enterprise access (docs/ENTERPRISE.md):
+single sign-on per organisation (backend/sso.py) maps an ID token to a user and calls `new_session`; a TOTP second
+step (backend/mfa.py) sits between the password and the session; personal API tokens (backend/apitokens.py) are
+accepted as `Authorization: Bearer sai_pat_...` by `current`, limited to their scopes and to the user's role.
 """
 
 from __future__ import annotations
@@ -87,7 +89,8 @@ def create_org(name: str, tier: str = "free", oid: str | None = None) -> dict:
         raise ValueError(f"tier must be one of {TIERS}")
     oid = oid or "org_" + uuid.uuid4().hex[:10]
     with db.conn() as c:
-        c.execute("INSERT INTO orgs VALUES (?,?,?,?,?)", (oid, name, tier, db.now(), None))
+        c.execute("INSERT INTO orgs (id, name, tier, created, branding) VALUES (?,?,?,?,?)",
+                  (oid, name, tier, db.now(), None))
     return org(oid)
 
 
@@ -111,15 +114,21 @@ def set_tier(oid: str, tier: str):
         c.execute("UPDATE orgs SET tier=? WHERE id=?", (tier, oid))
 
 
-def create_user(org_id: str, email: str, name: str, role: str, password: str) -> dict:
+NO_PASSWORD = "!sso"        # a user provisioned by single sign-on: no password can match this hash
+
+
+def create_user(org_id: str, email: str, name: str, role: str, password: str | None) -> dict:
+    """`password=None`: an SSO-provisioned account without a usable password (signs in through its IdP only)."""
     role = norm_role(role)
-    if len(password) < 8:
+    if password is not None and len(password) < 8:
         raise ValueError("password must have at least 8 characters")
     uid = "usr_" + uuid.uuid4().hex[:10]
     try:
         with db.conn() as c:
-            c.execute("INSERT INTO users VALUES (?,?,?,?,?,?,?,0)",
-                      (uid, org_id, email.strip().lower(), name, role, hash_pw(password), db.now()))
+            c.execute("INSERT INTO users (id, org_id, email, name, role, pw_hash, created, disabled)"
+                      " VALUES (?,?,?,?,?,?,?,0)", (uid, org_id, email.strip().lower(), name, role,
+                                                    hash_pw(password) if password is not None else NO_PASSWORD,
+                                                    db.now()))
     except Exception:
         raise ValueError("a user with this email exists") from None
     return user(uid)
@@ -149,37 +158,93 @@ def _fail_key(email: str, client: str | None) -> str:
     return hashlib.sha256(f"{email}\n{client or '-'}".encode()).hexdigest()
 
 
+def throttled(key: str, max_fails: int = FAIL_MAX) -> bool:
+    """True when `key` has max_fails failures in the current window (the DB-backed throttle shared by every process)."""
+    with db.conn() as c:
+        n = c.execute("SELECT COUNT(*) FROM login_failures WHERE key=? AND ts>?",
+                      (key, time.time() - FAIL_WINDOW_S)).fetchone()[0]
+    return n >= max_fails
+
+
+def record_failure(key: str):
+    now = time.time()
+    with db.conn() as c:
+        c.execute("INSERT INTO login_failures (key, ts) VALUES (?,?)", (key, now))
+        c.execute("DELETE FROM login_failures WHERE ts<?", (now - FAIL_WINDOW_S,))
+        if c.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0] > FAIL_ROWS_MAX:
+            c.execute("DELETE FROM login_failures WHERE ts < (SELECT ts FROM login_failures ORDER BY ts DESC"
+                      " LIMIT 1 OFFSET ?)", (FAIL_ROWS_MAX // 2,))
+
+
+def clear_failures(key: str):
+    with db.conn() as c:
+        c.execute("DELETE FROM login_failures WHERE key=?", (key,))
+
+
 def verify_password(email: str, password: str, client: str | None = None) -> dict:
     """Check credentials without creating a session. Throttled: FAIL_MAX failures per (email, client address) per
     FAIL_WINDOW_S, counted in the database (shared by every API process and machine)."""
     email = email.strip().lower()
     key = _fail_key(email, client)
-    now = time.time()
-    with db.conn() as c:
-        n = c.execute("SELECT COUNT(*) FROM login_failures WHERE key=? AND ts>?", (key, now - FAIL_WINDOW_S)).fetchone()[0]
-    if n >= FAIL_MAX:
+    if throttled(key):
         raise PermissionError("too many failed sign-ins; try again in 15 minutes")
     with db.conn() as c:
         r = db.row(c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone())
     ok = check_pw(password, r["pw_hash"] if r else _DUMMY_HASH)     # always one scrypt
     if not r or r["disabled"] or not ok:
-        with db.conn() as c:
-            c.execute("INSERT INTO login_failures (key, ts) VALUES (?,?)", (key, now))
-            c.execute("DELETE FROM login_failures WHERE ts<?", (now - FAIL_WINDOW_S,))
-            if c.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0] > FAIL_ROWS_MAX:
-                c.execute("DELETE FROM login_failures WHERE ts < (SELECT ts FROM login_failures ORDER BY ts DESC"
-                          " LIMIT 1 OFFSET ?)", (FAIL_ROWS_MAX // 2,))
+        record_failure(key)
         raise PermissionError("wrong email or password")
-    with db.conn() as c:
-        c.execute("DELETE FROM login_failures WHERE key=?", (key,))
+    clear_failures(key)
     return r
 
 
-def login(email: str, password: str, client: str | None = None) -> tuple[str, dict]:
+# ---- organisation security policy ---------------------------------------------------------------------------------
+def security(org_id: str | None) -> dict:
+    """The organisation's policy: require_2fa, sso_required, and whether single sign-on is configured and enabled."""
+    r = None
+    if org_id:
+        with db.conn() as c:
+            r = db.row(c.execute("SELECT require_2fa, sso_required, sso_kind, sso_enabled FROM org_security"
+                                 " WHERE org_id=?", (org_id,)).fetchone())
+    r = r or {}
+    return {"require_2fa": bool(r.get("require_2fa")), "sso_required": bool(r.get("sso_required")),
+            "sso_kind": r.get("sso_kind"), "sso_enabled": bool(r.get("sso_enabled"))}
+
+
+def set_policy(org_id: str, by: str, require_2fa: bool | None = None, sso_required: bool | None = None) -> dict:
+    cur = security(org_id)
+    if sso_required and not cur["sso_enabled"]:
+        raise ValueError("configure and enable single sign-on before requiring it")
+    with db.conn() as c:
+        c.execute("INSERT INTO org_security (org_id, require_2fa, sso_required, updated, updated_by) VALUES (?,?,?,?,?)"
+                  " ON CONFLICT(org_id) DO UPDATE SET require_2fa=excluded.require_2fa,"
+                  " sso_required=excluded.sso_required, updated=excluded.updated, updated_by=excluded.updated_by",
+                  (org_id, int(cur["require_2fa"] if require_2fa is None else bool(require_2fa)),
+                   int(cur["sso_required"] if sso_required is None else bool(sso_required)), db.now(), by))
+    return security(org_id)
+
+
+def password_login_allowed(u: dict) -> bool:
+    """SSO required by the organisation disables password sign-in for its members; platform admins are excepted (the
+    break-glass path when an identity provider is down)."""
+    return has(u, "platform_admin") or not security(u["org_id"])["sso_required"]
+
+
+def login(email: str, password: str, client: str | None = None) -> dict:
+    """Password sign-in. Returns {"token", "user"} (a session), or, when a second factor is due, {"mfa_required":
+    True, "mfa_token"} (enrolled user) or {"mfa_enrol_required": True, "mfa_token"} (the organisation requires 2FA
+    and the user has none yet): backend/mfa.py creates the session once the second step succeeds."""
+    from . import mfa
     r = verify_password(email, password, client)
+    if not password_login_allowed(r):
+        raise PermissionError("your organisation signs in with single sign-on (SSO): use 'Sign in with SSO'")
     with db.conn() as c:
         c.execute("DELETE FROM sessions WHERE expires<?", (db.now(),))
-    return new_session(r["id"]), user(r["id"])
+    if mfa.enabled(r["id"]):
+        return {"mfa_required": True, "mfa_token": mfa.challenge(r["id"], "verify"), "user_id": r["id"]}
+    if security(r["org_id"])["require_2fa"]:
+        return {"mfa_enrol_required": True, "mfa_token": mfa.challenge(r["id"], "enrol"), "user_id": r["id"]}
+    return {"token": new_session(r["id"]), "user": user(r["id"])}
 
 
 def new_session(uid: str) -> str:
@@ -223,16 +288,35 @@ def current(request: Request, authorization: str | None = Header(None)) -> dict:
     token = _token(request, authorization)
     if not token:
         raise HTTPException(401, "sign in required")
-    with db.conn() as c:
-        s = c.execute("SELECT user_id, expires FROM sessions WHERE token_hash=?", (_th(token),)).fetchone()
-    if not s or s["expires"] < db.now():
+    if token.startswith("sai_pat_"):                 # a personal API token (CI): its scopes, never more than the role
+        from . import apitokens
+        return apitokens.authenticate(token, request)
+    with db.conn() as c:                    # session, user and organisation in one query
+        r = c.execute("SELECT s.expires, u.id, u.org_id, u.email, u.name, u.role, u.created, u.disabled,"
+                      " o.id AS o_id, o.name AS o_name, o.tier AS o_tier FROM sessions s"
+                      " LEFT JOIN users u ON u.id = s.user_id LEFT JOIN orgs o ON o.id = u.org_id"
+                      " WHERE s.token_hash=?", (_th(token),)).fetchone()
+    if not r or r["expires"] < db.now():
         raise HTTPException(401, "session expired; sign in again")
-    u = user(s["user_id"])
-    if not u or u["disabled"]:
+    if r["id"] is None or r["disabled"]:
         raise HTTPException(401, "account disabled")
-    o = org(u["org_id"]) or {}
+    u = {k: r[k] for k in ("id", "org_id", "email", "name", "role", "created", "disabled")}
+    return context(u, token, {"id": r["o_id"], "name": r["o_name"], "tier": r["o_tier"]})
+
+
+def context(u: dict, token: str, o: dict | None = None) -> dict:
+    """The request's user as every route sees it (`o`: the organisation, when the caller already has it)."""
+    o = o if o is not None else (org(u["org_id"]) or {})
     return {**u, "org": {"id": o.get("id"), "name": o.get("name"), "tier": o.get("tier")}, "token": token,
             "staff": u["org_id"] == PLATFORM_ORG}
+
+
+def session_only(u: dict = Depends(current)) -> dict:
+    """Routes that manage credentials (password, 2FA, API tokens, SSO set-up): a signed-in browser session only, never
+    an API token."""
+    if u.get("api_token"):
+        raise HTTPException(403, "API tokens cannot manage credentials or security settings; sign in")
+    return u
 
 
 def require(perm: str):
@@ -331,3 +415,35 @@ def usage(org_id: str | None, since: float = 0) -> dict:
         rows = (c.execute(q + " AND org_id=? GROUP BY kind", (since, org_id)) if org_id
                 else c.execute(q + " GROUP BY kind", (since,)))
         return {r["kind"]: {"qty": round(r["qty"], 3), "events": r["n"]} for r in rows}
+
+
+EXPORT_BATCH = 1000
+
+
+def audit_rows(org_id: str | None, since: float, until: float, batch: int = EXPORT_BATCH):
+    """Every audit row of an organisation (None: all organisations) with since <= ts < until, oldest first, read in
+    batches of `batch` rows (one short connection each, constant memory). Rows sharing a timestamp are never split
+    across batches, so none is skipped or repeated."""
+    q = ("SELECT a.ts, a.org_id, a.user_id, u.email, a.action, a.target, a.detail FROM audit a"
+         " LEFT JOIN users u ON u.id = a.user_id WHERE ")
+    cond, args = "a.ts>=? AND a.ts<?", [since, until]
+    if org_id is not None:
+        cond += " AND a.org_id=?"
+        args.append(org_id)
+    lo, strict = since, False
+    while True:
+        with db.conn() as c:
+            rows = [db.row(r) for r in c.execute(
+                q + cond + (" AND a.ts>?" if strict else "") + " ORDER BY a.ts LIMIT ?",
+                (*args, *((lo,) if strict else ()), batch))]
+            full = len(rows) == batch
+            if full:                            # the last timestamp may continue past the batch: take all of it
+                edge = rows[-1]["ts"]
+                rows = [r for r in rows if r["ts"] != edge]
+                rows += [db.row(r) for r in c.execute(q + cond + " AND a.ts=?", (*args, edge))]
+        for r in rows:
+            r["detail"] = db.uj(r["detail"])
+            yield r
+        if not full or not rows:
+            return
+        lo, strict = rows[-1]["ts"], True

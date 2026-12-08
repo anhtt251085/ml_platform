@@ -37,8 +37,11 @@ STAGES = {
     "regression": [("plans", "Pool x boards plan check"), ("hil", "Emulated HIL smoke"), ("compare", "Compare with last run")],
     "benchmark": [("build", "Build corpus graphs"), ("plan", "SAI on every board"), ("compare", "Compare with last run")],
     "devboard": [("prepare", "Prepare inputs"), ("run", "Run on the virtual board")],
+    "boardprep": [("compile", "Build the package for the board's target")],
     "automl": [("data", "Data checks and split plan"), ("search", "Search + shortlist (AutoML engine)"),
                ("profile", "SAI deployment profile")],
+    "calibration": [("prepare", "Build the reference programs"), ("run", "Run them on the board"),
+                    ("fit", "Fit cycles per MAC / per front-end op")],
 }
 KINDS = tuple(STAGES)
 STALE_RUNNING_S = 30 * 60          # no heartbeat for this long = the worker is gone
@@ -144,11 +147,12 @@ class Ctx:
 
 
 def create(kind: str, params: dict, project_id: str | None = None, org_id: str | None = None,
-           user_id: str | None = None, priority: int = 0) -> dict:
-    """Enqueue a job. A worker (in-process thread or `python -m backend.worker`) claims and runs it."""
+           user_id: str | None = None, priority: int = 0, jid: str | None = None) -> dict:
+    """Enqueue a job. A worker (in-process thread or `python -m backend.worker`) claims and runs it. `jid`: an id
+    chosen by the caller (a record that names its job is written first)."""
     if kind not in KINDS:
         raise ValueError(f"unknown job kind {kind}")
-    jid = "job_" + uuid.uuid4().hex[:10]
+    jid = jid or "job_" + uuid.uuid4().hex[:10]
     stages = [{"key": k, "title": t, "status": "pending"} for k, t in STAGES[kind]]
     with db.conn() as c:
         c.execute("INSERT INTO jobs (id, kind, project_id, status, stage, progress, stages, result, error, params,"
@@ -347,6 +351,8 @@ def work_forever(name: str, kinds: list[str] | None = None, stop: threading.Even
         try:
             if time.time() - last_reap > 60:
                 requeue_stale()
+                from . import boards                        # board runs stuck 'preparing' or 'running'
+                boards.reap_runs()
                 last_reap = time.time()
                 if time.time() - float((db.get_setting("retention_last") or {}).get("at", 0)) > 3600:
                     from . import retention
@@ -416,7 +422,8 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
         RUNNERS = {"train": "run_train", "fitcheck": "run_fitcheck", "analyze": "run_analyze", "rebuild": "run_rebuild",
                    "basetrain": "run_basetrain", "regression": "_regression", "ingest": "run_ingest",
                    "recommend": "run_recommend", "archverify": "run_archverify", "multimodel": "run_multimodel",
-                   "benchmark": "run_benchmark", "devboard": "run_devboard", "automl": "run_automl"}
+                   "benchmark": "run_benchmark", "devboard": "run_devboard", "automl": "run_automl",
+                   "calibration": "run_calibration", "boardprep": "run_boardprep"}
         getattr(pipeline, RUNNERS[kind])(ctx, params)
         if ctx.finish(status="succeeded", progress=1.0):
             ctx.log("job finished")

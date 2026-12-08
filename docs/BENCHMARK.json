@@ -6853,5 +6853,502 @@
    ],
    "classes": 4
   }
- ]
+ ],
+ "search": {
+  "generated": "2026-12-08",
+  "trials": 8,
+  "seeds": [
+   17
+  ],
+  "families": [
+   "minirocket",
+   "cnn1d"
+  ],
+  "sai": false,
+  "runs": [
+   {
+    "dataset": "GunPoint",
+    "family": "cnn1d",
+    "seed": 17,
+    "accuracy": 0.5066666666666667,
+    "primary": 0.33628318584070793,
+    "primary_metric": "macro_f1",
+    "config": {
+     "width": 46,
+     "layers": 2,
+     "dropout": 0.2603175317556659,
+     "lr": 0.00016630502698212137,
+     "weight_decay": 4.488966982258749e-07,
+     "batch": 16,
+     "kernel": 7
+    },
+    "trials": 8,
+    "prescreened": 0,
+    "seconds": 16.0,
+    "shape": [
+     1,
+     150
+    ],
+    "classes": 2,
+    "max_trials": 8
+   },
+   {
+    "dataset": "GunPoint",
+    "family": "minirocket",
+    "seed": 17,
+    "accuracy": 1.0,
+    "primary": 1.0,
+    "primary_metric": "macro_f1",
+    "config": {
+     "features": 420,
+     "keep": 0.1,
+     "arith": "int",
+     "mix": "dilation",
+     "max_dilation": 16,
+     "stride": 1,
+     "prune": "cost",
+     "max_channels": 8
+    },
+    "trials": 8,
+    "prescreened": 8,
+    "seconds": 24.1,
+    "shape": [
+     1,
+     150
+    ],
+    "classes": 2,
+    "frontend": {
+     "ram_bytes": 468,
+     "raw_bytes": 258,
+     "kind": "minirocket_stream",
+     "ring_channels": 1,
+     "fits_md6605": true,
+     "minstr": 0.303
+    },
+    "max_trials": 8
+   },
+   {
+    "dataset": "ECG200",
+    "family": "minirocket",
+    "seed": 17,
+    "accuracy": 0.93,
+    "primary": 0.9235724424063763,
+    "primary_metric": "macro_f1",
+    "config": {
+     "features": 6720,
+     "keep": 0.05,
+     "arith": "int",
+     "mix": "unit",
+     "max_dilation": 8,
+     "stride": 1,
+     "prune": "unit",
+     "max_channels": 0
+    },
+    "trials": 8,
+    "prescreened": 6,
+    "seconds": 30.1,
+    "shape": [
+     1,
+     96
+    ],
+    "classes": 2,
+    "frontend": {
+     "ram_bytes": 1222,
+     "raw_bytes": 130,
+     "kind": "minirocket_stream",
+     "ring_channels": 1,
+     "fits_md6605": true,
+     "minstr": 0.585
+    },
+    "max_trials": 8
+   },
+   {
+    "dataset": "ECG200",
+    "family": "cnn1d",
+    "seed": 17,
+    "accuracy": 0.73,
+    "primary": 0.6162280701754387,
+    "primary_metric": "macro_f1",
+    "config": {
+     "width": 46,
+     "layers": 2,
+     "dropout": 0.2603175317556659,
+     "lr": 0.00016630502698212137,
+     "weight_decay": 4.488966982258749e-07,
+     "batch": 16,
+     "kernel": 7
+    },
+    "trials": 8,
+    "prescreened": 0,
+    "seconds": 25.4,
+    "shape": [
+     1,
+     96
+    ],
+    "classes": 2,
+    "max_trials": 8
+   },
+   {
+    "dataset": "CBF",
+    "family": "minirocket",
+    "seed": 17,
+    "accuracy": 0.9988888888888889,
+    "primary": 0.9988925527854046,
+    "primary_metric": "macro_f1",
+    "config": {
+     "features": 6720,
+     "keep": 0.05,
+     "arith": "int",
+     "mix": "unit",
+     "max_dilation": 8,
+     "stride": 1,
+     "prune": "unit",
+     "max_channels": 0
+    },
+    "trials": 8,
+    "prescreened": 9,
+    "seconds": 20.5,
+    "shape": [
+     1,
+     128
+    ],
+    "classes": 3,
+    "frontend": {
+     "ram_bytes": 1222,
+     "raw_bytes": 130,
+     "kind": "minirocket_stream",
+     "ring_channels": 1,
+     "fits_md6605": true,
+     "minstr": 0.902
+    },
+    "max_trials": 8
+   },
+   {
+    "dataset": "CBF",
+    "family": "cnn1d",
+    "seed": 17,
+    "accuracy": 0.33111111111111113,
+    "primary": 0.16583194212576516,
+    "primary_metric": "macro_f1",
+    "config": {
+     "width": 187,
+     "layers": 4,
+     "dropout": 0.03398936413181319,
+     "lr": 0.002398765382925063,
+     "weight_decay": 0.00019770923781968323,
+     "batch": 64,
+     "kernel": 3
+    },
+    "trials": 8,
+    "prescreened": 0,
+    "seconds": 29.9,
+    "shape": [
+     1,
+     128
+    ],
+    "classes": 3,
+    "max_trials": 8
+   },
+   {
+    "dataset": "SyntheticControl",
+    "family": "minirocket",
+    "seed": 17,
+    "accuracy": 0.9833333333333333,
+    "primary": 0.9833243252260369,
+    "primary_metric": "macro_f1",
+    "config": {
+     "features": 3360,
+     "keep": 0.05,
+     "arith": "float",
+     "mix": "unit",
+     "max_dilation": 8,
+     "prune": "feature"
+    },
+    "trials": 8,
+    "prescreened": 2,
+    "seconds": 152.5,
+    "shape": [
+     1,
+     60
+    ],
+    "classes": 6,
+    "frontend": {
+     "ram_bytes": 1800,
+     "raw_bytes": 240,
+     "kind": "minirocket",
+     "ring_channels": 1,
+     "fits_md6605": true,
+     "minstr": 0.089
+    },
+    "max_trials": 8
+   },
+   {
+    "dataset": "SyntheticControl",
+    "family": "cnn1d",
+    "seed": 17,
+    "accuracy": 0.99,
+    "primary": 0.9899996666333299,
+    "primary_metric": "macro_f1",
+    "config": {
+     "width": 187,
+     "layers": 4,
+     "dropout": 0.03398936413181319,
+     "lr": 0.002398765382925063,
+     "weight_decay": 0.00019770923781968323,
+     "batch": 64,
+     "kernel": 3
+    },
+    "trials": 8,
+    "prescreened": 0,
+    "seconds": 141.9,
+    "shape": [
+     1,
+     60
+    ],
+    "classes": 6,
+    "max_trials": 8
+   },
+   {
+    "dataset": "BasicMotions",
+    "family": "cnn1d",
+    "seed": 17,
+    "accuracy": 0.975,
+    "primary": 0.9749373433583961,
+    "primary_metric": "macro_f1",
+    "config": {
+     "width": 187,
+     "layers": 4,
+     "dropout": 0.03398936413181319,
+     "lr": 0.002398765382925063,
+     "weight_decay": 0.00019770923781968323,
+     "batch": 64,
+     "kernel": 3
+    },
+    "trials": 8,
+    "prescreened": 0,
+    "seconds": 16.7,
+    "shape": [
+     6,
+     100
+    ],
+    "classes": 4,
+    "max_trials": 8
+   },
+   {
+    "dataset": "BasicMotions",
+    "family": "minirocket",
+    "seed": 17,
+    "accuracy": 1.0,
+    "primary": 1.0,
+    "primary_metric": "macro_f1",
+    "config": {
+     "features": 420,
+     "keep": 1.0,
+     "arith": "int",
+     "mix": "unit",
+     "max_dilation": 2,
+     "stride": 1,
+     "max_channels": 2
+    },
+    "trials": 8,
+    "prescreened": 11,
+    "seconds": 19.7,
+    "shape": [
+     6,
+     100
+    ],
+    "classes": 4,
+    "frontend": {
+     "ram_bytes": 1412,
+     "raw_bytes": 68,
+     "kind": "minirocket_stream",
+     "ring_channels": 2,
+     "fits_md6605": true,
+     "minstr": 2.943
+    },
+    "max_trials": 8
+   },
+   {
+    "dataset": "ERing",
+    "family": "cnn1d",
+    "seed": 17,
+    "accuracy": 0.9333333333333333,
+    "primary": 0.9322518796615104,
+    "primary_metric": "macro_f1",
+    "config": {
+     "width": 187,
+     "layers": 4,
+     "dropout": 0.03398936413181319,
+     "lr": 0.002398765382925063,
+     "weight_decay": 0.00019770923781968323,
+     "batch": 64,
+     "kernel": 3
+    },
+    "trials": 8,
+    "prescreened": 0,
+    "seconds": 11.7,
+    "shape": [
+     4,
+     65
+    ],
+    "classes": 6,
+    "max_trials": 8
+   },
+   {
+    "dataset": "ERing",
+    "family": "minirocket",
+    "seed": 17,
+    "accuracy": 0.9777777777777777,
+    "primary": 0.9778520068389587,
+    "primary_metric": "macro_f1",
+    "config": {
+     "features": 3360,
+     "keep": 0.05,
+     "arith": "int",
+     "mix": "unit",
+     "max_dilation": 0,
+     "stride": 2,
+     "prune": "feature",
+     "max_channels": 4
+    },
+    "trials": 8,
+    "prescreened": 7,
+    "seconds": 19.5,
+    "shape": [
+     4,
+     65
+    ],
+    "classes": 6,
+    "frontend": {
+     "ram_bytes": 1108,
+     "raw_bytes": 520,
+     "kind": "minirocket_stream",
+     "ring_channels": 4,
+     "fits_md6605": true,
+     "minstr": 0.96
+    },
+    "max_trials": 8
+   },
+   {
+    "dataset": "RacketSports",
+    "family": "cnn1d",
+    "seed": 17,
+    "accuracy": 0.8421052631578947,
+    "primary": 0.8415099882491187,
+    "primary_metric": "macro_f1",
+    "config": {
+     "width": 187,
+     "layers": 4,
+     "dropout": 0.03398936413181319,
+     "lr": 0.002398765382925063,
+     "weight_decay": 0.00019770923781968323,
+     "batch": 64,
+     "kernel": 3
+    },
+    "trials": 8,
+    "prescreened": 0,
+    "seconds": 57.6,
+    "shape": [
+     6,
+     30
+    ],
+    "classes": 4,
+    "max_trials": 8
+   },
+   {
+    "dataset": "RacketSports",
+    "family": "minirocket",
+    "seed": 17,
+    "accuracy": 0.8421052631578947,
+    "primary": 0.8509879316943136,
+    "primary_metric": "macro_f1",
+    "config": {
+     "features": 3360,
+     "keep": 0.05,
+     "arith": "float",
+     "mix": "unit",
+     "max_dilation": 8,
+     "prune": "feature"
+    },
+    "trials": 8,
+    "prescreened": 5,
+    "seconds": 66.3,
+    "shape": [
+     6,
+     30
+    ],
+    "classes": 4,
+    "frontend": {
+     "ram_bytes": 1920,
+     "raw_bytes": 720,
+     "kind": "minirocket",
+     "ring_channels": 6,
+     "fits_md6605": true,
+     "minstr": 0.033
+    },
+    "max_trials": 8
+   },
+   {
+    "dataset": "NATOPS",
+    "family": "cnn1d",
+    "seed": 17,
+    "accuracy": 0.9277777777777778,
+    "primary": 0.9271732569391881,
+    "primary_metric": "macro_f1",
+    "config": {
+     "width": 187,
+     "layers": 4,
+     "dropout": 0.03398936413181319,
+     "lr": 0.002398765382925063,
+     "weight_decay": 0.00019770923781968323,
+     "batch": 64,
+     "kernel": 3
+    },
+    "trials": 8,
+    "prescreened": 0,
+    "seconds": 84.1,
+    "shape": [
+     24,
+     51
+    ],
+    "classes": 6,
+    "max_trials": 8
+   },
+   {
+    "dataset": "NATOPS",
+    "family": "minirocket",
+    "seed": 17,
+    "accuracy": 0.8722222222222222,
+    "primary": 0.8705999876579912,
+    "primary_metric": "macro_f1",
+    "config": {
+     "features": 6720,
+     "keep": 0.05,
+     "arith": "int",
+     "mix": "unit",
+     "max_dilation": 2,
+     "stride": 1,
+     "prune": "unit",
+     "max_channels": 0
+    },
+    "trials": 8,
+    "prescreened": 12,
+    "seconds": 102.8,
+    "shape": [
+     24,
+     51
+    ],
+    "classes": 6,
+    "frontend": {
+     "ram_bytes": 1908,
+     "raw_bytes": 816,
+     "kind": "minirocket_stream",
+     "ring_channels": 24,
+     "fits_md6605": true,
+     "minstr": 0.987
+    },
+    "max_trials": 8
+   }
+  ]
+ }
 }

@@ -171,7 +171,7 @@ def test_api_end_to_end_with_board_run():
         run = c.post("/api/boards/runs", json={"job_id": jid}).json()
         for _ in range(60):
             rr = next(x for x in c.get("/api/boards/runs").json() if x["id"] == run["id"])
-            if rr["status"] not in ("queued", "running"):
+            if rr["status"] not in ("preparing", "queued", "running"):
                 break
             time.sleep(1)
         assert rr["status"] == "succeeded" and rr["result"]["outputs_match"] is True

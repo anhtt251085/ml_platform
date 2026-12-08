@@ -91,7 +91,8 @@ class _MRStream(ctypes.Structure):
                 ("max_reach", ctypes.c_int), ("stride", ctypes.c_int), ("units", ctypes.c_void_p), ("thresholds", ctypes.c_void_p),
                 ("qa", ctypes.c_void_p), ("qb", ctypes.c_void_p), ("chans", ctypes.c_void_p),
                 ("feat_a", ctypes.c_void_p), ("feat_b", ctypes.c_void_p), ("ring", ctypes.c_void_p),
-                ("counts", ctypes.c_void_p), ("k", ctypes.c_int), ("sorted", ctypes.c_int)]
+                ("counts", ctypes.c_void_p), ("k", ctypes.c_int), ("sorted", ctypes.c_int),
+                ("ring_channels", ctypes.c_int), ("ring_src", ctypes.c_void_p)]
 
 
 class _Stream(ctypes.Structure):
@@ -104,10 +105,10 @@ class _Stream(ctypes.Structure):
 
 
 WORK = 2 * 1024 + 64
-# streaming MiniRocket state besides the ring and the counts: sai_minirocket_stream_t (17 words on a 32-bit MCU:
-# 6 ints, 9 pointers, k, sorted = 68 bytes, checked against sizeof by the tests) and the int8 output quantiser of
-# the generated example (measured in its .bss)
-MR_STREAM_STATE_BYTES = 68 + 8
+# streaming MiniRocket state besides the ring and the counts: sai_minirocket_stream_t (19 words on a 32-bit MCU:
+# 6 ints, 9 pointers, k, sorted, ring_channels, ring_src = 76 bytes, checked against sizeof by the tests) and the
+# int8 output quantiser of the generated example (measured in its .bss)
+MR_STREAM_STATE_BYTES = 76 + 8
 KERNEL_TYPES = ("rocket", "minirocket")
 
 
@@ -161,6 +162,18 @@ def is_stream_minirocket(fe: dict) -> bool:
 def stride(fe: dict) -> int:
     """Integer MiniRocket counts every stride-th kernel output position (1, 2 or 4)."""
     return int((fe.get("params") or {}).get("stride", 1))
+
+
+def ring_channels(fe: dict) -> list:
+    """The input channels a streaming MiniRocket keeps in its ring (the ones its units read, sorted): on
+    many-channel data the ring holds these rows only (channel remap, round 17)."""
+    return sorted({int(c) for u in fe["params"]["units"] for c in u["channels"]})
+
+
+def ring_chans(fe: dict) -> list:
+    """The units' channel table as ring rows (what the streaming C front end reads with a channel remap)."""
+    row = {c: r for r, c in enumerate(ring_channels(fe))}
+    return [row[c] for c in minirocket_tables(fe)[2]]
 
 
 def ring_len(fe: dict) -> int:
@@ -289,6 +302,10 @@ def lib():
             L.sai_minirocket_stream_init.argtypes = [ctypes.POINTER(_MRStream), ctypes.c_int, ctypes.c_int,
                                                      ctypes.c_int, ctypes.c_int, ctypes.POINTER(_MiniUnit), i32, u8, i32, i32, fp,
                                                      fp, i16, ctypes.c_int, ctypes.POINTER(ctypes.c_uint16)]
+            L.sai_minirocket_stream_init_remap.argtypes = [ctypes.POINTER(_MRStream), ctypes.c_int, ctypes.c_int,
+                                                           ctypes.c_int, ctypes.c_int, ctypes.POINTER(_MiniUnit), i32,
+                                                           u8, i32, i32, fp, fp, i16, ctypes.c_int,
+                                                           ctypes.POINTER(ctypes.c_uint16), u8, ctypes.c_int]
             L.sai_minirocket_stream_push.argtypes = [ctypes.POINTER(_MRStream), i16, fp, i8, q8]
             _lib = L
     return _lib
@@ -335,7 +352,7 @@ _CODE: dict = {}
 
 # the C API each kind of front end calls (backend/firmware.py's generated example)
 KIND_FUNCTIONS = {
-    "minirocket_stream": ("sai_minirocket_stream_init", "sai_minirocket_stream_push"),
+    "minirocket_stream": ("sai_minirocket_stream_init_remap", "sai_minirocket_stream_push"),
     "minirocket_int": ("sai_minirocket_q15",),
     "minirocket": ("sai_minirocket",), "minirocket_i16": ("sai_minirocket_i16",),
     "rocket": ("sai_rocket",), "rocket_i16": ("sai_rocket_i16",),
@@ -413,8 +430,9 @@ def resources(fe: dict, channels: int) -> dict:
         from .automl_bridge import engine
         engine()
         from sai_automl.adapters.rocket import minirocket_fit, prune_minirocket
-        p_ = minirocket_fit(np.zeros((1, C, T)), int(fe.get("n_features") or 840), int(fe.get("seed", 0)),
-                            fe.get("arith") or "float", "unit", int(fe.get("max_dilation") or 0),
+        mc = int(fe.get("max_channels") or 0)            # the units read at most mc channels (round 17)
+        p_ = minirocket_fit(np.zeros((1, min(C, mc) if mc > 0 else C, T)), int(fe.get("n_features") or 840),
+                            int(fe.get("seed", 0)), fe.get("arith") or "float", "unit", int(fe.get("max_dilation") or 0),
                             int(fe.get("stride") or 1) if (fe.get("arith") == "int") else 1)
         kf = float(fe.get("keep_fraction") or 1.0)
         if kf < 1:                            # a pruned front end keeps features spread over the units
@@ -429,7 +447,7 @@ def resources(fe: dict, channels: int) -> dict:
     raw = (2 if i16 else 4) * C * held
     work = 4 * work_floats(fe)
     if fe.get("params") and is_stream_minirocket(fe):    # ring of the receptive field + one count per feature
-        raw = 2 * C * ring_len(fe)
+        raw = 2 * len(ring_channels(fe)) * ring_len(fe)      # only the channels the units read (channel remap)
         work = 2 * n_feat + MR_STREAM_STATE_BYTES
     table = 8 * C if (i16 or (fe.get("norm") and fe["type"] in KERNEL_TYPES)) else 0      # per-channel affine
     ops = 0
@@ -451,7 +469,8 @@ def resources(fe: dict, channels: int) -> dict:
             from .automl_bridge import engine
             engine()
             from sai_automl.adapters.rocket import stream_cost
-            ops = stream_cost(fe["params"], T, C)
+            ops = stream_cost(fe["params"], T, len(ring_channels(fe)))
+            table += len(ring_channels(fe))     # the ring's channel remap (sai_frontend_ring_src)
         else:
             ops = sum(r[3] * T + max(0, T + 2 * r[1] - 8 * r[0]) * (11 + r[6]) for r in rows)
     elif fe["type"] == "band_energy":
@@ -614,9 +633,10 @@ def _apply_kernels(L, fe: dict, raw: np.ndarray, a: np.ndarray, b: np.ndarray, q
     return out
 
 
-def stream_minirocket(fe: dict, raw: np.ndarray) -> np.ndarray:
+def stream_minirocket(fe: dict, raw: np.ndarray, remap: bool | None = None) -> np.ndarray:
     """The firmware's streaming integer MiniRocket, sample by sample (sai_minirocket_stream_push): to check it
-    against the batch front end the head is trained on."""
+    against the batch front end the head is trained on. remap: keep only the channels the units read in the ring
+    (default: when that is fewer than all, as the generated firmware does); False: every channel."""
     L = lib()
     raw = raw.reshape(raw.shape[0], raw.shape[1], -1)
     n, C, t = raw.shape
@@ -628,14 +648,22 @@ def stream_minirocket(fe: dict, raw: np.ndarray) -> np.ndarray:
     fa = feature_affine(fe)
     nf = sum(r[6] for r in rows)
     rl = ring_len(fe)
-    ring = np.zeros(C * rl, np.int16)
+    src = ring_channels(fe)                   # the ring keeps only the channels the units read (channel remap)
+    if remap is None:
+        remap = len(src) < C
+    if remap:
+        ct = (ctypes.c_uint8 * len(chs))(*ring_chans(fe))
+        rsrc = (ctypes.c_uint8 * len(src))(*src)
+    rows_ring = len(src) if remap else C
+    ring = np.zeros(rows_ring * rl, np.int16)
     counts = np.zeros(nf, np.uint16)
     i32p = lambda v: v.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))  # noqa: E731
     st = _MRStream()
-    if L.sai_minirocket_stream_init(ctypes.byref(st), C, t, stride(fe), len(rows), units, i32p(th), ct, i32p(qa), i32p(qb),
-                                    *((_p(fa[0]), _p(fa[1])) if fa else (None, None)),
-                                    ring.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), rl,
-                                    counts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))):
+    if L.sai_minirocket_stream_init_remap(ctypes.byref(st), C, t, stride(fe), len(rows), units, i32p(th), ct, i32p(qa),
+                                          i32p(qb), *((_p(fa[0]), _p(fa[1])) if fa else (None, None)),
+                                          ring.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), rl,
+                                          counts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                                          rsrc if remap else None, rows_ring):
         raise ValueError("minirocket stream: bad arguments")
     xs = quantize_input(fe, raw)
     out = np.zeros((n, 1, 1, nf), np.float32)
@@ -704,7 +732,14 @@ def config_header(fe: dict) -> str:
         if is_int_minirocket(fe):
             qa, qb = q15_affine(fe, C)
             if is_stream_minirocket(fe):
-                lines += [f"#define SAI_FRONTEND_RING_LEN {ring_len(fe)} /* streaming: samples per channel kept */"]
+                src = ring_channels(fe)
+                lines += [f"#define SAI_FRONTEND_RING_LEN {ring_len(fe)} /* streaming: samples per channel kept */",
+                          f"#define SAI_FRONTEND_RING_CHANNELS {len(src)} /* streaming: channels the units read */",
+                          "/* channel remap: ring row r keeps input channel sai_frontend_ring_src[r]; the units' "
+                          "channels as ring rows */",
+                          "static const uint8_t sai_frontend_ring_src[] = {" + ", ".join(map(str, src)) + "};",
+                          "static const uint8_t sai_frontend_ring_chans[] = {"
+                          + ", ".join(map(str, ring_chans(fe))) + "};"]
             lines += [f"#define SAI_FRONTEND_STRIDE {stride(fe)} /* every stride-th kernel output position */"]
             lines += ["#define SAI_FRONTEND_MINIROCKET_INT 1 /* integer kernels: int32 thresholds, Q15 inputs */",
                       "static const int32_t sai_frontend_qa[] = {" + ", ".join(map(str, qa.tolist())) + "};",

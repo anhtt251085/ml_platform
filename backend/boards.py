@@ -11,6 +11,7 @@ expected ones and, for real (non-simulated) runs, adds a calibration point (MACs
 from __future__ import annotations
 
 import json
+import os
 import random
 import threading
 import time
@@ -61,9 +62,12 @@ def heartbeat(agent_id: str, health: dict | None = None):
             c.execute("UPDATE boards SET health=? WHERE id=? AND agent_id=?", (db.j(h), bid, agent_id))
 
 
+OPEN = ("preparing", "queued", "running")
+
+
 def open_runs(job_id: str | None = None, board_id: str | None = None) -> list[dict]:
-    """Queued or running board runs of a project and/or on a board."""
-    where, args = ["status IN ('queued', 'running')"], []
+    """Preparing, queued or running board runs of a project and/or on a board."""
+    where, args = ["status IN ('preparing', 'queued', 'running')"], []
     if job_id:
         where.append("job_id=?"); args.append(job_id)
     if board_id:
@@ -88,10 +92,16 @@ def reset_board(board_id: str, force: bool = False):
 
 
 RUN_LEASE_S = 30 * 60
+# a 'preparing' run waits for its build job (pipeline.run_boardprep): it fails when that job failed or was
+# cancelled, when the job never appeared (the API died between writing the run and the job), or after
+# PREP_TIMEOUT_S in any case (a job queue without workers for that long, a worker lost twice)
+PREP_ORPHAN_S = 120
+PREP_TIMEOUT_S = float(os.environ.get("SAI_PLATFORM_BOARD_PREP_TIMEOUT_S", 3 * 3600))
 
 
 def reap_runs():
-    """Runs claimed longer than the lease (agent died, board hung) fail and free their board."""
+    """Runs claimed longer than the lease (agent died, board hung) fail and free their board; 'preparing' runs
+    whose build is lost fail with the reason (see PREP_TIMEOUT_S)."""
     cutoff = db.now() - RUN_LEASE_S
     with db.conn() as c:
         stale = [db.row(r) for r in c.execute("SELECT id, board_id FROM hil_runs WHERE status='running' AND updated<?",
@@ -100,6 +110,53 @@ def reap_runs():
             c.execute("UPDATE hil_runs SET status='failed', result=?, updated=? WHERE id=?",
                       (db.j({"ok": False, "error": f"no result within {RUN_LEASE_S // 60} min (agent lost?)"}), db.now(), r["id"]))
             c.execute("UPDATE boards SET status='idle' WHERE id=? AND status='busy'", (r["board_id"],))
+    _reap_preparing()
+
+
+def _reap_preparing():
+    now = db.now()
+    with db.conn() as c:
+        runs = [db.row(r) for r in c.execute("SELECT id, created, request FROM hil_runs WHERE status='preparing'")]
+        if not runs:
+            return
+        for r in runs:
+            jid = db.uj(r["request"], {}).get("prep_job")
+            j = db.row(c.execute("SELECT status, error FROM jobs WHERE id=?", (jid,)).fetchone()) if jid else None
+            if j is None:
+                why = "its build job was never queued" if now - r["created"] > PREP_ORPHAN_S else None
+            elif j["status"] in ("failed", "cancelled"):
+                why = f"its build job {jid} {j['status']}: {j['error'] or ''}".rstrip(": ")
+            elif j["status"] == "succeeded":       # the job queues the run before it finishes: re-read below
+                why = "its build job finished without queueing the run"
+            else:
+                why = None
+            if why is None and now - r["created"] > PREP_TIMEOUT_S:
+                why = f"not built within {PREP_TIMEOUT_S / 3600:g} h (no worker took the build job?)"
+                if jid:                            # the build is no longer wanted
+                    c.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (jid,))
+                    c.execute("UPDATE jobs SET status='cancelled', error='board run timed out while preparing'"
+                              " WHERE id=? AND status='queued'", (jid,))
+            if why:                                # conditional: a run queued meanwhile is left alone
+                c.execute("UPDATE hil_runs SET status='failed', result=?, updated=? WHERE id=? AND status='preparing'",
+                          (db.j({"ok": False, "error": why[:1000]}), now, r["id"]))
+
+
+def new_run_id() -> str:
+    return "hil_" + uuid.uuid4().hex[:10]
+
+
+def mark_queued(rid: str, request: dict) -> bool:
+    """A 'preparing' run's build is ready: the run (with the build in its request) is handed to agents from now on.
+    False when it left 'preparing' meanwhile (reaped, failed)."""
+    with db.conn() as c:
+        return c.execute("UPDATE hil_runs SET status='queued', request=?, updated=? WHERE id=? AND status='preparing'",
+                         (db.j(request), db.now(), rid)).rowcount == 1
+
+
+def fail_preparing(rid: str, error: str) -> bool:
+    with db.conn() as c:
+        return c.execute("UPDATE hil_runs SET status='failed', result=?, updated=? WHERE id=? AND status='preparing'",
+                         (db.j({"ok": False, "error": str(error)[:2000]}), db.now(), rid)).rowcount == 1
 
 
 QUARANTINE_AFTER = 3
@@ -121,12 +178,17 @@ def list_boards() -> list[dict]:
     return rows
 
 
-def request_run(job_id: str, target: str, board_id: str | None, request: dict, org_id: str | None = None) -> dict:
-    rid = "hil_" + uuid.uuid4().hex[:10]
+def request_run(job_id: str, target: str, board_id: str | None, request: dict, org_id: str | None = None,
+                status: str = "queued", rid: str | None = None) -> dict:
+    """A new run: 'queued' (agents may claim it at once) or 'preparing' (its build is still being made; only
+    mark_queued hands it to agents)."""
+    if status not in ("queued", "preparing"):
+        raise ValueError(f"a new run is queued or preparing, not {status}")
+    rid = rid or new_run_id()
     with db.conn() as c:
         c.execute("INSERT INTO hil_runs (id, job_id, board_id, target, status, created, updated, request, result, org_id)"
                   " VALUES (?,?,?,?,?,?,?,?,?,?)",
-                  (rid, job_id, board_id, target, "queued", db.now(), db.now(), db.j(request), None, org_id))
+                  (rid, job_id, board_id, target, status, db.now(), db.now(), db.j(request), None, org_id))
     return get_run(rid)
 
 
@@ -161,7 +223,35 @@ def board_kind(b: dict | None) -> str | None:
 
 # request fields only the server needs: the expected outputs (an agent must not see the answer it is checked
 # against) and server paths
-SERVER_ONLY = ("expected_outputs", "build_dir", "model_path", "forecaster_dir")
+SERVER_ONLY = ("expected_outputs", "build_dir", "model_path", "forecaster_dir", "vectors_dir", "prep_job")
+
+
+def run_files_dir(run: dict) -> Path:
+    """Where a run's vectors and example firmware live: the job's directory, or (calibration runs, several programs
+    per job) the run's own `vectors_dir` inside the job's directory."""
+    jd = config.DATA_DIR / "jobs" / run["job_id"]
+    vd = (run.get("request") or {}).get("vectors_dir")
+    if vd:
+        p = Path(vd).resolve()
+        if p == jd.resolve() or jd.resolve() in p.parents:
+            return p
+        raise ValueError("vectors_dir outside the job directory")
+    return jd
+
+
+def evidence_of(kind: str | None, target: str, result: dict) -> str | None:
+    """The evidence label of a run's counts, from the board kind of the `boards` row (never the agent's flags):
+    measured (physical board at the reference clock), measured_off_clock (physical, another clock: never
+    calibrates), emulated_instructions (QEMU counting retired instructions), emulated_icount (QEMU's instruction
+    clock in a timer), None (simulated or unknown board: no evidence at all)."""
+    cfg = result.get("config") or {}
+    if kind == "physical":
+        ref = sai_engine.TARGETS.get(target, {}).get("clock_hz")
+        clock = cfg.get("clock")
+        return "measured" if clock is None or str(clock) == str(ref) else "measured_off_clock"
+    if kind == "emulated":
+        return "emulated_instructions" if cfg.get("counts") == "instructions" else "emulated_icount"
+    return None
 
 
 def agent_view(run: dict | None) -> dict | None:
@@ -179,7 +269,8 @@ def _agent_partner(c, agent_id: str) -> str | None:
 
 
 def claim(agent_id: str) -> dict | None:
-    """Give the agent the oldest queued run for an idle board it owns whose kind the run's plan allows.
+    """Give the agent the oldest queued run for an idle board it owns whose kind the run's plan allows. A
+    'preparing' run (its build for the target is still being compiled) is never handed out.
 
     Boards are platform-wide (no org owner), so any org's run may go to the platform's own lab; a partner-hosted
     agent (agents.partner set) only gets runs that explicitly target one of its boards (board_id set), never an
@@ -418,11 +509,12 @@ class EmulatedAgent(threading.Thread):
             self.stop.wait(1.0)
 
     def execute(self, run):
-        from . import hil
+        from . import blobstore, hil
         req = run["request"]
+        blobstore.ensure_job(run["job_id"], finished=True)     # a build compiled by a worker on another machine
         port = next(b["port"] for b in self.BOARDS if b["id"] == run["board_id"])
-        jobdir = config.DATA_DIR / "jobs" / run["job_id"]
-        fwdir = jobdir / "hil" / run["id"]
+        jobdir = run_files_dir(run)
+        fwdir = config.DATA_DIR / "jobs" / run["job_id"] / "hil" / run["id"]
         if req.get("forecaster"):                # an exported on-device forecaster (no SAI model)
             try:
                 fw = hil.build_forecaster(Path(req["forecaster_dir"]), port, fwdir)
@@ -503,10 +595,11 @@ class SimulatedAgent(threading.Thread):
             self.stop.wait(1.0)
 
     def execute(self, run):
-        from . import exact_eval
+        from . import blobstore, exact_eval
         req = run["request"]
+        blobstore.ensure_job(run["job_id"], finished=True)
         time.sleep(random.uniform(1.5, 3.0))             # flash + run time
-        jobdir = config.DATA_DIR / "jobs" / run["job_id"]
+        jobdir = run_files_dir(run)
         vec = np.load(jobdir / "hil_vectors.npz")
         outs = exact_eval.run_exact(Path(req["model_path"]), jobdir / "exact", vec["x"])
         est = req.get("estimated_cycles") or 0

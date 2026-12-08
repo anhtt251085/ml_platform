@@ -99,7 +99,9 @@ def test_rebuild_and_board_runs_one_at_a_time(client):
                   " VALUES (?,?,?,?,?,?,?,?,?,?)", ("hil_open1", jid, None, "md6605", "queued", db.now(), db.now(),
                                                    "{}", None, org))
     r = client.post("/api/boards/runs", json={"job_id": jid})
-    assert r.status_code == 409 and "hil_open1" in r.text
+    with db.conn() as c:
+        st = c.execute("SELECT status, board_id, result FROM hil_runs WHERE id=?", ("hil_open1",)).fetchone()
+    assert r.status_code == 409 and "hil_open1" in r.text, (r.status_code, r.text, st and tuple(st))
 
 
 def test_board_reset_does_not_kill_a_live_run_without_force(client):

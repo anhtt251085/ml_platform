@@ -672,6 +672,12 @@ def run_automl(ctx: Ctx, p: dict):
     automl_bridge.run_job(ctx, p)
 
 
+def run_calibration(ctx: Ctx, p: dict):
+    """Calibration run: the reference programs on one board, fits per target (backend/calibrate.py)."""
+    from . import calibrate
+    calibrate.run(ctx, p)
+
+
 def run_devboard(ctx: Ctx, p: dict):
     """Virtual dev board session: the project's package on an emulated board with the user's own inputs."""
     from . import devboard
@@ -679,8 +685,17 @@ def run_devboard(ctx: Ctx, p: dict):
 
 
 # ------------------------------------------------------------------------------------------------------------------
+BOARDPREP_PRIORITY = 5        # a board-run build waits behind no training job (claim orders by priority first)
+
+
 def start_board_run(job_id: str, target: str | None, board_id: str | None, org_id: str | None = None,
                     allowed_kinds: list[str] | None = None, frontend: bool = True) -> dict:
+    """Request a board run of a finished training job. Returns at once: a board of the project's own target (or a
+    target whose build is already cached) gets a 'queued' run; any other target gets a 'preparing' run and a
+    `boardprep` job on the job queue that compiles the model for that target (up to minutes) and then queues the
+    run, or fails it with the compiler's error (see run_boardprep and boards.reap_runs)."""
+    import uuid
+    from . import devboard
     job = get(job_id)
     if not job or job["status"] != "succeeded" or job["kind"] != "train":
         raise ValueError("board runs need a finished training job")
@@ -707,27 +722,73 @@ def start_board_run(job_id: str, target: str | None, board_id: str | None, org_i
         vec = np.load(fe_vec)
     macs = next(v["summary"]["macs"] for v in res["variants"] if v["size"] == sel["size"])
     jobdir = config.DATA_DIR / "jobs" / job_id
-    # TODO(board-run compile): the compile for another target below runs inside the API request. Moving it into a
-    # job needs a new run state ('preparing') that claim/open_runs/the UI and the agent protocol understand; the
-    # current contract (POST returns a run an agent can claim at once) is kept for now.
-    if target == sel["target"]:
-        build_dir = jobdir / "build"
-    else:   # the board runs the same model compiled for its own target (SAI is bit-exact across targets)
-        from . import devboard
-        build_dir = devboard.hil_build_for(jobdir, target, cand.get("objective") if cand.get("objective")
-                                           in sai_engine.OBJECTIVES else "fast",
-                                           cand.get("plan_name"), cand.get("candidate_id"))
-    man = _read_json(build_dir / "manifest.json") or {}
-    plan_digest = man.get("plan_digest") or cand.get("plan_digest")    # the program the board will run
     req = {"model_path": res["selected_model_path"], "objective": cand.get("objective"), "macs": macs,
            "schedule": cand.get("schedule"), "estimated_cycles": cand["latency"]["cycles"],
            "estimated_ms": cand["latency"]["ms"], "estimate_evidence": cand["latency"]["evidence"],
            "stack_bound": cand.get("stack"), "expected_outputs": vec["expected"].tolist(),
-           "plan_digest": plan_digest, "plan_name": cand.get("plan_name"), "build_dir": str(build_dir),
+           "plan_digest": cand.get("plan_digest"), "plan_name": cand.get("plan_name"), "build_dir": None,
            "allowed_kinds": allowed_kinds, "frontend": with_fe,
            "frontend_estimate": (res.get("frontend_resources") or {}) if with_fe else None,
            "package": f"/api/jobs/{job_id}/download/package.zip"}
-    return boards_mod.request_run(job_id, target, board_id, req, org_id)
+    if target == sel["target"]:
+        build_dir = jobdir / "build"
+    else:   # the board runs the same model compiled for its own target (SAI is bit-exact across targets)
+        build = {"job_id": job_id, "target": target,
+                 "objective": cand.get("objective") if cand.get("objective") in sai_engine.OBJECTIVES else "fast",
+                 "plan_name": cand.get("plan_name"), "candidate_id": cand.get("candidate_id")}
+        build_dir = devboard.hil_build_path(jobdir, target, build["objective"], build["plan_name"],
+                                            build["candidate_id"])
+        if not (build_dir / "manifest.json").exists():      # not built yet: compile off the request path
+            rid, prep = boards_mod.new_run_id(), "job_" + uuid.uuid4().hex[:10]
+            # the run first (it names its build job), then the job: a crash in between leaves a 'preparing' run
+            # without a job, which reap_runs fails after PREP_ORPHAN_S
+            run = boards_mod.request_run(job_id, target, board_id, {**req, "prep_job": prep}, org_id,
+                                         status="preparing", rid=rid)
+            try:
+                create("boardprep", {**build, "run_id": rid}, project_id=job.get("project_id"), org_id=org_id,
+                       user_id=job.get("user_id"), priority=BOARDPREP_PRIORITY, jid=prep)
+            except Exception as e:
+                boards_mod.fail_preparing(rid, f"could not queue the build for {target}: {e}")
+                raise
+            return run
+    return boards_mod.request_run(job_id, target, board_id, _built(req, build_dir), org_id)
+
+
+def _built(req: dict, build_dir: Path) -> dict:
+    """The run request once its build exists: the build directory and the digest of the program it holds."""
+    man = _read_json(build_dir / "manifest.json") or {}
+    return {**req, "build_dir": str(build_dir),
+            "plan_digest": man.get("plan_digest") or req.get("plan_digest")}     # the program the board will run
+
+
+def run_boardprep(ctx: Ctx, p: dict):
+    """The build of a 'preparing' board run for its board's target: compile, then queue the run for the lab
+    agents. Any failure (or a cancel) fails the run too, with the error, so it never stays 'preparing'."""
+    from . import blobstore, devboard
+    rid = p["run_id"]
+    run = boards_mod.get_run(rid)
+    if not run or run["status"] != "preparing":
+        ctx.log(f"board run {rid} is {run['status'] if run else 'gone'}: nothing to prepare")
+        ctx.result({"run_id": rid, "queued": False})
+        return
+    try:
+        ctx.stage("compile")
+        ctx.log(f"board run {rid}: compiling the model for {p['target']} ({p['objective']})")
+        blobstore.ensure_job(p["job_id"], finished=True)          # model.onnx written on another machine
+        jobdir = config.DATA_DIR / "jobs" / p["job_id"]
+        build_dir = devboard.hil_build_for(jobdir, p["target"], p["objective"], p.get("plan_name"),
+                                           p.get("candidate_id"))
+        blobstore.sync_job(p["job_id"])                          # the build, for the API machine's agent routes
+        ctx.stage("compile", "done")
+    except BaseException as e:
+        msg = "cancelled" if isinstance(e, InterruptedError) else f"{type(e).__name__}: {e}"
+        boards_mod.fail_preparing(rid, f"building the package for {p['target']} failed: {msg}")
+        raise
+    req = _built(run["request"], build_dir)
+    queued = boards_mod.mark_queued(rid, req)
+    ctx.log(f"board run {rid} queued for a {p['target']} board" if queued else
+            f"board run {rid} left 'preparing' meanwhile (failed or timed out): not queued")
+    ctx.result({"run_id": rid, "queued": queued, "build_dir": req["build_dir"], "plan_digest": req["plan_digest"]})
 
 
 def provenance(build: Path, dataset_id: str, chosen: dict) -> dict:

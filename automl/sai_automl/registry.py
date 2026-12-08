@@ -191,10 +191,13 @@ CANDIDATES: list[Candidate] = [
                      C("keep", [1.0, 0.5, 0.25, 0.1, 0.05], default=1.0),
                      C("arith", ["float", "int"], default="float"),
                      C("mix", ["unit", "dilation"], default="unit"),
-                     C("max_dilation", [0, 16, 8, 4], default=0),
+                     C("max_dilation", [0, 16, 8, 4, 2], default=0),
                      C("stride", [1, 2], default=1, when={"arith": ["int"]}),
                      C("prune", ["unit", "feature", "cost"], default="unit",
-                       when={"keep": [0.5, 0.25, 0.1, 0.05]})]),
+                       when={"keep": [0.5, 0.25, 0.1, 0.05]}),
+                     # many-channel data (round 17): the units read at most this many channels (0: any), the ones
+                     # a first head weighs most, so the streaming C front end's ring keeps only those rows
+                     C("max_channels", [0, 12, 8, 4, 2], default=0, when={"arith": ["int"]})]),
               ("sklearn",), license_status="engine (NumPy / scikit-learn)", deploy=SAI_CORE,
               notes="MiniRocket: 84 fixed kernels, fitted biases, PPV features + ridge (Dempster et al., 2021); "
                     "on the MCU the kernels run in the C front end (sai_minirocket), SAI Core compiles the dense head"),

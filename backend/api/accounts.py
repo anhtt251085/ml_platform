@@ -27,17 +27,28 @@ def _secure(request: Request) -> bool:
     return request.url.scheme == "https"
 
 
+def set_session_cookie(response: Response, request: Request, token: str):
+    response.set_cookie("sai_session", token, httponly=True, samesite="lax", secure=_secure(request),
+                        max_age=auth.SESSION_S)
+
+
 @app.post("/api/auth/login")
 def login(body: LoginIn, response: Response, request: Request):
+    """Password sign-in. With two-factor sign-in on (or required by the organisation) the answer is a second-step
+    ticket instead of a session: {"mfa_required": true, "mfa_token"} -> POST /api/auth/2fa, or
+    {"mfa_enrol_required": true, "mfa_token"} -> POST /api/auth/2fa/enrol and /api/auth/2fa/enrol/confirm."""
     try:
-        token, u = auth.login(body.email, body.password, request.client.host if request.client else None)
+        r = auth.login(body.email, body.password, request.client.host if request.client else None)
     except PermissionError as e:
         auth.audit(None, "login_failed", body.email.lower())
         raise HTTPException(401, str(e)) from None
-    response.set_cookie("sai_session", token, httponly=True, samesite="lax", secure=_secure(request),
-                        max_age=auth.SESSION_S)
-    auth.audit(u, "login")
-    return {"user": u, "token": token}
+    if "token" not in r:
+        u = auth.user(r.pop("user_id"))
+        auth.audit(u, "login_password_ok", u["id"], {"second_step": "verify" if r.get("mfa_required") else "enrol"})
+        return r
+    set_session_cookie(response, request, r["token"])
+    auth.audit(r["user"], "login")
+    return {"user": r["user"], "token": r["token"]}
 
 
 @app.post("/api/auth/logout")
@@ -62,7 +73,7 @@ class PasswordIn(BaseModel):
 
 
 @app.post("/api/me/password")
-def change_password(body: PasswordIn, request: Request, u: dict = Depends(auth.current)):
+def change_password(body: PasswordIn, request: Request, u: dict = Depends(auth.session_only)):
     try:
         auth.verify_password(u["email"], body.old, request.client.host if request.client else None)
         if len(body.new) < 8:

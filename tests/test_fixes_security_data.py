@@ -407,11 +407,13 @@ def test_keys_are_required_with_several_machines(monkeypatch, tmp_path):
     keys = []
 
     def make():
-        keys.append(connectors._fernet()._signing_key)
+        keys.append(connectors._fernet())
     ths = [threading.Thread(target=make) for _ in range(8)]
     [t.start() for t in ths]
     [t.join() for t in ths]
-    assert len(set(keys)) == 1 and (tmp_path / "secret.key").stat().st_mode & 0o777 == 0o600
+    token = keys[0].encrypt(b"same key")                 # public API only: every thread got the same key
+    assert len(keys) == 8 and all(k.decrypt(token) == b"same key" for k in keys)
+    assert (tmp_path / "secret.key").stat().st_mode & 0o777 == 0o600
     monkeypatch.setenv("SAI_PLATFORM_S3_BUCKET", "shared-bucket")
     with pytest.raises(connectors.ConnectorError, match="SAI_PLATFORM_SECRET_KEY"):
         connectors._enc({"x": "y"})

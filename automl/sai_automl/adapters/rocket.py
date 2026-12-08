@@ -168,11 +168,12 @@ def minirocket_transform(X: np.ndarray, params: dict) -> np.ndarray:
 
 # Instructions of the streaming integer C front end (sai_minirocket_stream_push, RV32 -O2), fitted to QEMU instruction
 # counts (tools/fit_frontend_cost.py): per group tap evaluation (nine taps; + per channel), per unit output (+ per
-# binary-search step over sorted thresholds, or per feature when unsorted), per sample (+ per channel, + per unit:
-# the push loop visits every unit), per feature (the window's output). 56 configurations (1-6 channels,
-# 64-256 samples, stride 1 / 2 / 4, spread or unit-pruned, sorted or not): median error 2.1 %, max 10.7 %.
-STREAM_COST = {"group": 2.16, "group_ch": 92.05, "unit": 63.69, "unit_step": 11.29, "unit_feat": 11.6,
-               "sample": 0.0, "sample_ch": 18.21, "sample_unit": 10.08, "feature": 130.75}
+# binary-search step over sorted thresholds, or per feature when unsorted), per sample (+ per ring channel: the
+# channels the units read, round 17's channel remap; + per unit: the push loop visits every unit), per feature (the
+# window's output). Re-fitted in round 17 (remapped ring) on 61 configurations (1-24 channels, 51-256 samples,
+# stride 1 / 2 / 4, spread or unit-pruned, sorted or not, 2-6 of 12 / 24 channels read): median error 2.1 %, max 10.6 %.
+STREAM_COST = {"group": 2.22, "group_ch": 91.71, "unit": 64.0, "unit_step": 11.34, "unit_feat": 11.6,
+               "sample": 0.0, "sample_ch": 32.12, "sample_unit": 9.92, "feature": 128.64}
 
 
 def stream_evaluations(params: dict, T: int) -> dict:
@@ -200,8 +201,15 @@ def stream_evaluations(params: dict, T: int) -> dict:
     return out
 
 
+def ring_channels(params: dict) -> list:
+    """The input channels the units read, sorted: the rows the streaming C front end keeps in its ring (channel
+    remap, round 17). Unit pruning on many-channel data often leaves only a few of them."""
+    return sorted({int(c) for u in params["units"] for c in u["channels"]})
+
+
 def stream_cost(params: dict, T: int, channels: int) -> float:
-    """Instructions per window of the streaming integer front end on the MCU (see STREAM_COST)."""
+    """Instructions per window of the streaming integer front end on the MCU (see STREAM_COST). channels: the rows
+    of its ring (len(ring_channels(params)): the per-sample normalisation runs for those only)."""
     import math
     k, ev = STREAM_COST, stream_evaluations(params, T)
     c = sum(n * (k["group"] + k["group_ch"] * nch) for n, nch in ev["groups"])
@@ -241,6 +249,28 @@ def prune_minirocket(params: dict, cols) -> dict:
             "pruned_from": params.get("pruned_from", params["n_features"])}
 
 
+def best_channels(X: np.ndarray, y: np.ndarray, k: int, classification: bool, n_features: int, seed: int,
+                  arith: str = "float", mix: str = "unit", max_dilation: int = 0, stride: int = 1) -> list:
+    """The k input channels a MiniRocket ridge head weighs most (sorted): a MiniRocket of at most 840 features on
+    every channel, a ridge head, and per channel the |weight| of the features of the units that read it (shared
+    equally among a unit's channels)."""
+    from sklearn.linear_model import RidgeClassifierCV, RidgeCV
+    from sklearn.preprocessing import StandardScaler
+    C = X.shape[1]
+    p = minirocket_fit(X, min(int(n_features), 840), seed + 7919, arith, mix, max_dilation, stride)
+    F = StandardScaler().fit_transform(minirocket_transform(X, p))
+    alphas = np.logspace(-3, 3, 10)
+    m = (RidgeClassifierCV(alphas=alphas) if classification else RidgeCV(alphas=alphas)).fit(F, y)
+    imp = np.abs(np.atleast_2d(m.coef_)).sum(0)
+    score, j = np.zeros(C), 0
+    for u in p["units"]:
+        w = float(imp[j:j + len(u["biases"])].sum()) / len(u["channels"])
+        j += len(u["biases"])
+        for c in u["channels"]:
+            score[c] += w
+    return sorted(int(c) for c in np.argsort(-score, kind="stable")[:k])
+
+
 class RocketAdapter:
     def __init__(self, classification: bool, n_classes: int = 0, family: str = "rocket"):
         self.classification, self.n_classes, self.family = classification, n_classes, family
@@ -259,9 +289,18 @@ class RocketAdapter:
             raise Unsupported("ROCKET reads windows [N, C, T]")
         if self.family == "minirocket":
             arith = config.get("arith", "float")
-            mr = minirocket_fit(X, int(config.get("features", 840)), int(budget.get("seed", 0)), arith,
-                                config.get("mix", "unit"), int(config.get("max_dilation", 0)),
-                                int(config.get("stride", 1)) if arith == "int" else 1)
+            fit_args = (int(config.get("features", 840)), int(budget.get("seed", 0)), arith, config.get("mix", "unit"),
+                        int(config.get("max_dilation", 0)), int(config.get("stride", 1)) if arith == "int" else 1)
+            mc = int(config.get("max_channels", 0) or 0)
+            if 0 < mc < X.shape[1]:
+                # many-channel data: the units may read only the mc channels the head weighs most (a first, smaller
+                # MiniRocket ranks them), so the streaming C front end keeps mc ring rows instead of C (round 17)
+                chosen = best_channels(X, y, mc, self.classification, *fit_args)
+                mr = minirocket_fit(X[:, chosen], *fit_args)
+                mr["units"] = [{**u, "channels": [chosen[c] for c in u["channels"]]} for u in mr["units"]]
+                mr["max_channels"] = mc
+            else:
+                mr = minirocket_fit(X, *fit_args)
             self.state = {"minirocket": mr}
             F = minirocket_transform(X, mr)
             ks = None

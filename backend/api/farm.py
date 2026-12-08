@@ -9,7 +9,7 @@ from fastapi import Depends, Header, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import numpy as np
-from .. import auth, boards, commercial, config, features, pipeline
+from .. import auth, boards, commercial, config, features, pipeline, sai_engine
 from ..web import _bad, _busy, _job, app
 from .automl import _file
 
@@ -33,6 +33,7 @@ def board_run(body: RunIn, u: dict = Depends(auth.current)):
     bd = {b["id"]: b for b in boards.list_boards()}
     if body.board_id and body.board_id not in bd:
         raise HTTPException(404, "unknown board")
+    boards.reap_runs()                      # a run stuck 'preparing' or 'running' does not block the project
     open_ = boards.open_runs(job_id=body.job_id)
     if open_:
         raise HTTPException(409, f"a board run of this project is already {open_[0]['status']} ({open_[0]['id']}); "
@@ -90,8 +91,12 @@ def agent_package(rid: str, authorization: str | None = Header(None)):
     run = boards.get_run(rid)
     if not run or boards.board_agent(run["board_id"]) != aid:
         raise HTTPException(404, "unknown run")
+    if run["status"] == "preparing":        # its build for the board's target does not exist yet
+        raise HTTPException(409, f"run {rid} is still preparing")
+    from .. import blobstore
+    blobstore.ensure_job(run["job_id"], finished=True)     # a build compiled by a worker on another machine
     bdir = Path(run["request"].get("build_dir") or "")
-    if bdir.is_dir() and config.DATA_DIR in bdir.resolve().parents:
+    if run["request"].get("build_dir") and bdir.is_dir() and config.DATA_DIR in bdir.resolve().parents:
         import io
         import zipfile
         buf = io.BytesIO()
@@ -99,7 +104,7 @@ def agent_package(rid: str, authorization: str | None = Header(None)):
             for f in sorted(bdir.rglob("*")):
                 if f.is_file():
                     z.write(f, Path("sai_package") / f.relative_to(bdir))
-            jd = config.DATA_DIR / "jobs" / run["job_id"]
+            jd = boards.run_files_dir(run)
             z.writestr("sai_package/hil_vectors.json", json.dumps(np.load(jd / "hil_vectors.npz")["x"].tolist()))
             if run["request"].get("frontend"):     # front end + model: the example firmware and raw windows
                 for name in ("main_example.c", "sai_app.h"):
@@ -122,6 +127,51 @@ def board_reset(bid: str, body: dict | None = None, u: dict = Depends(auth.requi
         raise HTTPException(409, str(e)) from None
     auth.audit(u, "board_reset", bid)
     return {"ok": True}
+
+
+class CalibrateIn(BaseModel):
+    models: list[str] | None = None        # a subset of the reference set (default: all for the board's target)
+    objectives: list[str] | None = None    # plan objectives (default: fast, min-ram, min-code)
+    timeout_s: int | None = None
+
+
+@app.post("/api/boards/{bid}/calibrate")
+def board_calibrate(bid: str, body: CalibrateIn | None = None, u: dict = Depends(auth.require("farm_admin"))):
+    """Calibration run: the reference programs on this board, fits per target (backend/calibrate.py)."""
+    from .. import calibrate
+    body = body or CalibrateIn()
+    try:
+        b = calibrate.check_board(bid)
+        if body.models:
+            calibrate.reference_set(b["target"], body.models)
+    except KeyError:
+        raise HTTPException(404, "unknown board") from None
+    except ValueError as e:
+        _bad(e)
+    bad = [o for o in body.objectives or [] if o not in sai_engine.OBJECTIVES]
+    if bad:
+        _bad(ValueError(f"unknown objective(s) {bad}; use {list(sai_engine.OBJECTIVES)}"))
+    _busy(pipeline.active_jobs("calibration", lambda p: p.get("board_id") == bid), f"a calibration of {bid}")
+    j = pipeline.create("calibration", {"board_id": bid, "target": b["target"], "models": body.models,
+                                        "objectives": body.objectives, "timeout_s": body.timeout_s},
+                        org_id=u["org_id"], user_id=u["id"])
+    auth.audit(u, "calibration_requested", j["id"], {"board": bid, "kind": b["kind"]})
+    return j
+
+
+@app.get("/api/calibration/report")
+def calibration_report(target: str | None = None, u: dict = Depends(auth.current)):
+    """Emulated count vs fitted estimate vs physical measurement, per target and reference program."""
+    from .. import calibrate
+    if target and target not in sai_engine.MCU_TARGETS:
+        raise HTTPException(404, "unknown target")
+    return calibrate.report(target)
+
+
+@app.get("/api/calibration/references")
+def calibration_references(u: dict = Depends(auth.current)):
+    from .. import calibrate
+    return calibrate.references()
 
 
 @app.post("/api/admin/regression")
