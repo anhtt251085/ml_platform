@@ -7,7 +7,7 @@ import uuid
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from .. import archspec, auth, baselines, boards, data, db, devboard, insight, mlperf, pipeline, sai_engine, store
-from ..web import _bad, _busy, _job, _strip_paths, app
+from ..web import _bad, _busy, _one_start, _job, _strip_paths, app
 from .datasets import _ds, _tpl
 from .recordings_api import _rec
 
@@ -51,11 +51,13 @@ def job_whatif_check(jid: str, body: WhatIfIn, u: dict = Depends(auth.current)):
     except (ValueError, archspec.SpecError) as e:
         _bad(e)
     targets = [t for t in body.targets if t in sai_engine.MCU_TARGETS] or [j["result"]["selected"]["target"]]
-    _busy(pipeline.active_jobs("fitcheck", lambda p: p.get("spec") == spec and p.get("targets") == targets, u["org_id"]),
-          "an SAI check of this input")
-    return pipeline.create("fitcheck", {"spec": spec, "targets": targets, "goal": j["params"].get("goal", "balanced")
-                                        if j["params"].get("goal") != "accuracy" else "balanced",
-                                        "whatif_of": jid}, org_id=u["org_id"], user_id=u["id"], priority=1)
+    with _one_start():
+        _busy(pipeline.active_jobs("fitcheck", lambda p: p.get("spec") == spec and p.get("targets") == targets,
+                                   u["org_id"]), "an SAI check of this input")
+        return pipeline.create("fitcheck", {"spec": spec, "targets": targets,
+                                            "goal": j["params"].get("goal", "balanced")
+                                            if j["params"].get("goal") != "accuracy" else "balanced",
+                                            "whatif_of": jid}, org_id=u["org_id"], user_id=u["id"], priority=1)
 
 
 @app.post("/api/jobs/{jid}/battery")
@@ -146,9 +148,10 @@ def benchmarks(u: dict = Depends(auth.current)):
 def benchmark_run(body: dict | None = None, u: dict = Depends(auth.current)):
     if not (auth.has(u, "publish") or auth.has(u, "farm_admin")):
         raise HTTPException(403, "benchmark runs are for SAI researchers and admins")
-    _busy(pipeline.active_jobs("benchmark"), "a benchmark run")
     ids = [str(x) for x in (body or {}).get("ids") or []] or None
-    return pipeline.create("benchmark", {"ids": ids, "explore_seconds": 5}, org_id=u["org_id"], user_id=u["id"])
+    with _one_start():
+        _busy(pipeline.active_jobs("benchmark"), "a benchmark run")
+        return pipeline.create("benchmark", {"ids": ids, "explore_seconds": 5}, org_id=u["org_id"], user_id=u["id"])
 
 
 @app.get("/api/devboard/available")
@@ -174,10 +177,11 @@ def devboard_start(jid: str, body: DevboardIn, u: dict = Depends(auth.current)):
         _rec(body.inputs["recording_id"], u)
     if body.inputs.get("dataset_id"):
         _ds(body.inputs["dataset_id"], u)
-    _busy(pipeline.active_jobs("devboard", lambda p: p.get("job_id") == jid, u["org_id"]),
-          "a virtual board session of this project")
-    return pipeline.create("devboard", {"job_id": jid, "target": body.target, "inputs": body.inputs},
-                           org_id=u["org_id"], user_id=u["id"], priority=2)
+    with _one_start():
+        _busy(pipeline.active_jobs("devboard", lambda p: p.get("job_id") == jid, u["org_id"]),
+              "a virtual board session of this project")
+        return pipeline.create("devboard", {"job_id": jid, "target": body.target, "inputs": body.inputs},
+                               org_id=u["org_id"], user_id=u["id"], priority=2)
 
 
 @app.get("/api/partner-boards")

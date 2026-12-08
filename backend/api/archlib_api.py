@@ -7,7 +7,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 import numpy as np
 from .. import archlib, auth, pipeline
-from ..web import _bad, _busy, app
+from ..web import _bad, _busy, _one_start, app
 from .datasets import _ds
 
 # ---- architecture library -----------------------------------------------------------------------------------------
@@ -105,7 +105,8 @@ def arch_verify(body: dict, u: dict = Depends(auth.require("research"))):
                 raise HTTPException(404, f"unknown architecture {aid}")
     elif not auth.has(u, "studio"):
         raise HTTPException(403, "verifying the whole library is for SAI researchers and admins")
-    _busy(pipeline.active_jobs("archverify", lambda p: not ids or not p.get("ids") or set(ids) & set(p["ids"])),
-          "an SAI check of " + ("these architectures" if ids else "the library"))
-    return pipeline.create("archverify", {"ids": ids, "targets": body.get("targets")}, org_id=u["org_id"],
-                           user_id=u["id"], priority=1)
+    with _one_start():
+        _busy(pipeline.active_jobs("archverify", lambda p: not ids or not p.get("ids") or set(ids) & set(p["ids"])),
+              "an SAI check of " + ("these architectures" if ids else "the library"))
+        return pipeline.create("archverify", {"ids": ids, "targets": body.get("targets")}, org_id=u["org_id"],
+                               user_id=u["id"], priority=1)

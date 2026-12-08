@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import numpy as np
 from .. import auth, boards, commercial, config, features, pipeline, sai_engine
-from ..web import _bad, _busy, _job, app
+from ..web import _bad, _busy, _one_start, _job, app
 from .automl import _file
 
 # ---- board farm --------------------------------------------------------------------------------------------------
@@ -34,16 +34,17 @@ def board_run(body: RunIn, u: dict = Depends(auth.current)):
     if body.board_id and body.board_id not in bd:
         raise HTTPException(404, "unknown board")
     boards.reap_runs()                      # a run stuck 'preparing' or 'running' does not block the project
-    open_ = boards.open_runs(job_id=body.job_id)
-    if open_:
-        raise HTTPException(409, f"a board run of this project is already {open_[0]['status']} ({open_[0]['id']}); "
-                                 "wait for it to finish")
-    plan = commercial.check_board_run(u, bd[body.board_id]["kind"] if body.board_id else "emulated")
-    allowed = None if plan["farm"] == "all" else ["emulated", "simulated"]      # enforced again when a board claims it
-    try:
-        r = pipeline.start_board_run(body.job_id, body.target, body.board_id, u["org_id"], allowed, body.frontend)
-    except (ValueError, KeyError) as e:
-        _bad(e)
+    with _one_start():                      # the check and the new run as one step (two requests at once)
+        open_ = boards.open_runs(job_id=body.job_id)
+        if open_:
+            raise HTTPException(409, f"a board run of this project is already {open_[0]['status']} "
+                                     f"({open_[0]['id']}); wait for it to finish")
+        plan = commercial.check_board_run(u, bd[body.board_id]["kind"] if body.board_id else "emulated")
+        allowed = None if plan["farm"] == "all" else ["emulated", "simulated"]  # enforced again when a board claims it
+        try:
+            r = pipeline.start_board_run(body.job_id, body.target, body.board_id, u["org_id"], allowed, body.frontend)
+        except (ValueError, KeyError) as e:
+            _bad(e)
     auth.audit(u, "board_run_requested", r["id"], {"job": body.job_id, "target": r["target"]})
     return r
 
@@ -151,10 +152,11 @@ def board_calibrate(bid: str, body: CalibrateIn | None = None, u: dict = Depends
     bad = [o for o in body.objectives or [] if o not in sai_engine.OBJECTIVES]
     if bad:
         _bad(ValueError(f"unknown objective(s) {bad}; use {list(sai_engine.OBJECTIVES)}"))
-    _busy(pipeline.active_jobs("calibration", lambda p: p.get("board_id") == bid), f"a calibration of {bid}")
-    j = pipeline.create("calibration", {"board_id": bid, "target": b["target"], "models": body.models,
-                                        "objectives": body.objectives, "timeout_s": body.timeout_s},
-                        org_id=u["org_id"], user_id=u["id"])
+    with _one_start():
+        _busy(pipeline.active_jobs("calibration", lambda p: p.get("board_id") == bid), f"a calibration of {bid}")
+        j = pipeline.create("calibration", {"board_id": bid, "target": b["target"], "models": body.models,
+                                            "objectives": body.objectives, "timeout_s": body.timeout_s},
+                            org_id=u["org_id"], user_id=u["id"])
     auth.audit(u, "calibration_requested", j["id"], {"board": bid, "kind": b["kind"]})
     return j
 
@@ -176,9 +178,10 @@ def calibration_references(u: dict = Depends(auth.current)):
 
 @app.post("/api/admin/regression")
 def regression_start(body: dict, u: dict = Depends(auth.require("farm_admin"))):
-    _busy(pipeline.active_jobs("regression"), "a regression run")
-    j = pipeline.create("regression", {"templates": body.get("templates"), "hil": body.get("hil", True)},
-                        org_id=u["org_id"], user_id=u["id"], priority=-1)
+    with _one_start():
+        _busy(pipeline.active_jobs("regression"), "a regression run")
+        j = pipeline.create("regression", {"templates": body.get("templates"), "hil": body.get("hil", True)},
+                            org_id=u["org_id"], user_id=u["id"], priority=-1)
     auth.audit(u, "regression_requested", j["id"])
     return j
 
