@@ -293,7 +293,7 @@ function dur(sec) {
 function jobTitle(job) {
   const p = job.params || {};
   return { train: p.name || "Project", fitcheck: "Studio fit check", rebuild: "Reproducibility rebuild", regression: "Pool regression",
-    basetrain: "Pool base weights", recommend: "Architecture recommendation", archverify: "Architecture library SAI check", multimodel: p.name || "Multi-model build", ingest: `Import ${p.filename || "dataset"}` }[job.kind] || `Analyze ${p.filename || "model"}`;
+    basetrain: "Pool base weights", recommend: "Architecture recommendation", archverify: "Architecture library SAI check", multimodel: p.name || "Multi-model build", ingest: `Import ${p.filename || "dataset"}`, calibration: `Calibration of ${p.board_id || "a board"}` }[job.kind] || `Analyze ${p.filename || "model"}`;
 }
 function statusBadge(s, p) {
   const c = { succeeded: "b-ok", failed: "b-bad", running: "b-acc", queued: "", cancelled: "b-warn" }[s] || "";
@@ -875,7 +875,7 @@ route(/^\/packages$/, async (el) => {
 route(/^\/jobs$/, async (el) => {
   let timer = null, kind = "", status = "";
   el.innerHTML = `<div class="page-h"><div><h1>Jobs &amp; logs</h1><p class="muted">Every training run, recommendation, import, rebuild and regression, live. Open a job for its training monitor and full log.</p></div></div>
-    <div class="row" style="margin-bottom:12px"><select id="jk"><option value="">All kinds</option>${["train", "multimodel", "recommend", "archverify", "ingest", "fitcheck", "analyze", "rebuild", "basetrain", "regression"].map((k) => `<option>${k}</option>`).join("")}</select>
+    <div class="row" style="margin-bottom:12px"><select id="jk"><option value="">All kinds</option>${["train", "multimodel", "recommend", "archverify", "ingest", "fitcheck", "analyze", "rebuild", "basetrain", "regression", "calibration"].map((k) => `<option>${k}</option>`).join("")}</select>
     <select id="js"><option value="">Any status</option>${["running", "queued", "succeeded", "failed", "cancelled"].map((k) => `<option>${k}</option>`).join("")}</select><span class="spacer"></span><span class="small muted" id="jupd"></span></div>
     <div class="card"><div class="tbl-wrap" id="jt"></div></div>`;
   async function load() {
@@ -909,6 +909,10 @@ route(/^\/job\/([\w]+)$/, async (el, jid) => {
       if (["succeeded", "failed", "cancelled"].includes(job.status)) {
         if (job.kind === "recommend" && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; return drawRecommend(job.result); }
         if (job.kind === "archverify" && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; const r = job.result; $("#res").innerHTML = `<div class="card" style="margin-top:16px"><h2>SAI check</h2><p class="small">${r.checked} architecture(s) checked on ${r.targets.map(esc).join(", ")}${r.failed.length ? `; <b>${r.failed.length} failed</b>: ${r.failed.map((f) => esc(f.id + ": " + f.error)).join("; ")}` : ""}.</p><table class="t small"><tbody>${Object.entries(r.fits).map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${r.targets.map((t) => v.includes(t) ? `<span class="badge b-ok">✓ ${esc(t)}</span>` : `<span class="badge b-bad">✗ ${esc(t)}</span>`).join(" ")}</td></tr>`).join("")}</tbody></table><p class="small"><a href="#/architectures">Open the architecture library</a></p></div>`; return; }
+        if (job.kind === "calibration" && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; const r = job.result; $("#res").innerHTML = `<div class="card" style="margin-top:16px"><h2>Calibration of ${esc(r.board_id)} <span class="badge ${r.board_kind === "physical" ? "b-ok" : "b-info"}">${esc(r.board_kind)}</span></h2>
+          <p class="small">${r.points.length} point(s) from ${r.runs.length} run(s) on ${esc(r.target)}${r.failures.length ? `; <b>${r.failures.length} without a point</b>: ${r.failures.map((f) => esc(`${f.item} (${f.key}): ${f.error}`)).join("; ")}` : ""}.</p>
+          <div class="tbl-wrap"><table class="t"><thead><tr><th>Fit</th><th>Evidence</th><th class="n">slope</th><th class="n">overhead</th><th class="n">points</th><th class="n">residual</th></tr></thead><tbody>${r.fits.map((f) => `<tr><td>${esc(f.target)} : ${esc(f.key)}</td><td><span class="badge ${f.evidence === "measured" ? "b-ok" : "b-info"}">${esc(f.evidence)}</span></td><td class="n">${f.slope.toFixed(4)} ${f.scope === "model" ? "cycles/MAC" : "cycles/op"}</td><td class="n">${fmt(f.overhead)}</td><td class="n">${f.samples}</td><td class="n">${pct(f.residual)}</td></tr>`).join("")}</tbody></table></div>
+          ${calibrationTable(r.report)}<p class="small"><a href="#/boards">Board Farm</a> shows the report across all calibration runs.</p></div>`; return; }
         if (job.kind === "ingest" && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; $("#res").innerHTML = `<div class="callout ok" style="margin-top:16px">Dataset imported: <a href="#/data/${esc(job.result.dataset_id)}">open it</a>.</div>`; return; }
         if (["rebuild", "regression", "basetrain"].includes(job.kind) && job.status === "succeeded" && rendered !== job.status) { rendered = job.status; return drawPlansOnly(job.result); }
         if (rendered !== job.status) { rendered = job.status; drawResult(); if (job.kind === "train" && job.status === "succeeded") drawPackageButton().catch(() => {}); }
@@ -1444,9 +1448,26 @@ route(/^\/explorer$/, async (el) => {
 });
 
 /* ------------------------------------------------------------------------------------------------ board farm */
+function calibrationTable(rep) {
+  const err = (v) => v === null || v === undefined ? "–" : `<span class="${Math.abs(v) > 0.25 ? "bad" : ""}">${v > 0 ? "+" : ""}${(v * 100).toFixed(1)}%</span>`;
+  const ev = (e) => `<span class="badge ${e === "measured" ? "b-ok" : e === "calibrated" ? "b-info" : ""}">${esc(e)}</span>`;
+  if (!rep || !rep.rows.length) return `<p class="small muted">No calibration run yet. Pick a board and press <b>Run calibration</b>: it runs the reference programs (built-in model types, MLPerf Tiny graphs, the spectrogram and streaming MiniRocket front ends) and fits cycles per MAC per plan objective and cycles per front-end operation.</p>`;
+  return `${rep.note ? `<div class="callout info" style="margin:8px 0">${esc(rep.note)}</div>` : ""}
+    ${rep.summary.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Target : objective / front end</th><th class="n">planning</th><th class="n">emulated fit</th><th class="n">measured fit</th><th class="n">emulation off by</th></tr></thead><tbody>${rep.summary.map((x) => `<tr><td>${esc(x.target)} : ${esc(x.key)} <span class="small muted">${esc(x.unit)}</span></td><td class="n" title="${esc(x.planning_basis || "")}">${x.planning === null || x.planning === undefined ? "–" : fmt(x.planning, 3)}</td><td class="n">${x.emulated ? `${fmt(x.emulated.slope, 3)} <span class="small muted">(${x.emulated.samples} pt)</span>` : "–"}</td><td class="n">${x.measured ? `${fmt(x.measured.slope, 3)} <span class="small muted">(${x.measured.samples} pt)</span>` : "–"}</td><td class="n">${err(x.emulation_off_by)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+    <div class="tbl-wrap" style="margin-top:10px"><table class="t"><thead><tr><th>Program</th><th>Target : key</th><th class="n">MACs / ops</th><th class="n">Emulated count</th><th class="n">Fitted</th><th class="n">Planning</th><th class="n">Measured</th><th class="n">Emu. error</th><th class="n">Fit error</th><th class="n">Planning error</th></tr></thead><tbody>
+    ${rep.rows.map((r) => `<tr><td>${esc(r.item)}</td><td>${esc(r.target)} : ${esc(r.key)}</td><td class="n">${fmt(r.macs ?? r.ops)}</td>
+      <td class="n">${r.emulated ? `${fmt(r.emulated.count)} <div class="small muted">${esc(r.emulated.evidence)}</div>` : "–"}</td>
+      <td class="n">${r.fit ? `${fmt(r.fit.cycles)} <div class="small muted">${esc(r.fit.evidence)} fit</div>` : "–"}</td>
+      <td class="n">${fmt(r.planning.cycles)} <div>${ev(r.planning.evidence)}</div></td>
+      <td class="n">${r.measured ? `${fmt(r.measured.cycles)} <div class="small muted">${r.measured.runs} run(s) · ${esc(r.measured.boards.join(", "))}</div>` : `<span class="small muted">no physical board yet</span>`}</td>
+      <td class="n">${err(r.error.emulated_vs_measured)}</td><td class="n">${r.measured ? err(r.error.fit_vs_measured) : `<span class="small muted" title="fit vs emulated count">${err(r.error.fit_vs_emulated)}</span>`}</td><td class="n">${err(r.error.planning_vs_measured)}</td></tr>`).join("")}
+    </tbody></table></div><p class="small muted">Emulated counts are QEMU instruction counts (never <code>measured</code>); errors are against the physical measurement (before one exists, the fit error is against the emulated count). Evidence always comes from the board's registration, never from the agent.</p>`;
+}
+
 route(/^\/boards$/, async (el) => {
   const draw = async () => {
-    const [b, reg, pb] = await Promise.all([api("/api/boards"), api("/api/regressions"), api("/api/partner-boards")]);
+    const [b, reg, pb, cal] = await Promise.all([api("/api/boards"), api("/api/regressions"), api("/api/partner-boards"), api("/api/calibration/report")]);
+    const calBoards = b.boards.filter((x) => x.kind === "physical" || x.kind === "emulated");
     const kind = (x) => x.kind === "physical" ? "" : `<span class="badge ${x.kind === "emulated" ? "b-info" : "b-warn"}">${esc(x.kind)}</span>`;
     const dot = (x) => x.status === "quarantined" ? "off" : x.status === "busy" ? "busy" : x.online ? "on" : "off";
     el.innerHTML = `<div class="page-h"><div><h1>Board Farm</h1><p class="muted">MCU boards on lab agents. Every run builds the HIL harness around the SAI package, checks outputs bit-exactly, and — on physical boards — measures cycles and stack.</p></div>
@@ -1458,10 +1479,13 @@ route(/^\/boards$/, async (el) => {
         <td>${x.status === "quarantined" && ME.perms.farm_admin ? `<button class="btn sm" data-reset="${esc(x.id)}">Reset</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No boards registered</td></tr>`}
     </tbody></table></div><p class="small muted" style="margin-top:8px">A board that fails 3 runs in a row is quarantined until the lab resets it; agents power-cycle a failing board once (uhubctl) before reporting.</p></div>
     <div class="card"><h2>Latency calibration</h2>${Object.keys(b.calibration).length ? `<table class="t"><thead><tr><th>Target : objective</th><th class="n">cycles/MAC</th><th class="n">overhead</th><th class="n">runs</th></tr></thead><tbody>${Object.entries(b.calibration).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n">${v.cycles_per_mac.toFixed(3)}</td><td class="n">${fmt(v.overhead)}</td><td class="n">${v.samples}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">No physical-board measurements yet. Until then latency comes from SAI's kernel cost model where it has one, else a MACs × cycles/MAC heuristic, and is labelled that way everywhere.</p>`}
-      <h3 style="margin-top:14px">Connect a lab agent</h3><p class="small">Create a token in Admin → Lab agents, list the boards in <code>boards.json</code> (driver <code>pyocd</code>, <code>jlink</code> or <code>qemu</code>), then on the lab PC:</p>
-      <div class="log">pip install numpy pyserial pyocd
-python agent/board_agent.py --server ${esc(location.origin)} \\
-  --token $SAI_AGENT_TOKEN --boards boards.json</div></div></div>
+      <h3 style="margin-top:14px">Connect a lab agent</h3><p class="small">Create a token in Admin → Lab agents, then on the Linux lab PC (guide: <code>docs/LAB_SETUP.md</code>): the installer writes <code>boards.json</code>, registers the boards, runs the agent as a systemd service and ends with <code>doctor</code> (toolchains, probes, serial ports, clock, platform connection).</p>
+      <div class="log">sudo agent/install.sh --server ${esc(location.origin)} \\
+  --token $SAI_AGENT_TOKEN --target cortex-m7 --serial /dev/ttyACM0
+python agent/board_agent.py doctor --boards /etc/sai-agent/boards.json</div><p class="small muted">Then pick the new board under Calibration and press <b>Run calibration</b>.</p></div></div>
+    <div class="card" style="margin-top:16px"><h2>Calibration: emulated vs measured</h2><p class="small muted">A calibration run builds the fixed reference set for the board's target, runs every program on that board (bit-exact checked), and fits cycles per MAC per plan objective and cycles per operation per front end. On a physical board at the reference clock the points are <b>measured</b> and replace the latency heuristic; on an emulated board they stay labelled emulated.</p>
+      ${ME.perms.farm_admin ? `<div class="row" style="margin:8px 0"><select id="calb">${calBoards.map((x) => `<option value="${esc(x.id)}">${esc(x.name)} (${esc(x.kind)}, ${esc(x.target)})${x.online ? "" : " – offline"}</option>`).join("")}</select><button class="btn" id="calrun" ${calBoards.length ? "" : "disabled"}>Run calibration</button></div>` : ""}
+      ${calibrationTable(cal)}</div>
     <div class="card" style="margin-top:16px"><h2>Partner boards</h2><p class="small muted">Boards beyond the reference ones, mapped to the SAI build they run. A partner can host them in their own lab with a partner lab agent (Admin → Lab agents, with a partner name); they then appear above and take runs like any board.</p>
       ${pb.boards.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Board</th><th>Partner</th><th>MCU</th><th>SAI build</th><th>Status</th><th>In the farm</th>${ME.perms.farm_admin ? "<th></th>" : ""}</tr></thead><tbody>${pb.boards.map((x) => `<tr><td><b>${esc(x.board)}</b>${x.url ? ` <a class="small" href="${esc(x.url)}" target="_blank" rel="noopener">info</a>` : ""}<div class="small muted">${esc(x.vendor)}</div></td><td>${esc(x.partner)}</td><td class="small">${esc(x.mcu)} ${esc(x.core)}</td><td><span style="color:${TARGET_COLOR[x.target]}">●</span> ${esc(x.target)}</td><td><span class="badge ${x.status === "certified" ? "b-ok" : x.status === "community" ? "b-info" : ""}">${esc(x.status)}</span></td><td class="small">${x.online_boards.length ? esc(x.online_boards.join(", ")) : `<span class="muted">not connected</span>`}</td>${ME.perms.farm_admin ? `<td><button class="btn sm ghost" data-pbdel="${esc(x.id)}">Remove</button></td>` : ""}</tr>`).join("")}</tbody></table></div>` : `<div class="empty small">No partner boards yet.</div>`}
       ${ME.perms.farm_admin ? `<details style="margin-top:8px"><summary class="small">Add a partner board</summary><div class="grid g3" style="margin-top:8px"><label class="f">Partner<input id="pbp"></label><label class="f">Board<input id="pbb"></label><label class="f">Vendor<input id="pbv"></label><label class="f">MCU / core<input id="pbm"></label><label class="f">SAI build<select id="pbt">${pb.targets.map((t) => `<option>${t}</option>`).join("")}</select></label><label class="f">Status<select id="pbs"><option>planned</option><option>community</option><option>certified</option></select></label></div><button class="btn sm primary" id="pbadd" style="margin-top:8px">Add</button></details>` : ""}</div>
@@ -1477,6 +1501,12 @@ python agent/board_agent.py --server ${esc(location.origin)} \\
       catch (e) { if (!confirm(`${e.message}\n\nReset anyway and fail that run?`)) return; await api(`/api/boards/${bt.dataset.reset}/reset`, { json: { force: true } }); }
       draw();
     })));
+    const cr = $("#calrun");
+    if (cr) {
+      if (draw.calSel && [...$("#calb").options].some((o) => o.value === draw.calSel)) $("#calb").value = draw.calSel;
+      $("#calb").onchange = () => { draw.calSel = $("#calb").value; };
+      cr.onclick = () => busy(cr, "Starting…", async () => { const j = await api(`/api/boards/${encodeURIComponent($("#calb").value)}/calibrate`, { json: {} }); location.hash = `#/job/${j.id}`; });
+    }
     const rr = $("#regrun");
     if (rr) rr.onclick = () => busy(rr, "Starting…", async () => { const j = await api("/api/admin/regression", { json: {} }); location.hash = `#/job/${j.id}`; });
     $$("[data-pbdel]").forEach((x) => (x.onclick = () => busy(x, "…", async () => { await api(`/api/partner-boards/${x.dataset.pbdel}`, { method: "DELETE" }); draw(); })));

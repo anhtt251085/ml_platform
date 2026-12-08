@@ -161,7 +161,35 @@ def board_kind(b: dict | None) -> str | None:
 
 # request fields only the server needs: the expected outputs (an agent must not see the answer it is checked
 # against) and server paths
-SERVER_ONLY = ("expected_outputs", "build_dir", "model_path", "forecaster_dir")
+SERVER_ONLY = ("expected_outputs", "build_dir", "model_path", "forecaster_dir", "vectors_dir")
+
+
+def run_files_dir(run: dict) -> Path:
+    """Where a run's vectors and example firmware live: the job's directory, or (calibration runs, several programs
+    per job) the run's own `vectors_dir` inside the job's directory."""
+    jd = config.DATA_DIR / "jobs" / run["job_id"]
+    vd = (run.get("request") or {}).get("vectors_dir")
+    if vd:
+        p = Path(vd).resolve()
+        if p == jd.resolve() or jd.resolve() in p.parents:
+            return p
+        raise ValueError("vectors_dir outside the job directory")
+    return jd
+
+
+def evidence_of(kind: str | None, target: str, result: dict) -> str | None:
+    """The evidence label of a run's counts, from the board kind of the `boards` row (never the agent's flags):
+    measured (physical board at the reference clock), measured_off_clock (physical, another clock: never
+    calibrates), emulated_instructions (QEMU counting retired instructions), emulated_icount (QEMU's instruction
+    clock in a timer), None (simulated or unknown board: no evidence at all)."""
+    cfg = result.get("config") or {}
+    if kind == "physical":
+        ref = sai_engine.TARGETS.get(target, {}).get("clock_hz")
+        clock = cfg.get("clock")
+        return "measured" if clock is None or str(clock) == str(ref) else "measured_off_clock"
+    if kind == "emulated":
+        return "emulated_instructions" if cfg.get("counts") == "instructions" else "emulated_icount"
+    return None
 
 
 def agent_view(run: dict | None) -> dict | None:
@@ -421,8 +449,8 @@ class EmulatedAgent(threading.Thread):
         from . import hil
         req = run["request"]
         port = next(b["port"] for b in self.BOARDS if b["id"] == run["board_id"])
-        jobdir = config.DATA_DIR / "jobs" / run["job_id"]
-        fwdir = jobdir / "hil" / run["id"]
+        jobdir = run_files_dir(run)
+        fwdir = config.DATA_DIR / "jobs" / run["job_id"] / "hil" / run["id"]
         if req.get("forecaster"):                # an exported on-device forecaster (no SAI model)
             try:
                 fw = hil.build_forecaster(Path(req["forecaster_dir"]), port, fwdir)
@@ -506,7 +534,7 @@ class SimulatedAgent(threading.Thread):
         from . import exact_eval
         req = run["request"]
         time.sleep(random.uniform(1.5, 3.0))             # flash + run time
-        jobdir = config.DATA_DIR / "jobs" / run["job_id"]
+        jobdir = run_files_dir(run)
         vec = np.load(jobdir / "hil_vectors.npz")
         outs = exact_eval.run_exact(Path(req["model_path"]), jobdir / "exact", vec["x"])
         est = req.get("estimated_cycles") or 0
