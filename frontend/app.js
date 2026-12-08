@@ -1615,7 +1615,7 @@ route(/^\/automl$/, async (el) => {
       <details><summary class="small"><b>Search options</b> (multi-objective, INT8, early stopping, window search, anomaly alarms)</summary><div class="stack" style="margin-top:8px">
         <div class="small"><b>Also optimize</b> (Pareto front, needs a board above): <label><input type="checkbox" data-ao="ram_bytes"> RAM</label> <label><input type="checkbox" data-ao="flash_bytes"> flash</label> <label><input type="checkbox" data-ao="latency_ms"> latency</label>
           · pick <select id="apick"><option value="primary">best metric (feasible)</option><option value="pareto_knee">Pareto knee (closest to ideal)</option></select></div>
-        <div class="grid g3"><label class="f">INT8 evaluation<select id="aq"><option value="ptq">PTQ (simulated INT8)</option><option value="qat">QAT fine-tune</option><option value="none">float only</option></select></label>
+        <div class="grid g3"><label class="f">INT8 evaluation<select id="aq" title="INT8 exactly as it deploys; quantization-aware fine-tuning is kept only when its INT8 beats PTQ on held-out training data, within the study's time budget"><option value="auto">INT8, QAT when PTQ loses &gt; 1 point</option><option value="always">INT8, always try QAT</option><option value="off">INT8, PTQ only</option><option value="none">float only</option></select></label>
           <label class="f">Early stopping<select id="asch"><option value="">none</option><option value="asha">ASHA (successive halving)</option><option value="freeze_thaw">freeze-thaw (resume promising deep runs)</option><option value="median">median</option></select></label>
           <label class="f">Anomaly false-alarm rate<input id="afar" type="number" step="0.001" value="0.01"></label></div>
         <div class="grid g2"><label class="f">Window lengths to try (samples, up to the stored length)<input id="awin" placeholder="e.g. 128, 192, 256"></label><label class="f">Decimation factors<input id="adec" placeholder="e.g. 1, 2, 4"></label></div>
@@ -1714,7 +1714,7 @@ route(/^\/automl$/, async (el) => {
     const j = await api("/api/automl/studies", { json: { dataset_id: $("#ad").value, preset: $("#ap").value, deployable_only: $("#adep").checked,
       models: $$("[data-ac]").filter((x) => x.checked).map((x) => x.dataset.ac), targets: $$("[data-at]").filter((x) => x.checked).map((x) => x.dataset.at),
       constraints: cons, max_trials: +$("#amt").value || null, max_minutes: +$("#amm").value || null,
-      objectives: $$("[data-ao]").filter((x) => x.checked).map((x) => x.dataset.ao), pick: $("#apick").value, quantization: $("#aq").value,
+      objectives: $$("[data-ao]").filter((x) => x.checked).map((x) => x.dataset.ao), pick: $("#apick").value, quantization: $("#aq").value === "none" ? "none" : "ptq", qat: $("#aq").value === "none" ? null : $("#aq").value,
       scheduler: $("#asch").value || null, anomaly_far: +$("#afar").value || 0.01,
       architectures: $$("[data-aa]").filter((x) => x.checked).map((x) => x.dataset.aa),
       templates: $$("[data-atp]").filter((x) => x.checked).map((x) => { const [t, sz] = x.dataset.atp.split("|"); return { template: t, size: sz }; }),
@@ -1736,12 +1736,99 @@ route(/^\/automl\/capabilities$/, async (el) => {
       ${cap.ongoing.map((o) => `<tr><td>${esc(o.id)}</td><td class="small">${esc(o.tasks.join(", "))}</td><td class="small">${esc(o.phase)}</td><td class="small">${esc(o.sai || "none yet")}</td></tr>`).join("")}</tbody></table></div></div>`;
 });
 
-function paretoCard(d, prim) {
-  const lb = (d.leaderboard || []).filter((r) => r.objectives && r.objectives.length > 1);
-  if (!lb.length) return "";
-  const obj = (d.objectives || ["primary", "ram_bytes"])[1] || "resource";
-  const pts = lb.map((r) => ({ x: r.objectives[1], y: r.objectives[0], color: r.pareto ? "var(--c1)" : "var(--c3)", hollow: !r.feasible, star: r.pick, title: `trial ${r.trial} ${r.candidate}: ${prim} ${fmt(r.objectives[0], 4)}, ${obj} ${fmt(r.objectives[1])}` }));
-  return `<div class="card" style="margin-top:16px"><h2>Pareto front (${esc(prim)} vs ${esc(obj.replace("_", " "))})</h2>${scatter(pts, { w: 640, h: 240, xLabel: obj, yLabel: prim })}<div class="legend"><span><i style="background:var(--c1)"></i>on the front</span><span><i style="background:var(--c3)"></i>dominated</span><span>ring = the declared pick</span></div></div>`;
+/* Pareto view (round 18): INT8 metric vs the SAI-planned RAM / flash / latency of every evaluated configuration,
+   per board, the non-dominated front highlighted, board budget lines, hover details and "use this model". */
+const PARETO_UI = { axis: "ram_bytes", target: null, sel: null };
+const PARETO_AXES = { ram_bytes: "RAM", flash_bytes: "flash", latency_ms: "latency" };
+const paretoVal = (ax, v) => ax === "latency_ms" ? ms(v) : bytes(v);
+
+function paretoSvg(v, tg, ax) {
+  const T = v.targets[tg], f2 = new Set(((T.fronts || {})[ax] || {}).front || []);
+  const pts = v.points.filter((p) => p.metric != null && (p.costs[tg] || {})[ax] != null);
+  if (!pts.length) return `<div class="empty small">No configuration has a known ${esc(PARETO_AXES[ax])} on ${esc(tg)}.</div>`;
+  const w = 680, h = 300, pad = { l: 62, r: 16, t: 14, b: 40 };
+  const xs = pts.map((p) => p.costs[tg][ax]), ys = pts.map((p) => p.metric);
+  const lines = [];
+  const bud = (T.budget || {})[ax], lim = (T.limits || {})[ax];
+  const maxX = Math.max(...xs);
+  if (bud) lines.push({ x: bud, label: "board budget", color: "var(--bad)", off: bud > 2.5 * maxX });
+  if (lim) lines.push({ x: lim, label: "your limit", color: "var(--warn)", off: lim > 2.5 * maxX });
+  let x0 = 0, x1 = Math.max(maxX, ...lines.filter((l) => !l.off).map((l) => l.x)) * 1.08 || 1;
+  let y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (y0 === y1) { y0 -= 0.05; y1 += 0.05; }
+  const my = (y1 - y0) * 0.12; y0 -= my; y1 += my;
+  const X = (x) => pad.l + (x - x0) / (x1 - x0) * (w - pad.l - pad.r);
+  const Y = (y) => h - pad.b - (y - y0) / (y1 - y0) * (h - pad.t - pad.b);
+  const tick = (a, b, n = 4) => Array.from({ length: n + 1 }, (_, i) => a + (b - a) * i / n);
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" role="img" aria-label="${esc(v.metric)} vs ${esc(PARETO_AXES[ax])} on ${esc(tg)}" style="font-size:11px">`;
+  for (const t of tick(y0, y1)) s += `<line x1="${pad.l}" x2="${w - pad.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="var(--line)"/><text x="${pad.l - 6}" y="${Y(t) + 4}" text-anchor="end" fill="var(--muted)">${fmt(t, 3)}</text>`;
+  for (const t of tick(x0, x1)) s += `<text x="${X(t)}" y="${h - pad.b + 16}" text-anchor="middle" fill="var(--muted)">${esc(paretoVal(ax, t))}</text>`;
+  s += `<text x="${(w + pad.l) / 2}" y="${h - 6}" text-anchor="middle">${esc(PARETO_AXES[ax])} on ${esc(tg)} (SAI plan)</text><text x="12" y="${(h - pad.b) / 2}" transform="rotate(-90 12 ${(h - pad.b) / 2})" text-anchor="middle">${esc(v.metric)} (INT8)${v.lower_better ? " ↓ better" : ""}</text>`;
+  for (const l of lines.filter((q) => !q.off)) s += `<line x1="${X(l.x)}" x2="${X(l.x)}" y1="${pad.t}" y2="${h - pad.b}" stroke="${l.color}" stroke-dasharray="5 4" stroke-width="1.5"/><text x="${X(l.x) - 4}" y="${pad.t + 10}" text-anchor="end" fill="${l.color}">${esc(l.label)} ${esc(paretoVal(ax, l.x))}</text>`;
+  const fr = pts.filter((p) => f2.has(p.trial)).sort((a, b) => a.costs[tg][ax] - b.costs[tg][ax]);
+  if (fr.length > 1) {                     // the front as a staircase: what each extra byte / ms buys
+    let d = `M${X(fr[0].costs[tg][ax])},${Y(fr[0].metric)}`;
+    for (let i = 1; i < fr.length; i++) d += ` H${X(fr[i].costs[tg][ax])} V${Y(fr[i].metric)}`;
+    s += `<path d="${d}" fill="none" stroke="var(--c1)" stroke-width="1.5" opacity="0.7"/>`;
+  }
+  for (const p of pts) {
+    const cx = X(p.costs[tg][ax]), cy = Y(p.metric), on = f2.has(p.trial), c = on ? "var(--c1)" : "var(--muted)";
+    const shape = p.feasible ? `fill="${c}"` : `fill="none" stroke="${c}" stroke-width="1.6"`;
+    if (p.trial === v.frozen || (v.picked && v.picked.trial === p.trial)) s += `<circle cx="${cx}" cy="${cy}" r="10" fill="none" stroke="var(--c2)" stroke-width="2"/>`;
+    if (p.trial === PARETO_UI.sel) s += `<circle cx="${cx}" cy="${cy}" r="13" fill="none" stroke="var(--text)" stroke-width="1" stroke-dasharray="2 2"/>`;
+    s += `<circle data-ppt="${p.trial}" cx="${cx}" cy="${cy}" r="${on ? 6 : 4.5}" ${shape} opacity="${on ? 0.95 : 0.6}" style="cursor:pointer"><title>${esc(`trial ${p.trial} ${p.name}: ${v.metric} ${fmt(p.metric, 4)} · ${PARETO_AXES[ax]} ${paretoVal(ax, p.costs[tg][ax])}${on ? " · on the front" : ""}`)}</title></circle>`;
+  }
+  const off = lines.filter((q) => q.off).map((l) => `${l.label} ${paretoVal(ax, l.x)} (off the chart: every point is far below it)`);
+  return s + `</svg>${off.length ? `<div class="small muted">${esc(off.join(" · "))}</div>` : ""}`;
+}
+
+function paretoDetail(v, tg, p) {
+  if (!p) return `<span class="muted">Hover or click a point for its details.</span>`;
+  const T = v.targets[tg], c = p.costs[tg] || {};
+  const onAll = (T.front || []).includes(p.trial), dom = (T.dominated || {})[p.trial];
+  const q = p.qat != null ? ` · QAT ${fmt(p.qat, 4)}${p.qat_kept ? " (kept)" : " (not kept)"}` : "";
+  return `<b>${esc(p.name)}</b> <span class="muted">trial ${p.trial} · ${esc(p.stage)}</span><br>
+    ${esc(v.metric)} <b>${fmt(p.metric, 4)}</b> (${esc(p.basis)})${p.float != null ? ` · float ${fmt(p.float, 4)}` : ""}${p.ptq != null ? ` · PTQ ${fmt(p.ptq, 4)}` : ""}${q}<br>
+    ${esc(tg)}: ${bytes(c.ram_bytes)} RAM · ${bytes(c.flash_bytes)} flash · ${ms(c.latency_ms)}${c.fits_board === false ? ` <span class="badge b-bad">over board</span>` : ""}${p.feasible ? "" : ` <span class="badge b-bad" title="${esc(p.violations.join("; "))}">infeasible</span>`}<br>
+    ${onAll ? `<span class="badge b-info">on the front</span> (metric, ${esc(T.axes.join(", "))})` : dom != null ? `<span class="muted">dominated by trial ${esc(dom)}</span>` : `<span class="muted">a cost is unknown: on no front</span>`}
+    ${v.can_promote && p.feasible ? `<div style="margin-top:6px"><button class="btn sm primary" data-puse="${p.trial}">Use this model</button> <span class="small muted">freezes it as the selection (refit on all development data), like "Freeze the best feasible"</span></div>` : ""}`;
+}
+
+async function paretoView(jid, redraw) {
+  const box = $("#apar");
+  if (!box) return;
+  if (PARETO_UI.jid !== jid) Object.assign(PARETO_UI, { jid, sel: null, target: null });
+  let v;
+  try { v = await api(`/api/automl/studies/${jid}/pareto`); } catch (e) { box.innerHTML = ""; return; }
+  const tgs = Object.keys(v.targets || {});
+  if (!v.points.length) { box.innerHTML = ""; return; }
+  if (!tgs.length) { box.innerHTML = `<div class="card" style="margin-top:16px"><h2>Pareto view</h2><p class="small muted">No SAI cost was recorded for this study: start a study with a board selected so SAI plans every configuration.</p></div>`; return; }
+  if (!tgs.includes(PARETO_UI.target)) PARETO_UI.target = tgs[0];
+  const tg = PARETO_UI.target, ax = PARETO_UI.axis, T = v.targets[tg];
+  const byId = Object.fromEntries(v.points.map((p) => [p.trial, p]));
+  const fr = (T.front || []).map((t) => byId[t]).filter(Boolean).sort((a, b) => (a.costs[tg][ax] ?? 1e18) - (b.costs[tg][ax] ?? 1e18));
+  const pk = v.picked;
+  box.innerHTML = `<div class="card" style="margin-top:16px"><div class="row"><h2 style="margin:0">Pareto view</h2><span class="spacer"></span>
+      ${tgs.length > 1 ? `<label class="small">board <select id="ptg">${tgs.map((t) => `<option ${t === tg ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></label>` : `<span class="small muted">${esc(tg)}</span>`}
+      <span class="small">x axis ${Object.entries(PARETO_AXES).map(([k, l]) => `<button class="btn sm ${k === ax ? "primary" : ""}" data-pax="${k}">${l}</button>`).join(" ")}</span></div>
+    <p class="small muted">Every evaluated configuration: its INT8 ${esc(v.metric)} (development folds) against SAI's plan on the board. Filled blue: on the front for this axis (nothing more accurate and cheaper); grey: dominated; hollow: infeasible; orange ring: ${pk && pk.source === "frozen" ? "the frozen selection" : "the study's pick"}. ${(T.fronts[ax] || {}).missing && T.fronts[ax].missing.length ? `${T.fronts[ax].missing.length} configuration(s) without a known ${esc(PARETO_AXES[ax])} are not shown.` : ""}</p>
+    ${paretoSvg(v, tg, ax)}
+    <div id="pdet" class="small" style="min-height:58px;margin-top:6px">${paretoDetail(v, tg, byId[PARETO_UI.sel])}</div>
+    ${pk ? `<div class="small" style="margin-top:8px"><b>${pk.source === "frozen" ? "Frozen selection" : "The study picks"}: ${esc(pk.name)} (trial ${pk.trial})</b><ul style="margin:4px 0 0 18px">${pk.why.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>` : ""}
+    ${fr.length ? `<div class="tbl-wrap" style="margin-top:8px"><table class="t"><thead><tr><th>Front on ${esc(tg)} (metric, ${esc(T.axes.join(", "))})</th><th class="n">${esc(v.metric)}</th><th class="n">float / PTQ / QAT</th><th class="n">RAM</th><th class="n">flash</th><th class="n">latency</th><th></th></tr></thead><tbody>${fr.map((p) => `<tr><td><a href="#" data-psel="${p.trial}">${esc(p.name)}</a> <span class="small muted">trial ${p.trial} · ${esc(p.stage)}</span></td><td class="n">${fmt(p.metric, 4)}</td><td class="n small">${fmt(p.float, 4)} / ${fmt(p.ptq, 4)} / ${p.qat != null ? fmt(p.qat, 4) + (p.qat_kept ? "✓" : "") : "–"}</td><td class="n">${bytes(p.costs[tg].ram_bytes)}</td><td class="n">${bytes(p.costs[tg].flash_bytes)}</td><td class="n">${ms(p.costs[tg].latency_ms)}</td><td>${v.can_promote && p.feasible ? `<button class="btn sm" data-puse="${p.trial}">Use this model</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : ""}</div>`;
+  const bind = () => {
+    box.querySelectorAll("[data-puse]").forEach((b) => { b.onclick = () => busy(b, "Refitting…", async () => { await api(`/api/automl/studies/${jid}/freeze`, { json: { trial: +b.dataset.puse } }); redraw(); }); });
+  };
+  const show = (t) => { $("#pdet").innerHTML = paretoDetail(v, tg, byId[t]); bind(); };
+  box.querySelectorAll("[data-ppt]").forEach((c) => {
+    c.onmouseenter = () => show(+c.dataset.ppt);
+    c.onmouseleave = () => show(PARETO_UI.sel);
+    c.onclick = () => { PARETO_UI.sel = +c.dataset.ppt; paretoView(jid, redraw); };
+  });
+  box.querySelectorAll("[data-psel]").forEach((a) => { a.onclick = (e) => { e.preventDefault(); PARETO_UI.sel = +a.dataset.psel; paretoView(jid, redraw); }; });
+  box.querySelectorAll("[data-pax]").forEach((b) => { b.onclick = () => { PARETO_UI.axis = b.dataset.pax; paretoView(jid, redraw); }; });
+  if ($("#ptg")) $("#ptg").onchange = () => { PARETO_UI.target = $("#ptg").value; paretoView(jid, redraw); };
+  bind();
 }
 function calCard(c) {
   if (!c) return "";
@@ -1818,10 +1905,10 @@ route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
       ${(st.notes || []).map((n) => `<div class="callout info" style="margin-top:8px">${esc(n)}</div>`).join("")}
       ${d.leaderboard && d.leaderboard.length ? `<div class="card" style="margin-top:16px"><div class="row"><h2 style="margin:0">Leaderboard (development, mean over folds × seeds)</h2><span class="spacer"></span>${!st.frozen && j.status === "succeeded" ? `<button class="btn primary" id="afz">Freeze the best feasible</button>` : ""}</div>
         <div class="tbl-wrap"><table class="t"><thead><tr><th>#</th><th>Candidate</th><th class="n">${esc(prim)}</th><th class="n">worst group</th><th>Feasible</th><th>SAI resources</th><th>Config</th></tr></thead><tbody>
-        ${d.leaderboard.map((r) => `<tr class="${d.selection_manifest && d.selection_manifest.trial === r.trial ? "rec" : ""}"><td>${r.rank}</td><td><b>${esc((d.candidate_names || {})[r.candidate] || r.candidate)}</b>${(d.candidate_names || {})[r.candidate] ? ` <span class="badge b-info" title="${esc(r.candidate)}">your architecture</span>` : ""} ${DEPLOY_BADGE(r.deploy)}${r.pareto ? ` <span class="badge b-info">Pareto</span>` : ""}${r.pick ? ` <span class="badge b-acc">pick</span>` : ""}${r.teacher ? ` <span class="badge b-info" title="knowledge distillation">student of ${esc(r.teacher.candidate)}</span>` : ""}${r.members ? `<div class="small">${r.members.map((m) => `${esc(m.candidate)} ×${m.weight}`).join(" + ")}</div>` : ""}<div class="small muted">trial ${r.trial} · ${esc(r.stage)}${r.config && r.config.window ? ` · window ${r.config.window}` : ""}${r.config && r.config.decimate > 1 ? ` ÷${r.config.decimate}` : ""}</div></td><td class="n">${fmt(r.primary, 4)} <span class="small muted">± ${fmt(r.primary_std, 3)}</span><div class="small muted">${esc(r.metric_basis || "float")}${r.primary_int8 != null ? ` · float ${fmt(r.primary_float, 4)}` : ""}${r.primary_robust != null && !String(r.metric_basis || "").startsWith("robust") ? ` · robust ${fmt(r.primary_robust, 4)}` : ""}${r.augmented ? ` · <span title="trained with field variation">aug</span>` : ""}</div></td><td class="n">${fmt(r.worst_group, 4)}</td><td>${r.feasible ? `<span class="badge b-ok">yes</span>` : `<span class="badge b-bad" title="${esc(r.violations.join("; "))}">no</span>`}</td><td>${res(r)}</td><td class="small mono" style="word-break:break-all;max-width:320px">${r.members ? `members: trials ${r.members.map((m) => m.trial).join(", ")}` : esc(JSON.stringify(r.config))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
+        ${d.leaderboard.map((r) => `<tr class="${d.selection_manifest && d.selection_manifest.trial === r.trial ? "rec" : ""}"><td>${r.rank}</td><td><b>${esc((d.candidate_names || {})[r.candidate] || r.candidate)}</b>${(d.candidate_names || {})[r.candidate] ? ` <span class="badge b-info" title="${esc(r.candidate)}">your architecture</span>` : ""} ${DEPLOY_BADGE(r.deploy)}${r.pareto ? ` <span class="badge b-info">Pareto</span>` : ""}${r.pick ? ` <span class="badge b-acc">pick</span>` : ""}${r.teacher ? ` <span class="badge b-info" title="knowledge distillation">student of ${esc(r.teacher.candidate)}</span>` : ""}${r.members ? `<div class="small">${r.members.map((m) => `${esc(m.candidate)} ×${m.weight}`).join(" + ")}</div>` : ""}<div class="small muted">trial ${r.trial} · ${esc(r.stage)}${r.config && r.config.window ? ` · window ${r.config.window}` : ""}${r.config && r.config.decimate > 1 ? ` ÷${r.config.decimate}` : ""}</div></td><td class="n">${fmt(r.primary, 4)} <span class="small muted">± ${fmt(r.primary_std, 3)}</span><div class="small muted">${esc(r.metric_basis || "float")}${r.primary_int8 != null ? ` · float ${fmt(r.primary_float, 4)}` : ""}${r.qat && r.qat.folds_ran ? ` · PTQ ${fmt(r.qat.ptq_same_folds, 4)} → QAT ${fmt(r.qat.qat, 4)} <span title="${esc((r.qat.reasons || []).join("; "))}">(kept on ${r.qat.folds_kept}/${r.qat.folds} folds, ${fmt(r.qat.seconds, 1)} s)</span>` : ""}${r.primary_robust != null && !String(r.metric_basis || "").startsWith("robust") ? ` · robust ${fmt(r.primary_robust, 4)}` : ""}${r.augmented ? ` · <span title="trained with field variation">aug</span>` : ""}</div></td><td class="n">${fmt(r.worst_group, 4)}</td><td>${r.feasible ? `<span class="badge b-ok">yes</span>` : `<span class="badge b-bad" title="${esc(r.violations.join("; "))}">no</span>`}</td><td>${res(r)}</td><td class="small mono" style="word-break:break-all;max-width:320px">${r.members ? `members: trials ${r.members.map((m) => m.trial).join(", ")}` : esc(JSON.stringify(r.config))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
       ${d.advisor && ((d.advisor.notes || []).length || Object.keys(d.advisor.accepted || {}).length || (d.advisor.rejected || []).length) ? `<div class="card" style="margin-top:16px"><h2>Advisor</h2>${(d.advisor.notes || []).map((n) => `<p class="small">• ${esc(n)}</p>`).join("")}<p class="small">Applied: ${Object.keys(d.advisor.accepted || {}).length ? Object.entries(d.advisor.accepted).map(([k, v]) => `<code>${esc(k)} = ${esc(JSON.stringify(v))}</code>`).join(" ") : "nothing"}${(d.advisor.rejected || []).length ? ` · rejected: ${esc(d.advisor.rejected.join("; "))}` : ""}</p></div>` : ""}
       ${d.leaderboard && d.leaderboard.length && j.status === "succeeded" ? `<div class="card" style="margin-top:16px"><div class="row"><h2 style="margin:0">Review</h2><span class="spacer"></span><button class="btn sm" id="axp">Explain the results</button><button class="btn sm" id="ali">Find suspicious labels</button></div><div id="axpo" class="small" style="margin-top:8px"></div><div id="alio"></div></div>` : ""}
-      ${paretoCard(d, prim)}
+      <div id="apar"></div>
       ${d.selection_manifest ? `<div class="card" style="margin-top:16px"><h2>Frozen selection</h2>${calCard(d.selection_manifest.calibration)}<p class="small">Trial ${d.selection_manifest.trial}: <b>${esc(d.selection_manifest.candidate)}</b> · development ${esc(prim)} ${fmt(d.selection_manifest.dev_primary, 4)} · refit on all development data (${esc(JSON.stringify(d.selection_manifest.refit))})</p>
         <div class="row">${d.final_test_metrics ? "" : `<button class="btn primary" id="aev">Open the sealed test (once)</button>`}${d.selection_manifest.ensemble ? (d.selection_manifest.deploy.sai ? `<button class="btn primary" id="aepkg">Build the ensemble on one board</button>` + d.selection_manifest.ensemble.members.map((m, i) => `<button class="btn" data-mem="${i}">Build ${esc(m.candidate)} with SAI</button>`).join("") + `<span class="small muted">one project per member, then the multi-model build (one shared workspace) starts by itself</span>${(d.packages || []).map((k) => `<div class="small">Package ${esc(k.id)}: ${esc(k.status)}${k.multimodel_job ? ` · <a href="#/job/${esc(k.multimodel_job)}">multi-model build</a>` : ""} · projects ${k.member_jobs.map((m) => `<a href="#/job/${esc(m)}">${esc(m)}</a>`).join(", ")}${k.error ? ` · <span style="color:var(--bad)">${esc(k.error)}</span>` : ""}</div>`).join("")}` : `<span class="small muted">A member has no SAI lowering yet: the ensemble exports natively.</span>`) : d.selection_manifest.deploy.sai ? `<button class="btn" id="aprj">Build it with SAI (new project)</button>` : d.selection_manifest.deploy.c ? `<button class="btn" id="acpkg">Build the C forecaster package</button><span class="small muted">runtime + model header + test vectors, checked against the engine on the server</span><div id="acpkgo" class="small"></div>` : `<span class="small muted">This family has no SAI lowering yet (ongoing): it cannot become an MCU project.</span>`}</div>
         ${d.final_test_metrics ? testCard(d.final_test_metrics, prim) : ""}</div>` : ""}
@@ -1829,6 +1916,7 @@ route(/^\/automl\/(job_[0-9a-f]+)$/, async (el, jid) => {
       ${d.trials ? `<div class="card" style="margin-top:16px"><h2>Trials</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Id</th><th>Stage</th><th>Candidate</th><th>Status</th><th class="n">${esc(prim)}</th><th class="n">Wall</th><th>Config / reason</th></tr></thead><tbody>
         ${d.trials.map((t) => `<tr><td>${t.id}</td><td class="small">${esc(t.stage)}</td><td>${esc((d.candidate_names || {})[t.candidate] || t.candidate)}</td><td><span class="badge ${t.status === "COMPLETED" ? "b-ok" : t.status === "SKIPPED" ? "" : t.status === "PRUNED" ? "b-info" : t.status === "FAILED" ? "b-bad" : "b-warn"}">${esc(t.status)}</span></td><td class="n">${t.primary != null ? fmt(t.primary, 4) : ""}</td><td class="n">${t.cost ? fmt(t.cost.wall_s, 1) + " s" : ""}</td><td class="small mono" style="word-break:break-all;max-width:420px">${esc(t.reason || (t.config && t.config.members ? "members: trials " + t.config.members.map((m) => `${m.trial} ×${m.weight}`).join(", ") : JSON.stringify(t.config || {})))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}`;
     if ($("#fcv")) forecastView(jid, null);
+    if (d.leaderboard && d.leaderboard.length) paretoView(jid, draw);
     if ($("#afz")) $("#afz").onclick = () => busy($("#afz"), "Refitting…", async () => { await api(`/api/automl/studies/${jid}/freeze`, { json: {} }); draw(); });
     if ($("#aev")) $("#aev").onclick = () => { if (!confirm("Open the sealed test set? It can be used once; later changes need a new study.")) return; busy($("#aev"), "Evaluating…", async () => { await api(`/api/automl/studies/${jid}/evaluate`, { method: "POST" }); draw(); }); };
     if ($("#aprj")) $("#aprj").onclick = () => busy($("#aprj"), "Creating…", async () => { const r = await api(`/api/automl/studies/${jid}/project`, { json: {} }); location.hash = `#/job/${r.job.id}`; });

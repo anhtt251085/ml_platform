@@ -272,6 +272,19 @@ def validate(raw: dict) -> dict:
     q.setdefault("calibration_examples", 256)
     q.setdefault("qat_epochs", 3)
     q.setdefault("research_bits", [])
+    q.setdefault("qat", "always" if q.get("mode") == "qat" else "auto")   # round 18: auto | always | off
+    q.setdefault("qat_min_drop", 0.01)
+    q.setdefault("qat_min_steps", 200)            # small data: at least this many QAT optimiser steps
+    if not isinstance(q["qat_min_steps"], int) or isinstance(q["qat_min_steps"], bool) or \
+            not 0 <= q["qat_min_steps"] <= 100000:
+        p.append("quantization.qat_min_steps: an integer in [0, 100000]")
+    if q["qat"] not in ("auto", "always", "off"):
+        p.append("quantization.qat: auto (fine-tune when INT8 loses more than qat_min_drop), always or off")
+    if not isinstance(q["qat_min_drop"], (int, float)) or isinstance(q["qat_min_drop"], bool) or \
+            not 0 <= q["qat_min_drop"] <= 1:
+        p.append("quantization.qat_min_drop: a number in [0, 1] (metric units; relative for error metrics)")
+    if not isinstance(q["qat_epochs"], int) or isinstance(q["qat_epochs"], bool) or not 1 <= q["qat_epochs"] <= 100:
+        p.append("quantization.qat_epochs: an integer in [1, 100]")
     if not isinstance(q["research_bits"], list) or any(b not in (4,) for b in q["research_bits"]):
         p.append("quantization.research_bits: [] or [4] (simulated INT4 weights, reported next to INT8, never selected on)")
     if q["mode"] not in ("none", "ptq", "qat"):

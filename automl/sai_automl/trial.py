@@ -22,11 +22,10 @@ import numpy as np
 
 from . import metrics as M
 from . import preprocess, registry
-from .config import LOWER_IS_BETTER, task_family
+from .config import LOWER_IS_BETTER
 
 # ---- development / sealed data handles ---------------------------------------------------------------------------
 def save_subset(ds, rows: np.ndarray, path: Path):
-    from .data import Dataset  # noqa: F401
     rows = np.asarray(rows, np.int64)
     arrays = {"target": ds.target[rows], "source_rows": rows}
     for k in ("entity", "run", "time", "weight"):
@@ -211,6 +210,92 @@ def weight_note(cand, ad, weight) -> str | None:
     return f"ignored: {cand.id} does not take sample weights"
 
 
+QAT_MIN_DROP = 0.01          # auto: fine-tune when INT8 loses more than this (metric units; relative for errors)
+
+
+def qat_mode(q: dict) -> str:
+    """auto | always | off (quantization.qat; the legacy quantization.mode "qat" means always)."""
+    m = q.get("qat")
+    if m in ("auto", "always", "off"):
+        return m
+    return "always" if q.get("mode") == "qat" else "auto"
+
+
+def qat_step(ad, qa, train, decide, Xva, config, budget, q, task, n_classes, rul, primary, lower, fold_t0):
+    """Round 18: quantization-aware fine-tuning of one fold's fitted model, kept only when it helps.
+
+    The trigger and the keep decision are measured on the fold's early-stopping part (`decide`, held out of the
+    fit, never the scored validation fold): auto fine-tunes when the INT8 twin loses more than
+    quantization.qat_min_drop against float there; the fine-tuned copy replaces the model only when its own INT8
+    twin scores strictly better than the PTQ twin there. The fine-tune runs on a copy, within what is left of the
+    fold's time share (the study's deadline included), so a study's budget is never exceeded for it.
+    Returns (record, (adapter, twin) to keep or None)."""
+    import copy
+
+    from .adapters.quant import drop, int8_twin
+    mode = qat_mode(q)
+    rec = {"mode": mode, "ran": False}
+    if mode == "off":
+        rec["reason"] = "off"
+        return rec, None
+    if not callable(getattr(ad, "qat_finetune", None)):
+        rec["reason"] = "this model's trainer has no QAT"
+        return rec, None
+    if decide is None:
+        rec["reason"] = "no held-out part of the fold's training data to decide on"
+        return rec, None
+    Xd, yd = decide
+    val = lambda p_: M.value(M.compute(task, yd, p_, n_classes, rul), primary)      # noqa: E731
+    f_d, p_d = val(ad.predict(Xd, output_kind="auto")), val(qa.predict(Xd, output_kind="auto"))
+    thr = float(q.get("qat_min_drop", QAT_MIN_DROP))
+    d = drop(f_d, p_d, lower, relative=lower)
+    rec.update(decide_float=f_d, decide_ptq=p_d, decide_drop=d, threshold=thr)
+    if mode == "auto" and (d is None or d <= thr):
+        rec["reason"] = ("INT8 metric undefined on the decision part" if d is None else
+                         f"PTQ loses {d:.4g} <= {thr:g}: not needed")
+        return rec, None
+    deadline = min(fold_t0 + float(budget.get("max_seconds", 1e9)), float(budget.get("deadline") or 1e18))
+    if time.time() >= deadline:
+        rec["reason"] = "no time left in this trial's budget"
+        return rec, None
+    qad = copy.deepcopy(ad)
+    info = qad.qat_finetune(train, config, {"qat_epochs": int(q.get("qat_epochs", 3)), "deadline": deadline,
+                                           "qat_min_steps": int(q.get("qat_min_steps", 0)),
+                                           "seed": budget.get("seed", 0),
+                                           "calibration_examples": int(q.get("calibration_examples", 256))})
+    if not info.get("epochs"):
+        rec["reason"] = "no time left in this trial's budget"
+        return rec, None
+    qqa, _ = int8_twin(qad, train[0], int(q.get("calibration_examples", 256)))
+    q_d = val(qqa.predict(Xd, output_kind="auto"))
+    better = q_d is not None and (p_d is None or ((q_d < p_d) if lower else (q_d > p_d)))
+    rec.update(ran=True, kept=bool(better), decide_qat=q_d, epochs=info["epochs"], seconds=info["seconds"],
+               stopped=info.get("stopped"), pred_qat=qqa.predict(Xva, output_kind="auto"),
+               reason="QAT INT8 better on the decision part" if better else
+               "QAT INT8 not better on the decision part: PTQ model kept")
+    return rec, ((qad, qqa) if better else None)
+
+
+def qat_summary(fold_rows: list, primary: str, q: dict) -> dict | None:
+    """Per trial: PTQ and QAT INT8 (validation folds; QAT only where it ran), folds where QAT ran / was kept."""
+    recs = [r.get("qat") for r in fold_rows if r.get("qat") is not None]
+    if not recs:
+        return None
+    ptq = [r["int8_ptq_" + primary] for r in fold_rows if r.get("int8_ptq_" + primary) is not None]
+    pairs = [(r["int8_ptq_" + primary], r["int8_qat_" + primary]) for r in fold_rows
+             if r.get("int8_qat_" + primary) is not None and r.get("int8_ptq_" + primary) is not None]
+    ran = [x for x in recs if x.get("ran")]
+    kept = [x for x in ran if x.get("kept")]
+    mean = lambda v: float(np.mean(v)) if v else None      # noqa: E731
+    return {"mode": qat_mode(q), "folds": len(recs), "folds_ran": len(ran), "folds_kept": len(kept),
+            "kept": len(kept) * 2 > len(recs), "seconds": round(sum(x.get("seconds") or 0 for x in ran), 3),
+            "epochs": max([x.get("epochs") or 0 for x in ran] or [0]),
+            "ptq": mean(ptq),                                   # PTQ INT8, every fold
+            "qat": mean([b for _, b in pairs]),                 # QAT INT8, folds where it ran (kept or not)
+            "ptq_same_folds": mean([a for a, _ in pairs]),      # PTQ INT8 on those folds (paired with qat)
+            "reasons": sorted({x.get("reason") for x in recs if x.get("reason")})}
+
+
 def run_trial(spec: dict) -> dict:
     """spec: {trial_id, study_dir, cfg, candidate, config, folds, seeds, fidelity, budget, dev_data, prune}."""
     from . import calibration as CAL
@@ -286,6 +371,7 @@ def run_trial(spec: dict) -> dict:
                     cal_part = _subset(ex_tr, cal_idx)
                     ex_tr = _subset(ex_tr, fit_idx)
                 ad = make_adapter(cand, ds, cfg)
+                fold_t0 = time.time()
                 ex_es = None                       # early stopping: an inner part of the training part, never `va`
                 if iterative(cand, ad):
                     sp_ = early_stopping_split(ex_tr, EARLY_STOP_FRACTION, int(seed) * 1000 + fi)
@@ -303,7 +389,7 @@ def run_trial(spec: dict) -> dict:
                           "max_seconds": min(spec["budget"].get("trial_seconds", 1800),
                                              max(1.0, (spec["budget"].get("deadline") or 1e18) - time.time()))
                           / max(1, len(spec["folds"]) * len(spec["seeds"])),
-                          "qat_epochs": int(q.get("qat_epochs", 3)) if q.get("mode") == "qat" else 0}
+                          "qat_epochs": 0}            # QAT runs after the fit, kept only when it helps (round 18)
                 if ex_tr.weight is not None:
                     budget["sample_weight"] = np.asarray(ex_tr.weight, np.float64)
                 first = fi == 0 and seed == spec["seeds"][0]
@@ -345,10 +431,20 @@ def run_trial(spec: dict) -> dict:
                     info = {**info, "early_stopping": f"inner split of the fold's training part ({len(Xes)} examples)"}
                 pred = ad.predict(Xva, output_kind="auto")
                 pred_q = None
+                qrec = None
                 if do_q:
-                    from .adapters.quant import int8_copy
-                    qa, _ = int8_copy(ad, Xtr, int(q.get("calibration_examples", 256)))
+                    from .adapters.quant import int8_copy, int8_twin
+                    qa, _ = int8_twin(ad, Xtr, int(q.get("calibration_examples", 256)))
                     pred_q = qa.predict(Xva, output_kind="auto")
+                    if not is_anom:
+                        qrec, kept = qat_step(ad, qa, (Xtr, ytr), (Xes, ex_es.y) if Xes is not None else None,
+                                              Xva, spec["config"], budget, q, task, n_classes, rul, primary, lower,
+                                              fold_t0)
+                        if qrec.get("ran"):
+                            qrec["pred_ptq"] = pred_q
+                            if kept is not None:
+                                ad, qa = kept
+                                pred_q = qrec["pred_qat"]
                 pred_q4 = None
                 if do_q and 4 in (q.get("research_bits") or []) and not is_anom:
                     qa4, _ = int8_copy(ad, Xtr, int(q.get("calibration_examples", 256)), weight_bits=4)
@@ -373,6 +469,15 @@ def run_trial(spec: dict) -> dict:
                        "fit": info, "time": time.time() - t0}
                 if mq is not None:
                     row["int8_" + primary] = M.value(mq, primary)
+                if qrec is not None:               # round 18: PTQ and QAT INT8 on this validation fold, both measured
+                    if qrec.get("ran"):
+                        row["int8_ptq_" + primary] = M.value(M.compute(task, ex_va.y, qrec.pop("pred_ptq"), n_classes,
+                                                                       rul), primary)
+                        row["int8_qat_" + primary] = M.value(M.compute(task, ex_va.y, qrec.pop("pred_qat"), n_classes,
+                                                                       rul), primary)
+                    else:
+                        row["int8_ptq_" + primary] = row.get("int8_" + primary)
+                    row["qat"] = qrec
                 if pred_q4 is not None:
                     row["int4_" + primary] = M.value(M.compute(task, ex_va.y, pred_q4, n_classes, rul), primary)
                 if robust_sel and not is_anom:          # declared basis: mean of clean + field perturbations
@@ -410,6 +515,7 @@ def run_trial(spec: dict) -> dict:
         if not vals:
             return {"status": "FAILED", "reason": f"{primary} undefined on every fold", "rungs": rung_values}
         qvals = [r.get("int8_" + primary) for r in fold_rows if r.get("int8_" + primary) is not None]
+        qat_sum = qat_summary(fold_rows, primary, q)
         q4 = [r["int4_" + primary] for r in fold_rows if r.get("int4_" + primary) is not None]
         rob = [r["robust_" + primary] for r in fold_rows if r.get("robust_" + primary) is not None]
         agg = {}
@@ -437,8 +543,10 @@ def run_trial(spec: dict) -> dict:
                 "primary_int8": p_int8, "primary_int4": float(np.mean(q4)) if q4 else None,
                 "primary_robust": float(np.mean(rob)) if rob else None, "augmented": augmenting(cfg, spec["config"]),
                 "perturbation_problems": rb_problems or None,
-                "metric_basis": basis or ("int8 (simulated PTQ" + (" + QAT)" if q.get("mode") == "qat" else ")")
-                                          if use_int8 else "float"),
+                "primary_int8_ptq": (qat_sum or {}).get("ptq"), "primary_int8_qat": (qat_sum or {}).get("qat"),
+                "qat": qat_sum,
+                "metric_basis": basis or (("int8 (simulated PTQ + QAT)" if (qat_sum or {}).get("folds_kept")
+                                           else "int8 (simulated PTQ)") if use_int8 else "float"),
                 "first_fold": fold_rows[0][primary], "metrics": agg, "per_group": pg,
                 "worst_group": M.worst_group(pg, primary, lower) if pg else None, "folds": len(folds),
                 "seeds": spec["seeds"], "n_examples": len(oof["id"]), "fit": info, "rungs": rung_values,

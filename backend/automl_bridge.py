@@ -258,7 +258,7 @@ def handle_for(dataset_id: str, meta: dict) -> tuple[dict, str]:
 
 
 def study_config(job_id: str, p: dict, task: str) -> dict:
-    eng = engine()  # noqa: F841 - ensures the package is importable before validation
+    engine()  # ensures the package is importable before validation
     tpl = p.get("_template") or {}
     fs, hop = (tpl.get("input") or {}).get("sample_rate_hz"), tpl.get("hop")
     cfg = {"schema_version": 1, "study": job_id, "task": task,
@@ -283,7 +283,11 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
                          "ensemble": bool(p.get("ensemble")) and task not in ("anomaly_detection", "forecasting"),
                          "distill": bool(p.get("distill")) and task not in ("anomaly_detection", "forecasting")},
            "quantization": {"mode": p.get("quantization") or "ptq", "select_on": "int8",
-                            "research_bits": [4] if p.get("int4") and (p.get("quantization") or "ptq") != "none" else []},
+                            "research_bits": [4] if p.get("int4") and (p.get("quantization") or "ptq") != "none" else [],
+                            # round 18: QAT when INT8 loses more than qat_min_drop (auto), always, or off
+                            "qat": p.get("qat") or ("always" if p.get("quantization") == "qat" else "auto"),
+                            "qat_min_drop": float(p["qat_min_drop"]) if p.get("qat_min_drop") is not None else 0.01,
+                            "qat_epochs": int(p.get("qat_epochs") or 3)},
            "calibration": {"anomaly_far": float(p.get("anomaly_far") or 0.01)},
            "robustness": {"extra": {"physics_field_variation": "backend.automl_bridge:field_variation"},
                           "select_on": "mean_perturbed" if p.get("robust_select") else "clean"},
@@ -622,3 +626,60 @@ def pipeline_org(job_id: str) -> str | None:
     with db.conn() as c:
         r = c.execute("SELECT org_id FROM jobs WHERE id=?", (job_id,)).fetchone()
     return r[0] if r else None
+
+
+# ---- Pareto view (round 18) -------------------------------------------------------------------------------------
+def pareto(st, frozen: dict | None = None) -> dict:
+    """The study's points (INT8 metric vs the SAI-planned RAM / flash / latency of every evaluated configuration),
+    the non-dominated fronts per target (sai_automl.pareto), the board budget lines and the study's choice with why.
+    `frozen`: the selection manifest when the selection is frozen."""
+    engine()
+    from sai_automl import pareto as P
+    pts = P.study_points(st)
+    names = {m["id"]: (m.get("options") or {}).get("name") for m in st.cfg.get("models") or []
+             if isinstance(m, dict) and (m.get("options") or {}).get("name")}
+    for p in pts:
+        p["name"] = names.get(p["candidate"]) or p["candidate"]
+    fr = P.fronts(pts, st.lower_better)
+    cons = st.cfg.get("constraints") or {}
+    for tg, f in fr.items():
+        b = (sai_engine.TARGETS.get(tg) or {}).get("budget") or {}
+        f["budget"] = {"ram_bytes": (b["workspace"] + b.get("stack", 0)) if b.get("workspace") else None,
+                       "flash_bytes": b.get("flash"), "latency_ms": None,
+                       "note": "board AI arena + stack reserve (RAM), AI ROM budget (flash)"}
+        f["limits"] = {"ram_bytes": cons.get("max_ram_bytes"), "flash_bytes": cons.get("max_flash_bytes"),
+                       "latency_ms": cons.get("max_latency_ms")}
+    rule = st.cfg["selection"].get("pick", "primary")
+    by_id = {p["trial"]: p for p in pts}
+    if frozen:
+        chosen, source = by_id.get(frozen.get("trial")), "frozen"
+    else:
+        chosen, source = next((p for p in pts if p["pick"]), None), "pick rule"
+    picked = None
+    if chosen:
+        basis = "INT8" if chosen["basis"] == "int8" else chosen["basis"]
+        if source == "frozen":
+            why = [f"frozen selection: trial {chosen['trial']} ({chosen['name']})"]
+        elif rule == "pareto_knee":
+            why = ["pick rule pareto_knee: the point of the front over " + ", ".join(st.objectives)
+                   + " closest to the ideal point (each objective scaled to the front's range)"]
+        else:
+            why = [f"pick rule primary: the best {basis} {st.primary} among feasible configurations "
+                   "(ties: worst group, training cost, name)"]
+        on = {}
+        for tg, f in fr.items():
+            if chosen["trial"] in f["front"]:
+                on[tg] = True
+                why.append(f"{tg}: on the front (" + ", ".join(["metric"] + f["axes"]) + ")")
+            elif chosen["trial"] in f["dominated"]:
+                on[tg] = False
+                d = by_id[f["dominated"][chosen["trial"]]]
+                why.append(f"{tg}: dominated by trial {d['trial']} ({d['name']}), at least as good on every axis "
+                           "and better on one; use it from the Pareto view if that trade-off suits you")
+            else:
+                on[tg] = None
+                why.append(f"{tg}: a cost is unknown, so it is on no front")
+        picked = {"trial": chosen["trial"], "candidate": chosen["candidate"], "name": chosen["name"],
+                  "source": source, "rule": rule, "on_front": on, "why": why}
+    return {"metric": st.primary, "lower_better": st.lower_better, "axes": list(P.AXES), "points": pts,
+            "targets": fr, "picked": picked, "frozen": (frozen or {}).get("trial")}

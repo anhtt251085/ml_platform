@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sai-automl"
-version = "0.18.0"
+version = "0.19.0"
 description = "AutoML research engine: local-first, reproducible, leakage-safe, target-agnostic (the SAI Platform is one host)"
 license = {text = "Proprietary - TLA Lab. All rights reserved."}
 requires-python = ">=3.10"

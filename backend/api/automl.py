@@ -37,6 +37,9 @@ class AutoMLIn(BaseModel):
     objectives: list[str] = []                # extra objectives: ram_bytes, flash_bytes, latency_ms (N2)
     pick: str = "primary"                     # primary | pareto_knee
     quantization: str = "ptq"                 # none | ptq | qat (N3)
+    qat: str | None = None                    # round 18: auto (INT8 loses > qat_min_drop) | always | off
+    qat_min_drop: float | None = None         # auto threshold in metric units (0.01 = 1 point of accuracy)
+    qat_epochs: int | None = None             # QAT fine-tune epochs (default 3)
     front_end: dict = {}                      # {"window": [...], "decimate": [...]} (N5)
     anomaly_far: float = 0.01                 # target false-alarm rate per window (N6 / N7)
     ensemble: bool = False                    # resource-aware post-hoc ensemble (X2)
@@ -173,6 +176,23 @@ def automl_freeze(jid: str, body: dict | None = None, u: dict = Depends(auth.req
         _bad(e)
     auth.audit(u, "automl_frozen", jid, {"trial": man["trial"], "candidate": man["candidate"]})
     return man
+
+
+@app.get("/api/automl/studies/{jid}/pareto")
+def automl_pareto(jid: str, u: dict = Depends(auth.require("research"))):
+    """Round 18: every evaluated configuration's INT8 metric against its SAI-planned RAM / flash / latency per
+    target, the non-dominated fronts, the board budget lines and which point the study picked and why."""
+    from .. import automl_bridge
+    j = _automl_job(jid, u)
+    try:
+        st = automl_bridge.open_study(jid)
+    except Exception:                         # noqa: BLE001 - not created yet (queued) or failed before the split
+        raise HTTPException(409, "the study has no results yet") from None
+    import json as _json
+    f = st.dir / "selection_manifest.json"
+    out = automl_bridge.pareto(st, _json.loads(f.read_text()) if f.exists() else None)
+    out["can_promote"] = j["status"] == "succeeded" and not f.exists()
+    return out
 
 
 @app.post("/api/automl/studies/{jid}/evaluate")
@@ -387,6 +407,14 @@ def dataset_relabeled_copy(did: str, body: RelabelIn, u: dict = Depends(auth.cur
     return {"id": new["id"], "name": new["name"], "changes": len(done)}
 
 
+def _project_qat(cfg: dict, man: dict) -> str:
+    """The project's QAT setting from the study: off when the study turned it off, always when the frozen model was
+    fine-tuned with QAT, else the pipeline's auto rule (INT8 loses more than 1 point)."""
+    if ((cfg.get("quantization") or {}).get("qat")) == "off":
+        return "off"
+    return "always" if "QAT" in str((man.get("refit") or {}).get("quantization") or "") else "auto"
+
+
 @app.post("/api/automl/studies/{jid}/project")
 def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.require("research"))):
     """A platform project from the frozen selection: the winning architecture trains, compiles with SAI and is
@@ -485,7 +513,10 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
                     dataset_id=dataset_id, targets=targets, sizes=["small"], goal="balanced",
                     custom_variants={"small": spec["layers"]}, preprocess=pre,
                     training={"lr": man["config"].get("lr", 1e-3), "batch_size": man["config"].get("batch", 64),
-                              "weight_decay": man["config"].get("weight_decay", 1e-4)})
+                              "weight_decay": man["config"].get("weight_decay", 1e-4),
+                              # round 18: the study's QAT decision carries over (the pipeline still keeps QAT only
+                              # when its INT8 beats PTQ on validation)
+                              "qat": _project_qat(st.cfg, man)})
     pin.automl_calibration = man.get("calibration") or {}      # N7 constants ship in the package
     te = man.get("distilled_from")
     if te:                                     # the project keeps the distillation (teacher on its train split)
