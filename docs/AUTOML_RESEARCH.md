@@ -445,7 +445,7 @@ cheaper per inference than that CNN.
   (Beef, Coffee: 28-30 windows) make some per-dataset numbers coarse.
 - **Production readiness:** PostgreSQL, object storage, backup / restore drill and load test: see docs/OPERATIONS.md.
 
-### Round 17: smarter defaults
+### Round 17 (engine 0.18.0): smarter defaults
 
 - **Benchmark winner first:** on sequence classification / regression studies the defaults stage tries integer
   MiniRocket with the benchmark configuration (6,720 features, 5 % kept by unit pruning, max dilation 8) before the
