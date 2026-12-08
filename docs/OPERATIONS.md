@@ -99,6 +99,19 @@ the workers (priority above training), never in the API request; the run stays `
 - Suggested schedule: nightly backup kept 14 days, weekly kept 3 months; PostgreSQL point-in-time recovery from the
   managed service in addition; object-store versioning on.
 
+## Monitoring (`docs/OBSERVABILITY.md`)
+
+- **Probes:** `/healthz` (liveness, no database) and `/readyz` (database, migrations at head, data directory
+  writable, object store when configured; 503 with the failing checks). `/api/health` is unchanged.
+- **Metrics:** set `SAI_PLATFORM_METRICS_TOKEN` and scrape `/metrics` with `Authorization: Bearer <token>` (without
+  the token `/metrics` is 404). Workers serve their own on `SAI_PLATFORM_METRICS_PORT`; several uvicorn processes in
+  one container need `PROMETHEUS_MULTIPROC_DIR`. Scrape config, alert rules (`deploy/prometheus/`) and a Grafana
+  dashboard (`deploy/grafana/`) are in the repository.
+- **Logs:** `SAI_PLATFORM_LOG_FORMAT=json` for one JSON object per line; every response has an `X-Request-ID` that
+  the jobs it creates and the worker log lines for them carry. Secrets are redacted in both formats.
+- **Worker heartbeats:** every worker thread refreshes its row in the `workers` table every 30 s (Admin > Health &
+  queue lists them); `sai_platform_worker_capacity{kind}` shows a kind no live worker takes (e.g. `boardprep`).
+
 ## Load test (`tools/load_test.py`)
 
     python tools/load_test.py --url https://staging.example --users 50 --seconds 300 --email ... --password ...

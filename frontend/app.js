@@ -2291,6 +2291,25 @@ route(/^\/security$/, async (el) => {
   await draw();
 });
 
+/* the Admin console's "Health & queue" tab: readiness checks, workers, queue age, board farm, this API process */
+function adminHealthCard(h) {
+  const c = h.cluster || {}, rd = h.readiness || { checks: {} }, http = (h.process || {}).http || {}, pool = (h.process || {}).db_pool;
+  const badge = (ok, t) => `<span class="badge ${ok ? "b-ok" : "b-bad"}">${esc(t)}</span>`;
+  const secs = (s) => (s >= 3600 ? `${(s / 3600).toFixed(1)} h` : s >= 60 ? `${Math.round(s / 60)} min` : `${Math.round(s || 0)} s`);
+  const queued = c.jobs ? Object.values(c.jobs).reduce((a, x) => a + x.queued, 0) : 0;
+  const oldest = c.oldest_queued_s ? Object.entries(c.oldest_queued_s).sort((a, b) => b[1] - a[1])[0] : null;
+  const req = http.requests || {}, total = Object.values(req).reduce((a, v) => a + v, 0);
+  const noCap = c.worker_capacity && c.jobs ? Object.keys(c.jobs).filter((k) => c.jobs[k].queued && !c.worker_capacity[k]) : [];
+  return `<div class="card" style="margin-bottom:16px"><h2>Platform health</h2>
+    <p class="small">${badge(rd.ready, rd.ready ? "ready" : "not ready")} ${Object.entries(rd.checks).map(([k, v]) => `${badge(v.ok, k.replace("_", " "))}${v.error ? ` <span class="small muted">${esc(v.error)}</span>` : ""}`).join(" ")}</p>
+    ${c.ok ? `<div class="kpis"><div class="kpi"><div class="l">Workers alive</div><div class="v">${fmt(c.workers.alive)}</div></div><div class="kpi"><div class="l">Busy</div><div class="v">${fmt(c.workers.busy)}</div></div><div class="kpi"><div class="l">Queued jobs</div><div class="v">${fmt(queued)}</div></div><div class="kpi"><div class="l">Oldest queued</div><div class="v">${oldest && oldest[1] ? `${secs(oldest[1])}` : "—"}</div></div><div class="kpi"><div class="l">AutoML running</div><div class="v">${fmt(c.jobs.automl.running)}</div></div><div class="kpi"><div class="l">Agents offline</div><div class="v">${fmt(c.agents.offline)}</div></div><div class="kpi"><div class="l">Runs preparing</div><div class="v">${fmt(c.runs.preparing)}</div></div></div>
+    ${noCap.length ? `<div class="callout bad" style="margin-top:10px">Queued but no live worker takes: <b>${noCap.map(esc).join(", ")}</b> (check SAI_PLATFORM_WORKER_KINDS).</div>` : ""}
+    <p class="small muted" style="margin-top:10px">Boards: ${(c.boards || []).map((b) => `${fmt(b.n)} ${esc(b.kind)} ${esc(b.status)}`).join(", ") || "none"} · oldest preparing run ${c.preparing_oldest_s ? secs(c.preparing_oldest_s) : "—"} · last worker heartbeat ${c.worker_last_heartbeat ? ago(c.worker_last_heartbeat) : "never"}</p>` : `<div class="callout bad">The database-derived state could not be read.</div>`}
+    <p class="small muted">This API process: ${fmt(total)} requests (${Object.entries(req).map(([k, v]) => `${esc(k)} ${fmt(v)}`).join(", ") || "none"})${http.p95_le_s ? `, p95 ≤ ${http.p95_le_s * 1000 >= 1000 ? `${http.p95_le_s} s` : `${Math.round(http.p95_le_s * 1000)} ms`}` : ""} · database ${esc(h.process.db_backend)}${pool ? `, pool ${fmt(pool.in_use)}/${fmt(pool.max)} in use${pool.waiting ? `, ${fmt(pool.waiting)} waiting` : ""}` : ""} · metrics ${h.metrics_enabled ? "on (/metrics, token)" : "off (set SAI_PLATFORM_METRICS_TOKEN)"} · logs ${esc(h.log_format)}</p>
+    ${(h.workers || []).length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Worker</th><th>Kinds</th><th>Last heartbeat</th><th>Job</th></tr></thead><tbody>${h.workers.map((w) => `<tr><td class="mono small">${esc(w.id)}</td><td class="small">${w.kinds ? esc(w.kinds.join(", ")) : "all"}</td><td>${w.alive ? `<span class="badge b-ok">${ago(w.last_seen)}</span>` : `<span class="badge">${ago(w.last_seen)}</span>`}</td><td class="mono small">${w.job_id ? `<a href="#/job/${esc(w.job_id)}">${esc(w.job_id)}</a>` : "idle"}</td></tr>`).join("")}</tbody></table></div>` : ""}
+  </div>`;
+}
+
 /* the Admin console's "Security & SSO" tab: organisation policy, OpenID Connect and SAML set-up, SCIM provisioning,
    the IP allowlist, everyone's API tokens */
 async function adminSecurity(box, redraw) {
@@ -2413,7 +2432,7 @@ function adminEnterprise2(box, s, redraw) {
 route(/^\/admin$/, async (el) => {
   const m = ME;
   if (!m.perms.org_admin) { el.innerHTML = `<div class="callout bad">Only admins can open the admin console (your role: <b>${esc(m.role)}</b>).</div>`; return; }
-  const tabs = [m.perms.org_admin && ["orgs", "Organisations"], m.perms.org_admin && ["users", "Users"], m.perms.farm_admin && ["agents", "Lab agents"], m.perms.org_admin && ["audit", "Audit log"], m.perms.org_admin && ["security", "Security & SSO"], m.perms.org_admin && ["opgaps", "Operator gaps"], m.perms.org_admin && ["vpc", "VPC workers"], m.perms.platform_admin && ["queue", "Job queue"]].filter(Boolean);
+  const tabs = [m.perms.org_admin && ["orgs", "Organisations"], m.perms.org_admin && ["users", "Users"], m.perms.farm_admin && ["agents", "Lab agents"], m.perms.org_admin && ["audit", "Audit log"], m.perms.org_admin && ["security", "Security & SSO"], m.perms.org_admin && ["opgaps", "Operator gaps"], m.perms.org_admin && ["vpc", "VPC workers"], m.perms.platform_admin && ["queue", "Health & queue"]].filter(Boolean);
   let tab = tabs[0][0];
   const draw = async () => {
     el.innerHTML = `<div class="page-h"><div><h1>Admin</h1><p class="muted">${m.mode === "single" ? "Single-organisation install" : "Multi-tenant"} · signed in as ${esc(m.email)} (${esc(m.role)})</p></div></div>
@@ -2484,9 +2503,9 @@ python tools/vpc_worker.py --server ${esc(location.origin)} --secrets vpc-secret
       upd();
     }
     if (tab === "queue") {
-      const q = await api("/api/admin/queue");
+      const [q, h] = await Promise.all([api("/api/admin/queue"), api("/api/admin/health").catch(() => null)]);
       const rt = q.retention;
-      box.innerHTML = `<div class="card"><div class="kpis">${Object.entries(q.by_status).map(([k, v]) => `<div class="kpi"><div class="l">${esc(k)}</div><div class="v">${fmt(v)}</div></div>`).join("")}</div><p class="small muted" style="margin-top:10px">Busy workers: ${q.busy_workers.map(esc).join(", ") || "none"}${q.paused ? " · <b>paused</b>" : ""}</p></div>
+      box.innerHTML = `${h ? adminHealthCard(h) : ""}<div class="card"><div class="kpis">${Object.entries(q.by_status).map(([k, v]) => `<div class="kpi"><div class="l">${esc(k)}</div><div class="v">${fmt(v)}</div></div>`).join("")}</div><p class="small muted" style="margin-top:10px">Busy workers: ${q.busy_workers.map(esc).join(", ") || "none"}${q.paused ? " · <b>paused</b>" : ""}</p></div>
         <div class="card" style="margin-top:16px"><h2>Storage retention</h2><p class="small">Finished projects keep their package, model, report and build. Intermediates are removed when a job ends; the hourly sweep removes uploads older than ${fmt(q.upload_ttl_days)} days, and board builds and failed/cancelled job folders older than ${fmt(q.retention_days)} days.</p>
         <p class="small muted">Last sweep: ${rt ? `${ago(rt.at)}, freed ${bytes(rt.freed_bytes)}` : "never"}</p><button class="btn" id="sweep">Clean up now</button><span id="sweepres" class="small" style="margin-left:10px"></span></div>`;
       $("#sweep").onclick = () => busy($("#sweep"), "Cleaning up…", async () => { const r = await api("/api/admin/retention", { method: "POST" }); $("#sweepres").textContent = `freed ${bytes(r.freed_bytes)} (${Object.entries(r.removed).map(([k, v]) => `${k}: ${v}`).join(", ") || "nothing to remove"})`; });
