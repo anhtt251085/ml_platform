@@ -672,6 +672,12 @@ def run_automl(ctx: Ctx, p: dict):
     automl_bridge.run_job(ctx, p)
 
 
+def run_calibration(ctx: Ctx, p: dict):
+    """Calibration run: the reference programs on one board, fits per target (backend/calibrate.py)."""
+    from . import calibrate
+    calibrate.run(ctx, p)
+
+
 def run_devboard(ctx: Ctx, p: dict):
     """Virtual dev board session: the project's package on an emulated board with the user's own inputs."""
     from . import devboard

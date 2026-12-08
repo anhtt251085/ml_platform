@@ -1,7 +1,13 @@
 # Copyright (c) 2026 TLA Lab. All rights reserved. Proprietary and confidential; see LICENSE.
 """SAI Platform lab agent: connects MCU boards (USB) or QEMU boards to the platform's board farm.
 
-    python agent/board_agent.py --server https://platform.example --token $AGENT_TOKEN --boards boards.json
+    python agent/board_agent.py init --target cortex-m7 --serial /dev/ttyACM0      # write boards.json (or guided)
+    python agent/board_agent.py doctor --boards boards.json --server URL          # checklist: tools, probes, clock
+    python agent/board_agent.py register --server URL --boards boards.json        # one-shot registration check
+    python agent/board_agent.py [run] --server https://platform.example --token $AGENT_TOKEN --boards boards.json
+
+The token may also come from $SAI_AGENT_TOKEN (and the server from $SAI_AGENT_SERVER), so it never shows in `ps`.
+Installation on a lab PC (venv, systemd service): agent/install.sh, docs/LAB_SETUP.md.
 
 boards.json (one entry per board on this PC):
     [{"id": "LAB1-H753-01", "name": "NUCLEO-H753ZI #1", "target": "cortex-m7", "port": "stm32h753-nucleo",
@@ -23,9 +29,11 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -275,14 +283,400 @@ class Agent:
             shutil.rmtree(work, ignore_errors=True)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--server", required=True)
-    ap.add_argument("--token", required=True)
-    ap.add_argument("--boards", required=True, help="JSON file listing the boards on this machine")
-    a = ap.parse_args()
-    Agent(a.server, a.token, json.loads(Path(a.boards).read_text())).loop()
+# ---- lab setup: boards.json, doctor, register ----------------------------------------------------------------------
+# The clocks SAI plans for (backend/sai_engine.TARGETS): only physical runs at these clocks calibrate latency.
+REFERENCE_CLOCK_HZ = {"md6605": 66_666_666, "cortex-m7": 480_000_000}
+DEFAULT_DRIVER = {"cortex-m7": "pyocd", "md6605": "jlink"}
+DEFAULT_PORT = {("cortex-m7", "pyocd"): "stm32h753-nucleo", ("md6605", "jlink"): "md6605-evb",
+                ("cortex-m7", "qemu"): "qemu-mps2-an500", ("md6605", "qemu"): "qemu-virt-rv32"}
+SERIAL_GLOBS = ("/dev/serial/by-id/*", "/dev/ttyACM*", "/dev/ttyUSB*")
+
+
+def serial_candidates() -> list[str]:
+    import glob
+    out = []
+    for g in SERIAL_GLOBS:
+        out += sorted(glob.glob(g))
+    return out
+
+
+def make_board(target: str, driver: str | None = None, board_id: str | None = None, name: str | None = None,
+               port: str | None = None, serial: str | None = None, uid: str | None = None,
+               jlink_device: str | None = None, pyocd_target: str | None = None, uhubctl: list[str] | None = None,
+               baud: int | None = None) -> dict:
+    """One boards.json entry, validated against the harness ports (backend/hil.PORTS) and the drivers."""
+    import socket
+    if target not in REFERENCE_CLOCK_HZ:
+        raise ValueError(f"target must be one of {sorted(REFERENCE_CLOCK_HZ)}")
+    driver = driver or DEFAULT_DRIVER[target]
+    if driver not in DRIVERS:
+        raise ValueError(f"driver must be one of {sorted(DRIVERS)}")
+    port = port or DEFAULT_PORT.get((target, driver))
+    if port not in hil.PORTS:
+        raise ValueError(f"no harness port for {target} with driver {driver}; ports: {sorted(hil.PORTS)}")
+    if hil.PORTS[port]["target"] != target:
+        raise ValueError(f"port {port} builds for {hil.PORTS[port]['target']}, not {target}")
+    emulated_port = hil.PORTS[port]["emulator"] is not None
+    if (driver == "qemu") != emulated_port:
+        raise ValueError(f"driver {driver} cannot run port {port} "
+                         f"({'an emulated' if emulated_port else 'a physical'} port)")
+    host = socket.gethostname().split(".")[0].upper()[:20] or "LAB"
+    b = {"id": board_id or f"{host}-{'QEMU-' if driver == 'qemu' else ''}{target.upper()}-01",
+         "name": name or {"stm32h753-nucleo": "NUCLEO-H753ZI", "md6605-evb": "MD6605 EVB"}.get(port, f"QEMU {target}"),
+         "target": target, "port": port, "driver": driver}
+    if driver != "qemu":
+        b["serial"] = serial or next(iter(serial_candidates()), None)
+        if not b["serial"]:
+            raise ValueError("no serial port given and none found (/dev/ttyACM*, /dev/ttyUSB*): connect the board's "
+                             "UART or pass --serial")
+        if baud:
+            b["baud"] = int(baud)
+    if driver == "pyocd":
+        b["pyocd_target"] = pyocd_target or "stm32h753zitx"
+        if uid:
+            b["uid"] = uid
+    if driver == "jlink":
+        b["jlink_device"] = jlink_device or "MD6605"
+    if uhubctl:
+        b["power"] = {"uhubctl": list(uhubctl)}
+    return b
+
+
+def _ask(prompt: str, default: str | None = None, choices: list[str] | None = None) -> str | None:
+    hint = f" [{'/'.join(choices)}]" if choices else ""
+    while True:
+        v = input(f"{prompt}{hint}{f' ({default})' if default else ''}: ").strip() or default
+        if not choices or v in choices:
+            return v
+        print(f"  choose one of {', '.join(choices)}")
+
+
+def init_boards(a) -> int:
+    """Write (or extend) boards.json from flags, or from a guided prompt when no --target is given."""
+    out = Path(a.out)
+    boards = json.loads(out.read_text()) if a.append and out.exists() else []
+    if a.target:
+        b = make_board(a.target, a.driver, a.id, a.name, a.port, a.serial, a.uid, a.jlink_device, a.pyocd_target,
+                       a.uhubctl.split() if a.uhubctl else None, a.baud)
+    elif sys.stdin.isatty():
+        print("Guided boards.json entry (Enter keeps the default)")
+        t = _ask("Target", "cortex-m7", sorted(REFERENCE_CLOCK_HZ))
+        d = _ask("Driver (pyocd: ST-LINK/CMSIS-DAP, jlink: SEGGER J-Link, qemu: emulated)", DEFAULT_DRIVER[t],
+                 sorted(DRIVERS))
+        ser = None
+        if d != "qemu":
+            cands = serial_candidates()
+            print("  serial ports found: " + (", ".join(cands) or "none"))
+            ser = _ask("UART serial port", cands[0] if cands else None)
+        uid = _ask("Probe UID (pyocd list; empty: any)") if d == "pyocd" else None
+        hub = _ask("uhubctl location for power cycling, e.g. '-l 1-1 -p 2' (empty: none)")
+        b = make_board(t, d, _ask("Board id", None), _ask("Display name", None), None, ser, uid,
+                       uhubctl=hub.split() if hub else None)
+    else:
+        print("init: pass --target (and --driver/--serial ...) or run it in a terminal for the guided prompt",
+              file=sys.stderr)
+        return 2
+    boards = [x for x in boards if x.get("id") != b["id"]] + [b]
+    if a.dry_run:
+        print(json.dumps(boards, indent=1))
+        return 0
+    out.write_text(json.dumps(boards, indent=1) + "\n")
+    print(f"wrote {out}: {len(boards)} board(s); {b['id']} -> {b['target']} via {b['driver']} ({b['port']})")
+    return 0
+
+
+OK, WARN, FAIL, SKIP = "ok", "warn", "fail", "skip"
+_MARK = {OK: "[ OK ]", WARN: "[WARN]", FAIL: "[FAIL]", SKIP: "[SKIP]"}
+
+
+def _tool_version(cmd: list[str], timeout: int = 10) -> str | None:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = (r.stdout or r.stderr or "").strip().splitlines()
+    return lines[0][:120] if lines else ""
+
+
+def _exists(tool: str) -> bool:
+    import shutil
+    return shutil.which(tool) is not None or ("/" in tool and Path(tool).is_file())
+
+
+def doctor(boards: list[dict] | None = None, server: str | None = None, token: str | None = None,
+           probe_timeout: int = 15) -> list[dict]:
+    """Checks a lab PC before (and after) it joins the farm: Python deps, toolchains, probe tools and the probes
+    themselves, serial ports, clock configuration and the platform connection. Never raises: every problem is a
+    `fail` (blocks runs) or a `warn` (runs work, evidence or convenience suffers) row with a fix."""
+    rows: list[dict] = []
+
+    def add(group, name, status, detail, fix=None):
+        rows.append({"group": group, "check": name, "status": status, "detail": detail, "fix": fix})
+
+    # -- Python
+    v = sys.version_info
+    add("python", "interpreter", OK if v >= (3, 10) else FAIL, f"Python {v.major}.{v.minor}.{v.micro}",
+        None if v >= (3, 10) else "install Python 3.10 or newer")
+    add("python", "numpy", OK, f"numpy {np.__version__}")
+    physical = [b for b in boards or [] if b.get("driver", "qemu") != "qemu"]
+    try:
+        import serial  # noqa: F401
+        add("python", "pyserial", OK, "pyserial installed")
+    except ImportError:
+        add("python", "pyserial", FAIL if physical else WARN, "pyserial missing (UART capture of physical boards)",
+            "pip install pyserial")
+
+    # -- boards.json
+    if boards is None:
+        add("boards", "boards.json", WARN, "no boards.json given: checking every toolchain and probe tool",
+            "create one with: board_agent.py init")
+        boards = []
+        ports = ["stm32h753-nucleo", "md6605-evb"]
+        drivers = {"pyocd", "jlink"}
+    else:
+        ports, drivers = [], set()
+        ids = set()
+        for b in boards:
+            bid = b.get("id") or "?"
+            try:
+                make_board(b.get("target"), b.get("driver", "qemu"), bid, b.get("name"), b.get("port"),
+                           b.get("serial") or "-", b.get("uid"), b.get("jlink_device"), b.get("pyocd_target"))
+                if bid in ids:
+                    raise ValueError("duplicate board id")
+                ids.add(bid)
+                add("boards", bid, OK, f"{b['target']} via {b.get('driver', 'qemu')} on port {b['port']}")
+                ports.append(b["port"])
+                drivers.add(b.get("driver", "qemu"))
+            except (ValueError, KeyError, TypeError) as e:
+                add("boards", bid, FAIL, f"invalid entry: {e}", "fix the entry, or recreate it with board_agent.py init")
+        if not boards:
+            add("boards", "boards.json", FAIL, "no boards listed", "add one with: board_agent.py init")
+
+    # -- toolchains (SAI's own target flags; the agent cross-compiles the HIL harness)
+    for port in dict.fromkeys(ports):
+        cc = hil.cc_for(port)
+        isa = hil.PORTS[port]["isa"]
+        if _exists(cc):
+            add("toolchain", f"{isa} gcc ({port})", OK, _tool_version([cc, "--version"]) or cc)
+            if "jlink" in drivers or not boards:
+                ocp = objcopy_for(cc)
+                add("toolchain", f"{isa} objcopy", OK if _exists(ocp) else FAIL, ocp,
+                    None if _exists(ocp) else "install the full toolchain (binutils) next to gcc")
+        else:
+            fix = ("install the xPack RISC-V toolchain (riscv-none-elf-gcc) and put it on PATH or set SAI_MD6605_GCC"
+                   if isa == "riscv" else "install arm-none-eabi-gcc (Arm GNU Toolchain) and put it on PATH")
+            add("toolchain", f"{isa} gcc ({port})", FAIL if boards else WARN, f"{cc} not found", fix)
+        emu = hil.PORTS[port]["emulator"]
+        if emu:
+            add("toolchain", f"emulator ({port})", OK if _exists(emu[0]) else FAIL, emu[0],
+                None if _exists(emu[0]) else f"install {emu[0]} (qemu-system-misc / qemu-system-arm)")
+
+    # -- probe tools and the probes
+    if "pyocd" in drivers:
+        if _exists("pyocd"):
+            listing = None
+            try:
+                r = subprocess.run(["pyocd", "list"], capture_output=True, text=True, timeout=probe_timeout)
+                listing = r.stdout
+                add("probes", "pyocd", OK, _tool_version(["pyocd", "--version"]) or "pyocd")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                add("probes", "pyocd", FAIL, f"pyocd list failed: {type(e).__name__}", "check the probe's USB link")
+            for b in boards:
+                if b.get("driver") != "pyocd" or listing is None:
+                    continue
+                if not b.get("uid"):
+                    found = "No available debug probes" not in listing and listing.strip() != ""
+                    add("probes", f"{b['id']} probe", OK if found else FAIL,
+                        "a probe is connected (no uid configured: the first one is used)" if found
+                        else "no debug probe connected", None if found else
+                        "connect the ST-LINK USB cable; set the board's uid (pyocd list) when several are connected")
+                else:
+                    ok = b["uid"] in listing
+                    add("probes", f"{b['id']} probe", OK if ok else FAIL, f"uid {b['uid']} " +
+                        ("connected" if ok else "not found in `pyocd list`"),
+                        None if ok else "check the USB cable / udev rules (pyocd's udev rules for ST-LINK)")
+        else:
+            add("probes", "pyocd", FAIL if boards else WARN, "pyocd not found (ST-LINK / CMSIS-DAP boards)",
+                "pip install pyocd (and install its udev rules)")
+    if "jlink" in drivers:
+        if _exists("JLinkExe"):
+            add("probes", "JLinkExe", OK, "SEGGER J-Link Commander found")
+            import tempfile
+            with tempfile.NamedTemporaryFile("w", suffix=".jlink", delete=False) as f:
+                f.write("ShowEmuList\nexit\n")
+            out = None
+            try:
+                r = subprocess.run(["JLinkExe", "-NoGui", "1", "-CommandFile", f.name], capture_output=True, text=True,
+                                   timeout=probe_timeout)
+                out = r.stdout
+            except (OSError, subprocess.TimeoutExpired) as e:
+                add("probes", "J-Link probe", FAIL, f"JLinkExe did not answer ({type(e).__name__})",
+                    "check the J-Link USB link and SEGGER's udev rules")
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+            if out is not None:
+                ok = "Serial number" in out or "Serial No" in out
+                add("probes", "J-Link probe", OK if ok else FAIL,
+                    "a J-Link is connected" if ok else "no J-Link listed by ShowEmuList",
+                    None if ok else "connect the J-Link; install SEGGER's udev rules (99-jlink.rules)")
+        else:
+            add("probes", "JLinkExe", FAIL if boards else WARN, "JLinkExe not found (SEGGER J-Link boards: MD6605 EVB)",
+                "install the SEGGER J-Link Software Pack (JLink_Linux_*.deb)")
+    if _exists("openocd"):
+        add("probes", "openocd", SKIP, "found; not used by the agent's drivers (pyocd, jlink)")
+    else:
+        add("probes", "openocd", SKIP, "not installed; optional (the agent flashes with pyocd or J-Link)")
+    if any((b.get("power") or {}).get("uhubctl") for b in boards):
+        add("probes", "uhubctl", OK if _exists("uhubctl") else WARN, "power cycling of failing boards",
+            None if _exists("uhubctl") else "apt install uhubctl (without it a hung board needs a hand)")
+
+    # -- serial ports
+    cands = serial_candidates()
+    add("serial", "ports found", OK if cands or not physical else WARN, ", ".join(cands) or "none",
+        None if cands or not physical else "connect the board's UART (ST-LINK VCP: /dev/ttyACM*, FTDI: /dev/ttyUSB*)")
+    for b in physical:
+        p = b.get("serial")
+        if not p:
+            add("serial", b.get("id", "?"), FAIL, "no serial port configured", "set \"serial\" in boards.json")
+        elif not Path(p).exists():
+            add("serial", b.get("id", "?"), FAIL, f"{p} does not exist", "connect the board, or fix \"serial\" "
+                "(prefer a stable /dev/serial/by-id/... path)")
+        elif not os.access(p, os.R_OK | os.W_OK):
+            add("serial", b.get("id", "?"), FAIL, f"{p}: no read/write permission",
+                "sudo usermod -aG dialout $USER (then log in again), or run the service as a dialout member")
+        else:
+            add("serial", b.get("id", "?"), OK, f"{p} readable and writable")
+
+    # -- clock configuration: only physical runs at the reference clock calibrate latency
+    for b in boards:
+        port = b.get("port")
+        if port not in hil.PORTS:
+            continue
+        bid, ref = b.get("id", "?"), REFERENCE_CLOCK_HZ.get(b.get("target"))
+        if hil.PORTS[port]["emulator"]:
+            add("clock", bid, OK, "emulated: counts are QEMU instructions, labelled emulated (never latency evidence)")
+            continue
+        clk = b.get("clock_hz") or hil.PORTS[port]["clock_hz"]
+        if clk == ref:
+            add("clock", bid, OK, f"{clk:,} Hz = reference clock of {b['target']} (the harness CFG line reports the "
+                "clock actually running; runs at another clock never calibrate)")
+        else:
+            add("clock", bid, WARN, f"{clk:,} Hz configured, reference is {ref:,} Hz: runs are stored as "
+                "measured_off_clock and never calibrate", "run the board at the reference clock")
+        if port == "md6605-evb":
+            src = (hil.H / "ports" / "md6605_evb.c").read_text()
+            if "TODO(M4 bring-up)" in src:
+                add("clock", f"{bid} UART", WARN, "harness/ports/md6605_evb.c has no UART transmit yet (vendor SDK)",
+                    "fill MD6605_UART_TX / port_putc from the MD6605 SDK, and check the clock line (66.67 MHz) "
+                    "(docs/LAB_SETUP.md)")
+
+    # -- platform
+    if not server:
+        add("platform", "server", SKIP, "no --server given")
+    else:
+        try:
+            with urllib.request.urlopen(server.rstrip("/") + "/api/health", timeout=10) as r:   # noqa: S310
+                h = json.loads(r.read() or b"{}")
+            add("platform", "server", OK if h.get("ok") else FAIL, f"{server}: version {h.get('version')}")
+        except (OSError, ValueError) as e:
+            add("platform", "server", FAIL, f"{server} unreachable: {str(e)[:160]}",
+                "check the URL, the proxy (HTTPS_PROXY) and the firewall")
+        if not token:
+            add("platform", "agent token", SKIP, "no token given (SAI_AGENT_TOKEN or --token)")
+        else:
+            try:
+                Agent(server, token, [])._req("POST", "/api/agent/poll", {"health": {}, "heartbeat_only": True})
+                add("platform", "agent token", OK, "accepted by the server")
+            except urllib.error.HTTPError as e:
+                add("platform", "agent token", FAIL, f"rejected (HTTP {e.code})",
+                    "create a token in Admin -> Lab agents (it is shown once) and pass it again")
+            except (OSError, ValueError) as e:
+                add("platform", "agent token", FAIL, f"not checked: {str(e)[:160]}")
+    return rows
+
+
+def format_doctor(rows: list[dict]) -> str:
+    lines = ["SAI lab agent doctor", ""]
+    group = None
+    for r in rows:
+        if r["group"] != group:
+            group = r["group"]
+            lines.append(group)
+        lines.append(f"  {_MARK[r['status']]} {r['check']:<26} {r['detail']}")
+        if r["fix"] and r["status"] in (FAIL, WARN):
+            lines.append(f"  {'':6} {'':<26} -> {r['fix']}")
+    n = {s: sum(1 for r in rows if r["status"] == s) for s in (OK, WARN, FAIL, SKIP)}
+    lines += ["", f"{n[OK]} ok, {n[WARN]} warning(s), {n[FAIL]} failure(s), {n[SKIP]} skipped: "
+              + ("NOT READY (fix the [FAIL] rows)" if n[FAIL] else "READY" if any(
+                  r["group"] == "boards" and r["status"] == OK for r in rows) else
+                 "no failures, but no boards configured yet (board_agent.py init)")]
+    return "\n".join(lines)
+
+
+def _load_boards(path: str | None) -> list[dict] | None:
+    if not path:
+        return None
+    return json.loads(Path(path).read_text())
+
+
+def main(argv: list[str] | None = None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmds = ("run", "doctor", "init", "register")
+    cmd = argv.pop(0) if argv and argv[0] in cmds else "run"      # legacy: flags only = run
+    ap = argparse.ArgumentParser(prog=f"board_agent.py {cmd}")
+    env_server, env_token = os.environ.get("SAI_AGENT_SERVER"), os.environ.get("SAI_AGENT_TOKEN")
+    if cmd in ("run", "register", "doctor"):
+        ap.add_argument("--server", default=env_server, required=cmd != "doctor" and not env_server)
+        ap.add_argument("--token", default=env_token, help="agent token (default: $SAI_AGENT_TOKEN)",
+                        required=cmd != "doctor" and not env_token)
+        ap.add_argument("--boards", required=cmd != "doctor", help="JSON file listing the boards on this machine")
+    if cmd == "doctor":
+        ap.add_argument("--json", action="store_true", help="machine-readable output")
+    if cmd == "init":
+        ap.add_argument("--out", default="boards.json")
+        ap.add_argument("--append", action="store_true", help="add to an existing boards.json")
+        ap.add_argument("--dry-run", action="store_true", help="print the result, write nothing")
+        ap.add_argument("--target", choices=sorted(REFERENCE_CLOCK_HZ))
+        ap.add_argument("--driver", choices=sorted(DRIVERS))
+        ap.add_argument("--id")
+        ap.add_argument("--name")
+        ap.add_argument("--port", choices=sorted(hil.PORTS))
+        ap.add_argument("--serial")
+        ap.add_argument("--baud", type=int)
+        ap.add_argument("--uid", help="pyocd probe uid (pyocd list)")
+        ap.add_argument("--jlink-device")
+        ap.add_argument("--pyocd-target")
+        ap.add_argument("--uhubctl", help="uhubctl location args for power cycling, e.g. '-l 1-1 -p 2'")
+    a = ap.parse_args(argv)
+    if cmd == "init":
+        try:
+            return init_boards(a)
+        except ValueError as e:
+            print(f"init: {e}", file=sys.stderr)
+            return 2
+    if cmd == "doctor":
+        try:
+            bl = _load_boards(a.boards)
+        except (OSError, ValueError) as e:
+            print(f"cannot read {a.boards}: {e}", file=sys.stderr)
+            return 2
+        rows = doctor(bl, a.server, a.token)
+        print(json.dumps(rows, indent=1) if a.json else format_doctor(rows))
+        return 1 if any(r["status"] == FAIL for r in rows) else 0
+    agent = Agent(a.server, a.token, _load_boards(a.boards))
+    if cmd == "register":
+        try:
+            r = agent.register()
+        except (OSError, ValueError) as e:
+            print(f"register failed: {e}", file=sys.stderr)
+            return 1
+        for b in r.get("boards", []):
+            print(f"  {b['id']}: " + (f"ERROR {b['error']}" if b.get("error") else f"registered ({b['target']})"))
+        print(f"agent {r.get('agent_id')}: {len(r.get('boards', []))} board(s)")
+        return 1 if any(b.get("error") for b in r.get("boards", [])) or not r.get("boards") else 0
+    agent.loop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

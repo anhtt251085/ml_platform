@@ -39,6 +39,8 @@ STAGES = {
     "devboard": [("prepare", "Prepare inputs"), ("run", "Run on the virtual board")],
     "automl": [("data", "Data checks and split plan"), ("search", "Search + shortlist (AutoML engine)"),
                ("profile", "SAI deployment profile")],
+    "calibration": [("prepare", "Build the reference programs"), ("run", "Run them on the board"),
+                    ("fit", "Fit cycles per MAC / per front-end op")],
 }
 KINDS = tuple(STAGES)
 STALE_RUNNING_S = 30 * 60          # no heartbeat for this long = the worker is gone
@@ -416,7 +418,8 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
         RUNNERS = {"train": "run_train", "fitcheck": "run_fitcheck", "analyze": "run_analyze", "rebuild": "run_rebuild",
                    "basetrain": "run_basetrain", "regression": "_regression", "ingest": "run_ingest",
                    "recommend": "run_recommend", "archverify": "run_archverify", "multimodel": "run_multimodel",
-                   "benchmark": "run_benchmark", "devboard": "run_devboard", "automl": "run_automl"}
+                   "benchmark": "run_benchmark", "devboard": "run_devboard", "automl": "run_automl",
+                   "calibration": "run_calibration"}
         getattr(pipeline, RUNNERS[kind])(ctx, params)
         if ctx.finish(status="succeeded", progress=1.0):
             ctx.log("job finished")

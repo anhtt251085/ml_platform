@@ -574,22 +574,12 @@ def add_frontend(rep: dict, fe: dict, target: str) -> dict:
     """Add a C feature front end (STFT, ROCKET, ...) to a SAI report: its RAM and flash, its time (operation count x
     the target's cycles/MAC heuristic), and whether model + front end fit the board's application memory: the AI
     arena, AI ROM and stack are reserved, the front end lives in the rest."""
-    from . import boards, features
+    from . import calibrate, features
     b = sai_engine.TARGETS[target]
     fr = features.resources(fe, int(fe.get("channels") or 1))
-    cal = boards.frontend_calibration().get(f"{target}:{fr['kind']}")
-    if cal:              # cycles per operation learnt from board runs of this kind of front end on this target
-        cyc = cal["cycles_per_op"]
-        fr["evidence"]["latency_ms"] = (f"calibrated: {cal['runs']} board run(s), "
-                                        + ("measured cycles" if cal["evidence"] == "measured"
-                                           else "emulated instruction counts (lower bound)"))
-    elif fr["kind"] == "minirocket_stream":
-        cyc = 1.0           # its operation count is already a fitted instruction count (RV32, QEMU)
-        fr["evidence"]["latency_ms"] = ("fitted instruction count x 1 cycle per instruction: a lower bound (no board "
-                                        "run of this front end yet)")
-    else:
-        cyc = sai_engine.CYCLES_PER_MAC.get((target, "fast"), 3.0)
-        fr["evidence"]["latency_ms"] = "operation count x cycles/MAC heuristic (no board run of this front end yet)"
+    # cycles per operation learnt from board runs of this kind of front end on this target, else the heuristic
+    # (streaming MiniRocket: its operation count is already a fitted RV32 instruction count, x 1 cycle)
+    cyc, fr["evidence"]["latency_ms"] = calibrate.frontend_cycles_per_op(target, fr["kind"])
     fr["cycles_per_op"] = cyc
     fr["latency_ms"] = fr["ops"] * cyc / b["clock_hz"] * 1000 if b.get("clock_hz") else None
     app_ram = b["ram_total"] - b["budget"]["workspace"] - b["budget"].get("stack", 0)

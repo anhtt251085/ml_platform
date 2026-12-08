@@ -49,6 +49,19 @@ Drivers (`agent/board_agent.py`): `qemu`, `pyocd` (flash + pyserial UART), `jlin
 run power-cycles the board once (`uhubctl`) and retries; the server quarantines a board after 3 failed runs in a
 row until the lab resets it. Emulated and simulated results never calibrate latency or count as `measured`.
 
+## Lab setup and calibration runs
+
+Installing an agent on a lab PC (`agent/install.sh`), writing `boards.json` (`board_agent.py init`), the
+`board_agent.py doctor` checklist and the first-board procedure: [LAB_SETUP.md](LAB_SETUP.md). The token can come
+from `$SAI_AGENT_TOKEN` instead of `--token`.
+
+A `calibration` job (`POST /api/boards/{id}/calibrate`, farm admins) queues ordinary runs on one board, one per
+reference program (`backend/calibrate.py`). They carry `request.calibration = true`, `item`, `objective`, `macs`,
+`plan_digest` and, for front ends, `frontend_estimate: {kind, ops}`; the agent handles them like any run (package
+download, harness build, flash, result). The fits (cycles per MAC per objective, cycles per front-end op) take
+their evidence from the board's registration; `GET /api/calibration/report` compares emulated counts, fits and
+physical measurements.
+
 ## Nightly regression
 
 `python -m backend.regression` (and `tools/full_check.sh`, and Board Farm → Run regression now): every

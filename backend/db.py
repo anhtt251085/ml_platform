@@ -184,6 +184,20 @@ MIGRATIONS.append("""
     """)
 
 
+# real-hardware readiness (round 17): calibration runs of the reference set on one board. Every point keeps the
+# board it ran on and its evidence (from the boards row: measured / emulated_instructions / emulated_icount); fits
+# are per target and plan objective (cycles per MAC) or front-end kind (cycles per operation), never mixing evidence.
+MIGRATIONS.append("""
+    CREATE TABLE calibration_points (job_id TEXT, run_id TEXT, board_id TEXT, target TEXT, item TEXT, scope TEXT,
+                                     key TEXT, macs INTEGER, ops INTEGER, counted INTEGER, evidence TEXT,
+                                     plan_digest TEXT, created REAL);
+    CREATE INDEX calibration_points_i ON calibration_points(target, scope, key, created);
+    CREATE TABLE calibration_fits (job_id TEXT, board_id TEXT, target TEXT, scope TEXT, key TEXT, slope REAL,
+                                   overhead REAL, samples INTEGER, evidence TEXT, residual REAL, created REAL);
+    CREATE INDEX calibration_fits_i ON calibration_fits(target, scope, key, created);
+    """)
+
+
 def postgres() -> bool:
     return bool(config.DB_URL)
 
