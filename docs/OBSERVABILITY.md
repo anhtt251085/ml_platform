@@ -139,7 +139,7 @@ heartbeats), board farm (boards, open runs, preparing age, agent last seen), dat
 - **Request ids:** every response carries `X-Request-ID`: the caller's value when it is 1-128 characters of
   `A-Z a-z 0-9 . _ : -` (a load balancer's or tracing id), else a new random id. A job created by a request records
   it (`jobs.request_id`, shown in the job's API answer); the worker that runs it logs `job started` / `job ended`
-  with both ids and writes `request id <id>` into the job's log. A 500 answer quotes the request id as its
+  with both ids and writes `request id <id>` into the job's log (under its first stage heading). A 500 answer quotes the request id as its
   `reference`.
 - **Redaction:** every line (both formats, messages, fields and tracebacks) is scrubbed of passwords and secrets in
   `key=value` / `"key": "value"` form (password, secret, token, api key, access key, authorization, cookie, session,

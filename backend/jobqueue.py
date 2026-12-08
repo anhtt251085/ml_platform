@@ -133,6 +133,9 @@ class Ctx:
                 self._save(stage=key, stages=db.j(self.stages), progress=done / len(self.stages))
                 if status == "running":
                     self.log(f"== {s['title']}")
+                    rid, self.request_id = getattr(self, "request_id", None), None
+                    if rid:                 # once, under the first stage heading: the request that created the job
+                        self.log(f"request id {rid}")
                 return
 
     def progress_within(self, key: str, frac: float):
@@ -513,8 +516,7 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
     opgaps.JOB.set((jid, kind, org))
     bound = observability.bind_job(jid, rid)               # worker log lines carry the job and its request id
     log.info("job started kind=%s attempt=%s", kind, attempt, extra={"kind": kind, "attempt": attempt})
-    if rid:
-        ctx.log(f"request id {rid}")
+    ctx.request_id = rid                                   # written under the first stage heading (Ctx.stage)
     try:
         from . import pipeline                                  # the job runners (pipeline imports this module)
         RUNNERS = {"train": "run_train", "fitcheck": "run_fitcheck", "analyze": "run_analyze", "rebuild": "run_rebuild",
