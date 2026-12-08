@@ -73,7 +73,8 @@ export SAI_PLATFORM_ADMIN_PASSWORD='dev-password-1'   # first start creates admi
 Tests: `SAI_PLATFORM_DATA=$(mktemp -d) pytest -q tests` (21 tests, about 25 s, the end-to-end one included;
 without the `sai` CLI the 3 compiler tests skip).
 
-CI (`.github/workflows/tests.yml`, public) runs on every push and pull request and **never checks out, installs
+CI (`.github/workflows/tests.yml`, public) runs on pull requests (not drafts, not documentation-only changes) and
+by hand (*Actions → tests → Run workflow*), not on every push, and **never checks out, installs
 or downloads the SAI compiler**:
 * **unit**: Python tests; SAI-dependent tests skip.
 * **toolchains**: the same with the Arm and RISC-V toolchains and QEMU (firmware ports, C front ends).

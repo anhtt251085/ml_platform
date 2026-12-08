@@ -3,8 +3,8 @@ name: SAI + QEMU (self-hosted)
 # The whole suite WITH the private SAI compiler, the MCU toolchains and QEMU, on a private self-hosted runner
 # (labels: self-hosted, sai) that has a pre-installed SAI checkout. See docs/CI_SAI_RUNNER.md.
 #
-# - Trusted code only: pushes to main, manual runs (write access), and pull requests whose branch lives in THIS
-#   repository. A fork's pull request never reaches the runner (the job is skipped; no pull_request_target).
+# - Trusted code only: manual runs (write access) and pull requests whose branch lives in THIS repository (not
+#   drafts; like tests.yml, nothing runs on a plain push or after a merge to main). A fork's pull request never reaches the runner (the job is skipped; no pull_request_target).
 # - SAI is never checked out, cached, installed or downloaded here: SAI_REPO comes from the runner's environment.
 # - Only a redacted JUnit report is uploaded (test names and outcomes, no messages or output; tools/ci_junit_redact.py).
 #   The test data directory (SAI builds, packages, firmware) is deleted at the end of every run.
@@ -12,13 +12,17 @@ name: SAI + QEMU (self-hosted)
 #   continue-on-error (never blocks a merge) until it is made a required check (docs/CI_SAI_RUNNER.md).
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "deploy/grafana/**"
+      - "LICENSE"
   workflow_dispatch:
 
 concurrency:
-  group: sai-selfhosted-${{ github.ref }}
+  group: sai-selfhosted-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -29,9 +33,8 @@ jobs:
     name: full suite with SAI + QEMU (self-hosted)
     if: >-
       vars.SAI_RUNNER_ENABLED == 'true' && (
-        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
         github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'pull_request' &&
+        (github.event_name == 'pull_request' && !github.event.pull_request.draft &&
          github.event.pull_request.head.repo.full_name == github.repository)
       )
     runs-on: [self-hosted, sai]
