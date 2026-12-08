@@ -20,6 +20,27 @@ partner-hosted agent only receives runs that target one of its boards explicitly
 Result: `{ok, simulated, outputs: [[int8...]], cycles, latency_ms, stack_painted, energy_uj?, board, firmware,
 n_vectors, log: [...], error?}`.
 
+### Run states
+
+```
+preparing ──(build job compiled the package)──> queued ──(agent poll)──> running ──(result)──> succeeded | failed
+    └──(build failed, cancelled, lost, or older than the prepare timeout)──> failed
+```
+
+- `POST /api/boards/runs` returns at once. A run for the project's own target (or a target whose build is cached)
+  starts `queued`. Any other target starts `preparing`: a `boardprep` job on the job queue (priority above training
+  jobs) compiles the model for the board's target and then moves the run to `queued`, with `build_dir` and the
+  `plan_digest` of what was built; when the compile fails the run becomes `failed` with the compiler's error in
+  `result.error`.
+- **Agents never see `preparing` runs:** `poll` only hands out `queued` ones, and
+  `GET /api/agent/runs/{id}/package` answers 409 for a run still preparing. An agent needs no change for this state.
+- `preparing`, `queued` and `running` are all *open*: a project has one open board run at a time (409 otherwise).
+- Reaping (on every poll, every worker minute and before a new run is accepted): a `running` run without a result
+  for 30 min fails and frees its board; a `preparing` run fails when its build job failed or was cancelled, when the
+  job never appeared (2 min grace: the API died between writing the run and the job), or after
+  `SAI_PLATFORM_BOARD_PREP_TIMEOUT_S` (default 3 h; its build job is then cancelled). A worker that dies mid-compile
+  is handled by the job queue (the build job is requeued once, then fails, which fails the run).
+
 Server side: outputs are compared **bit-exactly** with the host build of the same package (`outputs_match`).
 A successful, non-simulated run adds `(target, objective, MACs, cycles)` to the calibration set; the latency model
 becomes `cycles = a·MACs + b` per target/objective, and the plan tables switch the label to `calibrated`.

@@ -365,6 +365,9 @@ def test_board_run_builds_are_keyed_by_plan_and_use_the_manifest_digest(monkeypa
     fast = devboard.build_dir_for({"id": jid, "result": res}, "md6605")       # the devboard "fast" build first
     run = pipeline.start_board_run(jid, "md6605", None)
     try:
+        assert run["status"] == "preparing"            # the compile runs on the job queue, not in the request
+        run = _prepared(run["id"])
+        assert run["status"] == "queued"
         req = run["request"]
         assert Path(req["build_dir"]) != Path(fast) and Path(req["build_dir"]).name.startswith("hil_build_md6605_")
         assert req["plan_digest"] == "pd-min-ram-p1"                        # what was built, not the cached guess
@@ -374,6 +377,21 @@ def test_board_run_builds_are_keyed_by_plan_and_use_the_manifest_digest(monkeypa
         with db.conn() as c:
             c.execute("UPDATE hil_runs SET status='failed' WHERE id=?", (run["id"],))
             c.execute("UPDATE jobs SET status='failed' WHERE id=?", (jid,))
+
+
+def _prepared(rid: str, timeout: float = 60) -> dict:
+    """Wait until a 'preparing' board run leaves that state, running its build job here when no worker has."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        run = boards.get_run(rid)
+        if run["status"] != "preparing":
+            return run
+        job = jobqueue.claim("test-inline", ["boardprep"])
+        if job:
+            jobqueue._run(job["id"], job["kind"], job["params"] or {}, worker="test-inline")
+        else:
+            time.sleep(0.1)
+    raise AssertionError(f"run {rid} still preparing after {timeout} s")
 
 
 # ---- M12: regression rows/alerts for missing plans, per-port HIL errors, work dir cleanup --------------------------

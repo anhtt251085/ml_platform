@@ -293,10 +293,10 @@ function dur(sec) {
 function jobTitle(job) {
   const p = job.params || {};
   return { train: p.name || "Project", fitcheck: "Studio fit check", rebuild: "Reproducibility rebuild", regression: "Pool regression",
-    basetrain: "Pool base weights", recommend: "Architecture recommendation", archverify: "Architecture library SAI check", multimodel: p.name || "Multi-model build", ingest: `Import ${p.filename || "dataset"}` }[job.kind] || `Analyze ${p.filename || "model"}`;
+    basetrain: "Pool base weights", recommend: "Architecture recommendation", archverify: "Architecture library SAI check", multimodel: p.name || "Multi-model build", ingest: `Import ${p.filename || "dataset"}`, boardprep: `Board-run build for ${p.target || "a board"}` }[job.kind] || `Analyze ${p.filename || "model"}`;
 }
 function statusBadge(s, p) {
-  const c = { succeeded: "b-ok", failed: "b-bad", running: "b-acc", queued: "", cancelled: "b-warn" }[s] || "";
+  const c = { succeeded: "b-ok", failed: "b-bad", running: "b-acc", queued: "", preparing: "b-info", cancelled: "b-warn" }[s] || "";
   return `<span class="badge ${c}">${esc(s || "?")}${s === "running" && p !== undefined ? ` ${Math.round(p * 100)}%` : ""}</span>`;
 }
 
@@ -1030,6 +1030,7 @@ route(/^\/job\/([\w]+)$/, async (el, jid) => {
     const r = job.result;
     if (job.kind === "fitcheck" || job.kind === "analyze") return drawPlansOnly(r);
     if (job.kind === "multimodel") return drawMulti(r);
+    if (job.kind === "boardprep") { $("#res").innerHTML = `<div class="callout ${r.queued ? "ok" : "info"}" style="margin-top:16px">Board run ${esc(r.run_id)} ${r.queued ? "built and queued for the board farm" : "was no longer waiting for this build"}. <a href="#/job/${esc(job.params.job_id)}">Open the project</a>.</div>`; return; }
     const sel = r.selected, v = r.variants.find((x) => x.size === sel.size), task = r.template.task;
     const mt = (m) => task === "classification" ? pct(m.value) : fmt(m.value, 3);
     $("#res").innerHTML = `
@@ -1068,7 +1069,7 @@ route(/^\/job\/([\w]+)$/, async (el, jid) => {
     <div class="card" style="margin-top:16px" id="hil"></div>`;
     const rb = $("#rebuild");
     if (rb) rb.onclick = () => busy(rb, "Queuing…", async () => { const j = await api(`/api/jobs/${jid}/rebuild`, { method: "POST" }); toast("Rebuild queued"); location.hash = `#/job/${j.id}`; });
-    drawHil();
+    drawHil().then((pending) => { if (pending) pollHil(); }).catch((e) => { if (!(e instanceof Stale)) toast(e.message); });   // a run still preparing / queued / running: keep its row live
     drawInsight();
   }
   /* insight: what-if sliders, battery life & power, drift */
@@ -1208,18 +1209,19 @@ route(/^\/job\/([\w]+)$/, async (el, jid) => {
       <button class="btn primary" id="hrun">Flash & measure</button></div>
       <p class="small muted" style="margin:8px 0">The board builds the HIL harness firmware around the SAI package for its own target, runs the test vectors, and reports outputs, cycles and painted stack. Outputs are compared bit-exactly with the host build; real boards turn the plan's latency into <b>measured</b>. Emulated boards (QEMU) prove the program on the target ISA; their cycles are not latency.</p>
       ${runs.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Run</th><th>Board</th><th>Status</th><th class="n">Estimated</th><th class="n">Measured</th><th class="n">Error</th><th class="n" title="C feature front end, run on the board from raw windows">Front end</th><th>Outputs</th><th>Stack (painted)</th></tr></thead><tbody>
-      ${runs.map((x) => { const res = x.result || {}, est = x.request.estimated_ms, got = res.latency_ms; return `<tr><td class="mono small">${esc(x.id)}</td><td>${esc(x.board_id || "queued")} ${res.simulated ? `<span class="badge b-warn">simulated</span>` : res.emulated ? `<span class="badge b-info" title="real firmware on QEMU: outputs are real, cycles are QEMU's instruction clock">emulated</span>` : ""}</td><td>${statusBadge(x.status)}</td><td class="n">${ms(est)}</td><td class="n">${res.emulated ? `<span class="small muted">${fmt(res.cycles)} emu. cycles</span>` : ms(got)}</td><td class="n">${est && got && !res.emulated ? `${((got - est) / est * 100).toFixed(1)}%` : "–"}</td><td class="n small">${res.frontend_latency_ms != null ? ms(res.frontend_latency_ms) : res.frontend_ratio != null ? `<span title="front end / model on the emulated ISA (QEMU instruction clock), times SAI's model estimate">${(res.frontend_ratio * 100).toFixed(0)}% of model · ≈${ms(res.frontend_latency_ms_estimate)} ${ev("estimate")}</span>${res.frontend_ms_lower_bound != null ? `<div class="muted" title="instructions on the emulated ISA / board clock: a scalar core needs at least one cycle per instruction">≥ ${ms(res.frontend_ms_lower_bound)} (instruction count)</div>` : ""}` : "–"}</td><td>${res.outputs_match === undefined ? "–" : res.outputs_match ? `<span class="badge b-ok">✓ ${fmt(res.n_vectors)} match</span>` : `<span class="badge b-bad">mismatch</span>`}</td><td>${bytes(res.stack_painted)}</td></tr>`; }).join("")}</tbody></table></div>` : ""}`;
-    const openRun = runs.find((x) => x.status === "queued" || x.status === "running");
+      ${runs.map((x) => { const res = x.result || {}, est = x.request.estimated_ms, got = res.latency_ms; return `<tr><td class="mono small">${esc(x.id)}</td><td>${esc(x.board_id || "queued")} ${res.simulated ? `<span class="badge b-warn">simulated</span>` : res.emulated ? `<span class="badge b-info" title="real firmware on QEMU: outputs are real, cycles are QEMU's instruction clock">emulated</span>` : ""}</td><td>${statusBadge(x.status)}${x.status === "preparing" ? `<div class="small muted">compiling for ${esc(x.target)}</div>` : x.status === "failed" && res.error && res.outputs_match === undefined ? `<div class="small muted" title="${esc(res.error)}">${esc(res.error.slice(0, 80))}</div>` : ""}</td><td class="n">${ms(est)}</td><td class="n">${res.emulated ? `<span class="small muted">${fmt(res.cycles)} emu. cycles</span>` : ms(got)}</td><td class="n">${est && got && !res.emulated ? `${((got - est) / est * 100).toFixed(1)}%` : "–"}</td><td class="n small">${res.frontend_latency_ms != null ? ms(res.frontend_latency_ms) : res.frontend_ratio != null ? `<span title="front end / model on the emulated ISA (QEMU instruction clock), times SAI's model estimate">${(res.frontend_ratio * 100).toFixed(0)}% of model · ≈${ms(res.frontend_latency_ms_estimate)} ${ev("estimate")}</span>${res.frontend_ms_lower_bound != null ? `<div class="muted" title="instructions on the emulated ISA / board clock: a scalar core needs at least one cycle per instruction">≥ ${ms(res.frontend_ms_lower_bound)} (instruction count)</div>` : ""}` : "–"}</td><td>${res.outputs_match === undefined ? "–" : res.outputs_match ? `<span class="badge b-ok">✓ ${fmt(res.n_vectors)} match</span>` : `<span class="badge b-bad">mismatch</span>`}</td><td>${bytes(res.stack_painted)}</td></tr>`; }).join("")}</tbody></table></div>` : ""}`;
+    const isOpen = (x) => ["preparing", "queued", "running"].includes(x.status);
+    const openRun = runs.find(isOpen);
     $("#hrun").disabled = !!openRun;
     $("#hrun").title = openRun ? `Run ${openRun.id} is ${openRun.status}; the next one can start when it finishes` : "";
     $("#hrun").onclick = () => busy($("#hrun"), "Queuing…", async () => {
       const o = $("#hb").selectedOptions[0];
-      await api("/api/boards/runs", { json: { job_id: jid, board_id: o.value || null, target: o.dataset.t || null } });
-      toast("Queued on the board farm");
+      const run = await api("/api/boards/runs", { json: { job_id: jid, board_id: o.value || null, target: o.dataset.t || null } });
+      toast(run.status === "preparing" ? `Preparing: SAI compiles the model for ${run.target}, then the run is queued` : "Queued on the board farm");
       pollHil();
     });
     if (keep && [...$("#hb").options].some((o) => o.value === keep)) $("#hb").value = keep;
-    return runs.some((x) => x.status === "queued" || x.status === "running");
+    return runs.some(isOpen);
   }
   function drawPlansOnly(r) {
     if (job.kind === "regression" || job.kind === "basetrain") {

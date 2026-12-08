@@ -117,6 +117,9 @@ def test_lab_agent_protocol_over_http_with_qemu_driver(tmp_path):
             agent.register()
             # the other target than the selected one: the server compiles the model for md6605 on demand
             run = c.post("/api/boards/runs", json={"job_id": job["id"], "target": "md6605", "board_id": "CI-RV32"}).json()
+            # the compile runs on a worker: the run is 'preparing' (agents get nothing) until it is 'queued'
+            assert run["status"] in ("preparing", "queued")
+            _wait(c, "/api/boards/runs", lambda rs: next(x for x in rs if x["id"] == run["id"])["status"] != "preparing")
             assert agent.poll_once()
             rr = _wait(c, "/api/boards/runs", lambda rs: next(x for x in rs if x["id"] == run["id"])["status"] != "running")
             rr = next(x for x in rr if x["id"] == run["id"])
