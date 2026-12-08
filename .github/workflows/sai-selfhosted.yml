@@ -1,0 +1,112 @@
+name: SAI + QEMU (self-hosted)
+
+# The whole suite WITH the private SAI compiler, the MCU toolchains and QEMU, on a private self-hosted runner
+# (labels: self-hosted, sai) that has a pre-installed SAI checkout. See docs/CI_SAI_RUNNER.md.
+#
+# - Trusted code only: pushes to main, manual runs (write access), and pull requests whose branch lives in THIS
+#   repository. A fork's pull request never reaches the runner (the job is skipped; no pull_request_target).
+# - SAI is never checked out, cached, installed or downloaded here: SAI_REPO comes from the runner's environment.
+# - Only a redacted JUnit report is uploaded (test names and outcomes, no messages or output; tools/ci_junit_redact.py).
+#   The test data directory (SAI builds, packages, firmware) is deleted at the end of every run.
+# - Off until a runner exists: the job runs only when the repository variable SAI_RUNNER_ENABLED is 'true', and it is
+#   continue-on-error (never blocks a merge) until it is made a required check (docs/CI_SAI_RUNNER.md).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: sai-selfhosted-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sai-qemu:
+    name: full suite with SAI + QEMU (self-hosted)
+    if: >-
+      vars.SAI_RUNNER_ENABLED == 'true' && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name == github.repository)
+      )
+    runs-on: [self-hosted, sai]
+    timeout-minutes: 90
+    continue-on-error: true          # non-blocking; remove (and mark the check required) once the runner is proven
+    env:
+      SAI_BIN: ""                    # run SAI in place from SAI_REPO (bin/sai), never a `sai` found on PATH
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+          clean: true
+
+      - name: Check the runner (SAI checkout, toolchains, QEMU)
+        run: |
+          set -euo pipefail
+          : "${SAI_REPO:?SAI_REPO is not set in the runner environment (docs/CI_SAI_RUNNER.md)}"
+          test -f "$SAI_REPO/sai/cli.py" || { echo "::error::SAI_REPO does not point at a SAI checkout"; exit 1; }
+          case "$SAI_REPO" in "$GITHUB_WORKSPACE"*) echo "::error::SAI_REPO must live outside the workspace"; exit 1;; esac
+          export SAI_MD6605_GCC="${SAI_MD6605_GCC:-/opt/xpack/xpack-riscv-none-elf-gcc-13.2.0-2/bin/riscv-none-elf-gcc}"
+          echo "SAI_MD6605_GCC=$SAI_MD6605_GCC" >> "$GITHUB_ENV"
+          for t in "$SAI_MD6605_GCC" arm-none-eabi-gcc qemu-system-arm qemu-system-riscv32; do
+            command -v "$t" >/dev/null || { echo "::error::$t not found on the runner"; exit 1; }
+          done
+          # fingerprint of the SAI checkout's state (not its contents): the run must leave it untouched
+          echo "SAI_BEFORE=$(git -C "$SAI_REPO" status --porcelain --ignored | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - name: Python environment (persistent venv on the runner)
+        run: |
+          set -euo pipefail
+          VENV="${SAI_CI_VENV:-$HOME/sai-ci-venv}"
+          [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
+          "$VENV/bin/pip" install -q --upgrade pip
+          "$VENV/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
+          "$VENV/bin/pip" install -q -r requirements.txt
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+
+      - name: Run the suite (SAI + QEMU)
+        run: |
+          set -euo pipefail
+          export SAI_PLATFORM_DATA="$RUNNER_TEMP/saiplat"
+          LOGS="${SAI_CI_LOG_DIR:-$RUNNER_TEMP/sai-ci-logs}/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$LOGS" "$RUNNER_TEMP/junit"
+          echo "full log and report stay on the runner: $LOGS"
+          # the console shows progress and totals only (no tracebacks: they can quote SAI output)
+          set +e
+          python -m pytest -q tests -p no:cacheprovider -p no:warnings --tb=no -rN \
+            -o junit_logging=no --junitxml="$LOGS/junit-full.xml" > "$LOGS/pytest.log" 2>&1
+          code=$?
+          set -e
+          tail -n 1 "$LOGS/pytest.log"                       # "N passed, M skipped in T s"
+          # failing test ids only (their details are in the full log on the runner)
+          python tools/ci_junit_redact.py "$LOGS/junit-full.xml" "$RUNNER_TEMP/junit/junit-sai-qemu.xml"
+          exit $code
+
+      - name: Upload the redacted JUnit report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: junit-sai-qemu
+          path: ${{ runner.temp }}/junit/junit-sai-qemu.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Clean up (test data, workspace) and check the SAI checkout is untouched
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/saiplat" "$RUNNER_TEMP/junit"
+          git clean -ffdxq
+          if [ -n "${SAI_REPO:-}" ] && [ -n "${SAI_BEFORE:-}" ]; then
+            after=$(git -C "$SAI_REPO" status --porcelain --ignored | sha256sum | cut -c1-16)
+            if [ "$after" = "$SAI_BEFORE" ]; then
+              echo "SAI checkout untouched"
+            else
+              echo "::error::the SAI checkout changed"
+              exit 1
+            fi
+          fi

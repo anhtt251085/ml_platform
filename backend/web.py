@@ -10,7 +10,9 @@ Customer data (datasets, projects, jobs, board runs) is scoped to the caller's o
 from __future__ import annotations
 
 import json
+import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
@@ -64,6 +66,34 @@ def _busy(jobs: list[dict], what: str):
     if jobs:
         j = jobs[0]
         raise HTTPException(409, f"{what} is already {j['status']} (job {j['id']}); wait for it or cancel it first")
+
+_start_lock = threading.RLock()
+_start_depth = threading.local()
+
+
+@contextmanager
+def _one_start():
+    """Check-then-create of the one-at-a-time guards (`_busy`, one open board run per project) as one step. Two
+    requests at once (a double click, two tabs, two API replicas) both passed the check before either had written
+    its job or run, so both were created (found by tests/test_concurrency_stress.py). The check and the write run
+    under a process lock (waiters hold no database connection) and db.exclusive (a file lock next to the SQLite
+    database, a PostgreSQL advisory lock across machines; one extra connection per process at a time). Re-entrant
+    within a thread. Keep slow work (compiles, uploads) outside the block."""
+    depth = getattr(_start_depth, "n", 0)
+    if depth:
+        _start_depth.n = depth + 1
+        try:
+            yield
+        finally:
+            _start_depth.n = depth
+        return
+    with _start_lock, db.exclusive("job-start"):
+        _start_depth.n = 1
+        try:
+            yield
+        finally:
+            _start_depth.n = 0
+
 
 def _job(jid: str, u: dict, log_after: int = 0, metrics_after: int | None = None) -> dict:
     j = pipeline.get(jid, log_after, metrics_after)

@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import numpy as np
 from .. import approvals, archspec, auth, boards, commercial, config, data, db, features, opgaps, pipeline, sai_engine, store
-from ..web import _approval_call, _bad, _busy, _job, _strip_paths, app
+from ..web import _approval_call, _bad, _busy, _one_start, _job, _strip_paths, app
 from .projects import ProjectIn, project_create
 from .datasets import _ds
 
@@ -112,9 +112,10 @@ def automl_start(body: AutoMLIn, u: dict = Depends(auth.require("research"))):
     if (body.architectures or body.templates or body.custom_specs) and not customs:
         raise HTTPException(400, "none of the chosen architectures builds on this dataset: "
                                  + "; ".join(f"{s['name']}: {s['reason']}" for s in skipped)[:600])
-    _busy(pipeline.active_jobs("automl", lambda q: q.get("dataset_id") == body.dataset_id, u["org_id"]),
-          "an AutoML study on this dataset")
-    j = pipeline.create("automl", {**p, "template_id": d.get("template")}, org_id=u["org_id"], user_id=u["id"])
+    with _one_start():
+        _busy(pipeline.active_jobs("automl", lambda q: q.get("dataset_id") == body.dataset_id, u["org_id"]),
+              "an AutoML study on this dataset")
+        j = pipeline.create("automl", {**p, "template_id": d.get("template")}, org_id=u["org_id"], user_id=u["id"])
     auth.audit(u, "automl_started", j["id"], {"dataset": body.dataset_id, "preset": body.preset,
                                                "architectures": [m["options"]["name"] for m in customs]})
     return {**j, "architectures": [{"id": m["id"], "name": m["options"]["name"]} for m in customs],
@@ -301,17 +302,21 @@ def automl_c_package_board_run(jid: str, body: dict | None = None, u: dict = Dep
     target = (body or {}).get("target") or "md6605"
     if target not in sai_engine.MCU_TARGETS:
         raise HTTPException(400, f"target must be one of {sai_engine.MCU_TARGETS}")
-    if boards.open_runs(job_id=jid):
-        raise HTTPException(409, "a board run of this study is already queued or running")
+    busy = "a board run of this study is already queued or running"
+    if boards.open_runs(job_id=jid):        # early answer; checked again with the write below
+        raise HTTPException(409, busy)
     plan = commercial.check_board_run(u, "emulated")
     allowed = None if plan["farm"] == "all" else ["emulated", "simulated"]
     try:
-        exp = hil.forecaster_expected(Path(info["c_dir"]), jd / "fc_host")
+        exp = hil.forecaster_expected(Path(info["c_dir"]), jd / "fc_host")      # a host build: outside the lock
     except hil.HilError as e:
         raise HTTPException(400, str(e)) from None
-    r = boards.request_run(jid, target, None, {"forecaster": True, "forecaster_dir": info["c_dir"],
-                                               "expected_outputs": exp, "allowed_kinds": allowed,
-                                               "family": info.get("family")}, j.get("org_id"))
+    with _one_start():
+        if boards.open_runs(job_id=jid):
+            raise HTTPException(409, busy)
+        r = boards.request_run(jid, target, None, {"forecaster": True, "forecaster_dir": info["c_dir"],
+                                                   "expected_outputs": exp, "allowed_kinds": allowed,
+                                                   "family": info.get("family")}, j.get("org_id"))
     auth.audit(u, "board_run_requested", r["id"], {"job": jid, "target": target, "forecaster": True})
     return r
 
@@ -576,8 +581,9 @@ def job_rebuild(jid: str, u: dict = Depends(auth.current)):
     src = _job(jid, u)
     if src["kind"] != "train" or src["status"] != "succeeded":
         raise HTTPException(400, "only a finished project can be rebuilt")
-    _busy(pipeline.active_jobs("rebuild", lambda p: p.get("job_id") == jid), "a rebuild of this project")
-    j = pipeline.create("rebuild", {"job_id": jid}, org_id=u["org_id"], user_id=u["id"], priority=1)
+    with _one_start():
+        _busy(pipeline.active_jobs("rebuild", lambda p: p.get("job_id") == jid), "a rebuild of this project")
+        j = pipeline.create("rebuild", {"job_id": jid}, org_id=u["org_id"], user_id=u["id"], priority=1)
     auth.audit(u, "rebuild_requested", jid, {"rebuild_job": j["id"]})
     return j
 

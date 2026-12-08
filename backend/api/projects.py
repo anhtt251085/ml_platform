@@ -6,7 +6,7 @@ from __future__ import annotations
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from .. import archlib, archspec, auth, commercial, db, pipeline, store
-from ..web import _bad, _busy, _model_io, _own, app
+from ..web import _bad, _busy, _one_start, _model_io, _own, app
 from .datasets import _ds, _tpl
 
 # ---- projects ----------------------------------------------------------------------------------------------------
@@ -56,12 +56,13 @@ def recommend_start(body: RecommendIn, u: dict = Depends(auth.current)):
         raise HTTPException(400, f"goal must be one of {pipeline.GOALS}")
     cfg = body.model_dump()
     cfg["max_candidates"] = max(2, min(cfg["max_candidates"], 16))
-    _busy(pipeline.active_jobs("recommend", lambda p: (p.get("dataset_id"), p.get("template_id"), p.get("goal"),
-                                                        sorted(p.get("targets") or []))
-                               == (body.dataset_id, body.template_id, body.goal, sorted(body.targets)),
-                               u["org_id"]), "a recommendation for this data, goal and boards")
     cfg["_org_id"] = u["org_id"]
-    job = pipeline.create("recommend", cfg, org_id=u["org_id"], user_id=u["id"], priority=1)
+    with _one_start():
+        _busy(pipeline.active_jobs("recommend", lambda p: (p.get("dataset_id"), p.get("template_id"), p.get("goal"),
+                                                            sorted(p.get("targets") or []))
+                                   == (body.dataset_id, body.template_id, body.goal, sorted(body.targets)),
+                                   u["org_id"]), "a recommendation for this data, goal and boards")
+        job = pipeline.create("recommend", cfg, org_id=u["org_id"], user_id=u["id"], priority=1)
     auth.audit(u, "recommend_started", job["id"], {"template": body.template_id, "dataset": body.dataset_id})
     return job
 
