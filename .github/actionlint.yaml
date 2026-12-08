@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # the private SAI + QEMU runner (.github/workflows/sai-selfhosted.yml, docs/CI_SAI_RUNNER.md)
+  labels:
+    - sai

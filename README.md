@@ -81,6 +81,9 @@ or downloads the SAI compiler**:
 
 The SAI-dependent tests and the pool x board regression run on a machine with the SAI checkout:
 `SAI_REPO=/path/to/sai-compiler-checkout tools/full_check.sh` (it also confirms the checkout was left untouched).
+In CI, `.github/workflows/sai-selfhosted.yml` runs the whole suite with SAI + QEMU on a private self-hosted runner
+that holds the SAI checkout (trusted branches only, never fork pull requests; a redacted JUnit report is the only
+upload): see [docs/CI_SAI_RUNNER.md](docs/CI_SAI_RUNNER.md).
 
 ## Layout
 
