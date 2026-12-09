@@ -184,3 +184,22 @@ def ensure_job(jid: str, finished: bool) -> int:
     except Exception as e:                             # noqa: BLE001
         log.warning("object storage: fetching job %s failed: %s", jid, e)
         return 0
+
+
+def folder_sizes(tops) -> dict:
+    """(top, folder) -> [bytes, bytes of .zip files] of every folder under these data-directory tops in the bucket
+    (the usage meter's storage snapshot: the bucket holds the authoritative copy, machines only a cache)."""
+    s3, out = _client(), {}
+    for top in tops:
+        prefix = _key(top) + "/"
+        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=_bucket(), Prefix=prefix):
+            for o in page.get("Contents", []):
+                rel = o["Key"][len(prefix):]
+                name, _, rest = rel.partition("/")
+                if not rest or rest.rsplit("/", 1)[-1] == SYNCED:
+                    continue
+                d = out.setdefault((top, name), [0, 0])
+                n = int(o.get("Size") or 0)
+                d[0] += n
+                d[1] += n if rest.endswith(".zip") else 0
+    return out

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -66,7 +67,12 @@ def compile(model: Path, target: str, out: Path, data: Path, test: Path | None, 
         cmd += ["--test-data", str(test)]
     if ram_limit:
         cmd += ["--ram-limit", str(int(ram_limit))]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=sai_engine._env(), cwd=out.parent)
+    t0 = time.monotonic()
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=sai_engine._env(), cwd=out.parent)
+    finally:                                   # usage meter: a SAI compile of the running job
+        from . import metering
+        metering.note_compile(time.monotonic() - t0)
     rep_path = out / "sai-front-report.json"
     if p.returncode != 0 or not rep_path.exists():
         txt = (p.stdout or "") + (p.stderr or "")
