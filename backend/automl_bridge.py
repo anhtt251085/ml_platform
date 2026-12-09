@@ -284,7 +284,7 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
                          "distill": bool(p.get("distill")) and task not in ("anomaly_detection", "forecasting")},
            "quantization": {"mode": p.get("quantization") or "ptq", "select_on": "int8",
                             "research_bits": [4] if p.get("int4") and (p.get("quantization") or "ptq") != "none" else [],
-                            # round 18: QAT when INT8 loses more than qat_min_drop (auto), always, or off
+                            # QAT when INT8 loses more than qat_min_drop or the hold-out is too small to tell (auto), always, off
                             "qat": p.get("qat") or ("always" if p.get("quantization") == "qat" else "auto"),
                             "qat_min_drop": float(p["qat_min_drop"]) if p.get("qat_min_drop") is not None else 0.01,
                             "qat_epochs": int(p.get("qat_epochs") or 3)},

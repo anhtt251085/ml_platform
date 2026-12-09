@@ -564,6 +564,75 @@ cheaper per inference than that CNN.
   feasibility) and "Use this model", which freezes that trial exactly as "Freeze the best feasible" does (any
   completed trial can now be frozen), after which "Build it with SAI" makes the project.
 
+### Round 19 (engine 0.20.0): QAT's `auto` rule sized to its decision data
+
+Round 18's `auto` decided on the fold's early-stopping part: fine-tune when INT8 loses more than `qat_min_drop`
+(1 point) there, keep the copy when its INT8 is strictly better there. On small data that part holds 4 to 72
+windows in the benchmark (median 13; in a study it is 15 % of a fold's training part, smaller still), so a 1-point
+loss is invisible (one window is 1.4 to 25 points) and most ties threw a useful fine-tune away.
+
+- **Trigger: fine-tune unless the hold-out can show INT8 is fine.** With n held-out windows and no INT8 loss seen,
+  the true loss can still be up to 1 - 0.05^(1/n) at 95 % (the "rule of three", ~3/n). So `auto` now also
+  fine-tunes when the decision part has fewer than `qat_min_windows(qat_min_drop)` windows (299 for 1 point, 59
+  for 5 points), and skips only when a part at least that large shows a loss within the threshold. A loss above
+  the threshold still triggers at any size. Data-size aware by construction: QAT costs nothing extra on large data
+  where the hold-out can see the loss, and the fine-tune is cheap on small data (at least `qat_min_steps` 200
+  optimiser steps). Rejected: using INT8-vs-float argmax agreement on the fit part as extra evidence: the network
+  fits those windows confidently, so it overstates agreement (the fit part showed 100 % agreement in 142 of the
+  first 164 runs, 11 of which then lost more than 1 point on TEST).
+- **Keep: better, or tied with a lower cross-entropy.** The copy is kept when its INT8 is better than PTQ on the
+  decision part, or equal there and its cross-entropy of the true class there is lower (classification; for other
+  metrics a tie keeps PTQ). A kept copy is never worse than PTQ on the decision part. Implemented as
+  `sai_automl.trial.qat_trigger` / `qat_keep`; every fold's `qat` record carries `decide_windows`, the trigger
+  reason and, on a tie, both cross-entropies.
+- **Chosen on one half, reported on the other.** `tools/qat_benchmark.py` (extended, not replaced) now records what
+  any rule can see per run (the early-stopping windows each model gets right, the cross-entropies there, argmax
+  agreement with float) and compares rules offline on the same 450 fits (30 datasets x 5 networks x 3 seeds, the
+  same fits as round 18: its numbers reproduce exactly). The rule was chosen on the selection half (GunPoint,
+  Coffee, TwoLeadECG, SonyAIBORobotSurface1, ECGFiveDays, Trace, SyntheticControl, Beef, ToeSegmentation1,
+  BasicMotions, ERing, NATOPS, Libras, demo bearing, demo har; seed 17) among the keep variants with the size
+  trigger, by mean TEST INT8 accuracy; then measured on the other 15 datasets with seeds 18 / 19.
+
+  | Part (runs) | Float | PTQ | Old auto | **New auto** | Always + strict keep | QAT always kept | Keep unless worse* |
+  |---|---|---|---|---|---|---|---|
+  | selection: half the datasets, seed 17 (75) | 0.8298 | 0.8203 | 0.8281 | **0.8315** | 0.8288 | 0.8288 | 0.8295 |
+  | **held out: other datasets, seeds 18/19 (150)** | 0.7603 | 0.7512 | 0.7593 | **0.7636** | 0.7634 | 0.7666 | 0.7689 |
+  | held-out datasets, seed 17 (75) | 0.7745 | 0.7585 | 0.7669 | **0.7661** | 0.7674 | 0.7712 | 0.7718 |
+  | selection datasets, seeds 18/19 (150) | 0.8122 | 0.8081 | 0.8099 | **0.8165** | 0.8130 | 0.8177 | 0.8173 |
+  | all (450) | 0.7915 | 0.7829 | 0.7889 | **0.7930** | 0.7915 | 0.7947 | 0.7956 |
+
+  \* size trigger, keep when INT8 is not worse on the decision part (ties go to QAT); not chosen: it was behind
+  the cross-entropy tie-break on the selection half (0.8295 vs 0.8315), though ahead on the held-out half.
+
+  | All 450 runs | Fine-tuned | Kept | Final INT8 worse than PTQ on TEST | Better | QAT s per run |
+  |---|---|---|---|---|---|
+  | old auto (round 18) | 42 | 31 | 8 | 21 | 0.16 |
+  | **new auto** | 450 | 270 | 61 | 112 | 1.65 |
+  | always + strict keep | 450 | 77 | 17 | 55 | 1.65 |
+  | QAT always kept | 450 | 450 | 136 | 185 | 1.65 |
+
+  | Network (all 450 runs) | Float | PTQ | Old auto | New auto | New auto worse than PTQ (runs) | QAT s / fit s |
+  |---|---|---|---|---|---|---|
+  | cnn1d (generic) | 0.842 | 0.825 | 0.840 | 0.842 | 12 of 90 | 1.2 / 2.2 |
+  | CNN-1D S (exporter) | 0.856 | 0.849 | 0.852 | 0.856 | 17 of 90 | 0.6 / 1.5 |
+  | DS-TCN S (exporter) | 0.801 | 0.790 | 0.795 | 0.804 | 14 of 90 | 0.7 / 2.2 |
+  | Res-TCN S (exporter) | 0.863 | 0.854 | 0.861 | 0.865 | 10 of 90 | 1.0 / 2.3 |
+  | GRU S (generic) | 0.595 | 0.597 | 0.597 | 0.599 | 8 of 90 | 4.8 / 10.1 |
+
+  Findings: on the fully held-out half new auto gains +1.25 points over PTQ against old auto's +0.82 (0.7636 vs
+  0.7593); on the held-out datasets with the selection seed it is slightly behind old auto (0.7661 vs 0.7669,
+  -0.08 points), and ahead on the other two parts; over all runs it reaches float (0.7930 vs 0.7915) where old auto recovered 0.6
+  of 0.9 points. On the 21 (dataset, network) pairs where PTQ loses more than 1 point on TEST it averages 0.747
+  (old auto 0.735, QAT 0.751, float 0.762, PTQ 0.691). The cost is honest too: the final INT8 model is worse
+  than PTQ on TEST in 61 of 450 runs (old auto 8, because it rarely acted), better in 112; of the 270 kept
+  fine-tunes 61 were worse on TEST (23 %, old auto 8 of 31 = 26 %): a few dozen held-out windows cannot do much
+  better. Time: on these small sets auto now fine-tunes every fold, adding about 45 % to the training time (QAT
+  1.65 s against a 3.6 s fit per run here; round 18's machine measured 4.9 s / 10.7 s), which a time-budgeted
+  study pays in fewer trials. The fine-tune still runs only within what is left of the fold's time share and the
+  study deadline (it is skipped when nothing is left); `qat: off` or a larger `qat_min_drop` (fewer windows
+  needed: 59 at 5 points) trade it back. Large data is unaffected: with 299 or more held-out windows the rule is
+  round 18's.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines
