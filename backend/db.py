@@ -237,6 +237,14 @@ MIGRATIONS.append("""
     """)
 
 
+# customer onboarding (round 19): the guided first-run flow's state, one row per user (board, data, first project,
+# dismissed / completed); JSON in `state` so later steps need no migration
+MIGRATIONS.append("""
+    CREATE TABLE onboarding (user_id TEXT PRIMARY KEY, org_id TEXT, state TEXT, created REAL, updated REAL);
+    CREATE INDEX onboarding_org_i ON onboarding(org_id);
+    """)
+
+
 def postgres() -> bool:
     return bool(config.DB_URL)
 
