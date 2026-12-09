@@ -74,6 +74,7 @@ PUBLIC = {
     ("GET", "/api/auth/saml/{org_id}/metadata"): "SAML service-provider metadata for the IdP (public by design)",
     ("GET", "/api/auth/saml/{org_id}/start"): "SAML sign-in start (AuthnRequest redirect)",
     ("POST", "/api/auth/saml/{org_id}/acs"): "SAML ACS: signed assertion + RelayState cookie + single-use request ID",
+    ("GET", "/docs/getting-started"): "the Getting started guide (docs/GETTING_STARTED.md, escaped HTML); no tenant data",
 }
 # Routes authenticated by a machine credential instead of a user: the credential's kind -> its routes
 MACHINE = {
@@ -97,6 +98,7 @@ SHARED_PARAM = {
     ("GET", "/api/auth/saml/{org_id}/metadata"): "public sign-in metadata of an organisation",
     ("GET", "/api/auth/saml/{org_id}/start"): "public sign-in entry point of an organisation",
     ("POST", "/api/auth/saml/{org_id}/acs"): "public sign-in endpoint (the assertion names the organisation's IdP)",
+    ("POST", "/api/samples/{sid}"): "sample ids name the shared built-in demo catalog; the dataset is created in the caller's org",
 }
 
 
@@ -402,6 +404,9 @@ def BODY_REFS(a: Tenant, b: Tenant) -> dict:
         ("POST", "/api/studio/basetrain"): ("/api/studio/basetrain", {"json": {"template_id": TPL, "dataset_id": a.ds}}),
         ("POST", "/api/boards/runs"): ("/api/boards/runs", {"json": {"job_id": a.job}}),
         ("GET", "/api/boards/runs"): (f"/api/boards/runs?job_id={a.job}", {}),
+        ("PUT", "/api/onboarding"): ("/api/onboarding", {"json": {"dataset_id": a.ds}}),
+        ("PUT", "/api/onboarding#job"): ("/api/onboarding", {"json": {"job_id": a.job}}),
+        ("GET", "/api/onboarding/results"): (f"/api/onboarding/results?job_id={a.job}", {}),
         ("POST", "/api/jobs/{jid}/devboard"): (f"/api/jobs/{b.job}/devboard",
                                                {"json": {"target": t, "inputs": {"dataset_id": a.ds}}}),
         **{(m, p): (f"{p}?org_id={a.org}", {}) for m, p in (
@@ -418,6 +423,8 @@ SHARED_ID_FIELDS = {"template_id": "pool model types are shared by every organis
 # (method, path) with an id field handled outside BODY_REFS, and why
 ID_FIELD_REVIEWED = {
     ("POST", "/api/admin/users"): "org_id is honoured for platform admins only (test_admin_user_org_id_is_ignored...)",
+    ("GET", "/api/org/usage"): "org_id is honoured for platform admins only (test_usage_org_id_is_ignored...)",
+    ("GET", "/api/org/usage/statement"): "org_id is honoured for platform admins only (test_usage_org_id_is_ignored...)",
 }
 
 
@@ -465,6 +472,15 @@ def test_admin_user_org_id_is_ignored_for_organisation_admins(tenants):
                                                           "role": "admin", "password": "password-123",
                                                           "org_id": a.org})
         assert r.status_code == 200 and r.json()["org_id"] == b.org
+
+
+def test_usage_org_id_is_ignored_for_organisation_admins(tenants):
+    a, b = tenants
+    with _client("198.51.100.19") as c:
+        r = c.get(f"/api/org/usage?org_id={a.org}", headers=b.h)
+        assert r.status_code == 200 and r.json()["org"]["id"] == b.org, r.text[:300]
+        r = c.get(f"/api/org/usage/statement?org_id={a.org}&format=json", headers=b.h)
+        assert r.status_code == 200 and a.org not in r.text, r.text[:300]
 
 
 def test_capture_token_of_another_recording_is_refused(tenants):

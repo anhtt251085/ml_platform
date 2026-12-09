@@ -122,7 +122,9 @@ async function noHorizontalScroll(page, what) {
       for (const [hash, name, wait] of [["#/start", "results", "h2:has-text('Your first model on')"], ["#/projects", "projects", "#samples"], ["#/", "dashboard", "h1"]]) {
         await page.goto(`${BASE}/${hash}`);
         await page.waitForSelector(wait, { timeout: 20000 });
-        await page.waitForLoadState("networkidle");
+        // not "networkidle": API answers carry Cache-Control: no-store, and Chromium then never reports the page idle
+        await page.waitForLoadState("load");
+        await page.waitForTimeout(800);   // let the page finish its follow-up renders
         await noHorizontalScroll(page, `phone ${name}`);
         await shot(page, `${label}-${name}`);
       }

@@ -10,20 +10,33 @@ from .. import auth, billing, commercial, db, metering
 from ..web import _bad, app
 
 
-@app.middleware("http")
-async def _quota_warnings(request: Request, call_next):
+class _QuotaWarnings:
     """Soft quota warnings (80 % of a metered allowance) raised while handling the request go back in a header the
-    web app shows as a notice; API clients may log it."""
-    box: list = []
-    token = commercial.WARNINGS.set(box)
-    try:
-        resp = await call_next(request)
-    finally:
-        commercial.WARNINGS.reset(token)
-    if box:
-        text = "; ".join(dict.fromkeys(box))
-        resp.headers["X-SAI-Quota-Warning"] = text.encode("ascii", "replace").decode()[:900]
-    return resp
+    web app shows as a notice; API clients may log it. Plain ASGI (not BaseHTTPMiddleware), so the request body
+    stream and the errors raised while reading it (e.g. the body limit's 413) pass through untouched."""
+
+    def __init__(self, app_):
+        self.app = app_
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        box: list = []
+        token = commercial.WARNINGS.set(box)
+
+        async def send_w(message):
+            if message["type"] == "http.response.start" and box:
+                text = "; ".join(dict.fromkeys(box)).encode("ascii", "replace")[:900]
+                message = {**message, "headers": [*message.get("headers", []),
+                                                  (b"x-sai-quota-warning", text)]}
+            await send(message)
+        try:
+            await self.app(scope, receive, send_w)
+        finally:
+            commercial.WARNINGS.reset(token)
+
+
+app.add_middleware(_QuotaWarnings)
 
 
 def _period(period: str | None) -> str:

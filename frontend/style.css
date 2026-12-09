@@ -147,8 +147,8 @@ table.t { width: 100%; border-collapse: collapse; font-size: 13px; }
 .callout.info { border-color: var(--info); background: var(--info-soft); }
 .callout.ok { border-color: var(--ok); background: var(--ok-soft); }
 .callout.bad { border-color: var(--bad); background: var(--bad-soft); }
-.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
-.tab { padding: 8px 12px; cursor: pointer; border-bottom: 2px solid transparent; color: var(--muted); font-weight: 550; background: none; border-top: 0; border-left: 0; border-right: 0; font: inherit; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; overflow-x: auto; max-width: 100%; scrollbar-width: thin; }
+.tab { padding: 8px 12px; cursor: pointer; border-bottom: 2px solid transparent; color: var(--muted); font-weight: 550; background: none; border-top: 0; border-left: 0; border-right: 0; font: inherit; white-space: nowrap; flex: none; }
 .tab.on { color: var(--accent); border-color: var(--accent); }
 .hero { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; }
 .big { font-size: 28px; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
