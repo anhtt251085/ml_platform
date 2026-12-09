@@ -67,8 +67,11 @@ def admin_org_deployment(oid: str, body: dict, u: dict = Depends(auth.require("p
 
 @app.get("/api/plan")
 def plan_usage(u: dict = Depends(auth.current)):
-    return {"plan": commercial.plan_of(u), "usage": commercial.counts(u["org_id"]), "plans": commercial.PLANS,
-            "deployment": commercial.settings(u["org_id"])["deployment"], "metered": auth.usage(u["org_id"])}
+    plan = commercial.plan_of(u)
+    return {"plan": plan, "usage": commercial.counts(u["org_id"]), "plans": commercial.PLANS,
+            "deployment": commercial.settings(u["org_id"])["deployment"], "metered": auth.usage(u["org_id"]),
+            "quotas": commercial.quota_status(u["org_id"], plan["tier"]), "allowances": commercial.ALLOWANCES,
+            "quota_exempt": bool(u.get("staff"))}
 
 
 @app.put("/api/org/brand")

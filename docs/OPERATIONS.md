@@ -118,6 +118,16 @@ the workers (priority above training), never in the API request; the run stays `
 - **Worker heartbeats:** every worker thread refreshes its row in the `workers` table every 30 s (Admin > Health &
   queue lists them); `sai_platform_worker_capacity{kind}` shows a kind no live worker takes (e.g. `boardprep`).
 
+## Usage metering and billing (`docs/BILLING.md`)
+
+- Every organisation's job CPU time, SAI compiles, board-farm minutes (physical / emulated) and daily storage are
+  recorded as append-only usage events, once per source event, safe across workers, machines and retries.
+- Plans' monthly allowances are enforced from the meter (warning header at 80 %, 402 at 100 %; staff exempt).
+- Set `SAI_PLATFORM_METER_JOB_THREADS` on workers to the threads one job uses (CPU-seconds = wall time x threads).
+- Monthly: close the previous month and export it - `python tools/billing_export.py --period YYYY-MM --out DIR
+  --close` (Stripe-shaped meter events + statements, JSON and CSV; idempotent; never calls Stripe).
+- The storage snapshot runs once per UTC day in any running worker; Admin > Usage & billing shows the last one.
+
 ## Load test (`tools/load_test.py`)
 
     python tools/load_test.py --url https://staging.example --users 50 --seconds 300 --email ... --password ...

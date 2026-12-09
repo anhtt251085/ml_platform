@@ -237,6 +237,22 @@ MIGRATIONS.append("""
     """)
 
 
+# usage metering and billing (round 19, docs/BILLING.md): append-only usage events, one per (meter, source event) -
+# a retry, a second worker or a second machine recording the same thing inserts nothing; the billing period (UTC
+# month) is stored with the event (an event for a period already closed is booked into the next open one); closed
+# periods keep their frozen statement; board runs keep the time a board claimed them (board minutes)
+MIGRATIONS.append("""
+    CREATE TABLE usage_events (id INTEGER PRIMARY KEY AUTOINCREMENT, org_id TEXT, meter TEXT, dim TEXT, value REAL,
+                               ts REAL, day TEXT, period TEXT, source_id TEXT, project_id TEXT, job_id TEXT,
+                               detail TEXT, created REAL);
+    CREATE UNIQUE INDEX usage_events_u ON usage_events(meter, source_id);
+    CREATE INDEX usage_events_org_i ON usage_events(org_id, period, meter);
+    CREATE TABLE billing_periods (org_id TEXT, period TEXT, closed REAL, closed_by TEXT, statement TEXT,
+                                  PRIMARY KEY (org_id, period));
+    ALTER TABLE hil_runs ADD COLUMN started REAL;
+    """)
+
+
 def postgres() -> bool:
     return bool(config.DB_URL)
 

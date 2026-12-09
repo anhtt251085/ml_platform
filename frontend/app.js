@@ -28,6 +28,8 @@ async function api(path, opts = {}) {
   const r = await fetch(path, init);
   if (gen !== GEN && !opts.anyPage) throw new Stale("stale");
   if (r.status === 401 && !path.startsWith("/api/auth/")) { showLogin(); throw new Stale("signed out"); }
+  const qw = r.headers.get("X-SAI-Quota-Warning");          // 80 % of a metered monthly allowance (docs/BILLING.md)
+  if (qw) setTimeout(() => toast("Usage notice: " + qw), 0);
   const ct = r.headers.get("content-type") || "";
   const body = ct.includes("json") ? await r.json() : await r.text();
   if (!r.ok) { const e = new Error(errText(body, r.status)); e.status = r.status; throw e; }
@@ -2319,6 +2321,7 @@ route(/^\/plan$/, async (el) => {
   <div class="grid g2"><div class="card"><h2>This month</h2><div class="stack">
       <div><div class="small muted">Projects</div>${bar(d.usage.projects, d.plan.projects_per_month)}</div>
       <div><div class="small muted">Board-farm runs</div>${bar(d.usage.farm_runs, d.plan.farm_runs_per_month)}</div></div>
+      <h3 style="margin-top:14px">Metered allowances (this month, UTC)</h3>${d.quota_exempt ? `<p class="small muted">Platform staff: allowances do not apply.</p>` : `<div class="stack">${d.quotas.map(quotaBar).join("")}</div>`}${ME.perms.org_admin ? `<p class="small"><a href="#/usage">Usage &amp; billing →</a></p>` : ""}
       <h3 style="margin-top:14px">Metered (all time)</h3><p class="small">${Object.entries(d.metered).map(([k, v]) => `${esc(k)}: ${fmt(v.qty, 1)}`).join(" · ") || "–"}</p></div>
     <div class="card"><h2>Deployment rights</h2>
       ${d.deployment.model === "none" ? `<div class="callout">No deployment rights yet: packages are <b>evaluation only</b> (marker file, compile-time warning). Production deployment is licensed per unit (royalty) or as a buyout — contact your SAI representative.</div>` : `<div class="callout ok">Deployment licensed: <b>${esc(d.deployment.model)}</b>${d.deployment.units ? `, ${fmt(d.deployment.units)} units` : ""}. Packages trained on commercially licensed data are production packages.</div>`}
@@ -2329,11 +2332,75 @@ route(/^\/plan$/, async (el) => {
     <tr><td class="muted">Package downloads</td>${Object.values(d.plans).map((p) => `<td>${yes(p.packages)}</td>`).join("")}</tr>
     <tr><td class="muted">Board farm</td>${Object.values(d.plans).map((p) => `<td>${p.farm === "none" ? "—" : p.farm === "emulated" ? "emulated boards" : "emulated + physical (measured)"}</td>`).join("")}</tr>
     <tr><td class="muted">Farm runs / month</td>${Object.values(d.plans).map((p) => `<td>${p.farm_runs_per_month || "—"}</td>`).join("")}</tr>
+    ${Object.entries(d.allowances).map(([k, a]) => `<tr><td class="muted">${esc(a.label)} / month</td>${Object.values(d.plans).map((p) => `<td>${p.allowances[k] === null ? "unlimited" : p.allowances[k] ? `${fmt(p.allowances[k])} ${esc(a.unit)}` : "—"}</td>`).join("")}</tr>`).join("")}
     <tr><td class="muted">Queue priority</td>${Object.values(d.plans).map((p) => `<td>${p.priority ? "priority" : "standard"}</td>`).join("")}</tr>
     <tr><td class="muted">Support</td>${Object.values(d.plans).map((p) => `<td>${esc(p.support)}</td>`).join("")}</tr>
   </tbody></table></div><p class="small muted" style="margin-top:8px">Prices and deployment royalties are quoted by SAI. Upgrades are applied by your SAI representative.</p></div>`;
   const bs = $("#bs");
   if (bs) bs.onclick = async () => { await api("/api/org/brand", { method: "PUT", json: { product_name: $("#bn").value, accent: $("#ba").value, logo_text: $("#bl").value } }); toast("Branding saved"); boot(); };
+});
+
+/* ------------------------------------------------------------------------------------------------ usage & billing */
+const METER_VIEW = {      // meter -> [label, unit shown, scale from the stored value]
+  job_cpu_seconds: ["Compute", "CPU-h", 1 / 3600], sai_compiles: ["SAI compiles", "", 1],
+  sai_compile_seconds: ["SAI compile time", "min", 1 / 60], board_minutes: ["Board-farm time", "min", 1],
+  storage_gb_days: ["Storage", "GB-days", 1],
+};
+function quotaBar(q) {
+  const col = q.state === "over" ? "var(--bad)" : q.state === "warn" ? "var(--warn)" : "var(--accent)";
+  if (q.allowance === null) return `<div class="row small"><span style="width:170px">${esc(q.label)}</span><span class="muted">${fmt(q.used, 1)} ${esc(q.unit)} · unlimited</span></div>`;
+  const pct = q.allowance > 0 ? Math.min(100, q.used / q.allowance * 100) : (q.used > 0 ? 100 : 0);
+  const what = q.gate ? `at 100% new ${q.gate === "compute" ? "training / AutoML / rebuild jobs" : q.gate.replace("board:", "") + " board runs"} are refused` : "soft limit: a warning only";
+  return `<div class="row small" title="${esc(what)}"><span style="width:170px">${esc(q.label)}</span><div class="progress" style="flex:1;height:10px"><i style="width:${pct}%;background:${col}"></i></div><span class="mono" style="min-width:170px;text-align:right">${fmt(q.used, 1)} / ${fmt(q.allowance)} ${esc(q.unit)}</span>${q.state !== "ok" ? `<span class="badge ${q.state === "over" ? "b-bad" : "b-warn"}">${q.state === "over" ? "limit reached" : fmt(q.pct * 100) + "%"}</span>` : ""}</div>`;
+}
+function dayBars(daily, meter, scale, w = 640, h = 170) {
+  const vals = daily.map((d) => (d[meter] || 0) * scale), max = Math.max(...vals, 0) || 1, pad = { l: 44, b: 22, t: 8 };
+  const bw = (w - pad.l) / Math.max(vals.length, 1);
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" role="img" aria-label="daily ${esc(meter)}" style="font-size:10px">`;
+  for (let i = 0; i <= 2; i++) { const v = max * i / 2, y = h - pad.b - v / max * (h - pad.b - pad.t); s += `<line x1="${pad.l}" x2="${w}" y1="${y}" y2="${y}" stroke="var(--line)"/><text x="${pad.l - 5}" y="${y + 3}" text-anchor="end" fill="var(--muted)">${fmt(v, v < 10 ? 2 : 0)}</text>`; }
+  vals.forEach((v, i) => {
+    const bh = v / max * (h - pad.b - pad.t);
+    s += `<rect x="${pad.l + i * bw + 1}" y="${h - pad.b - bh}" width="${Math.max(bw - 2, 1)}" height="${bh}" fill="var(--c1)"><title>${esc(daily[i].day)}: ${fmt(v, 2)}</title></rect>`;
+    if (i % 5 === 0) s += `<text x="${pad.l + i * bw + bw / 2}" y="${h - 6}" text-anchor="middle" fill="var(--muted)">${esc(daily[i].day.slice(8))}</text>`;
+  });
+  return s + "</svg>";
+}
+route(/^\/usage$/, async (el) => {
+  if (!ME.perms.org_admin) { el.innerHTML = `<div class="callout bad">Usage &amp; billing is for organisation admins (your role: <b>${esc(ME.role)}</b>).</div>`; return; }
+  let period = new Date().toISOString().slice(0, 7), org = "", meter = "job_cpu_seconds";
+  const draw = async () => {
+    const d = await api(`/api/org/usage?period=${encodeURIComponent(period)}${org ? `&org_id=${encodeURIComponent(org)}` : ""}`);
+    const tile = (m) => {
+      const [lab, unit, sc] = METER_VIEW[m], dims = Object.entries(d.totals[m].by_dim);
+      return `<div class="card stat"><span class="v">${fmt(d.totals[m].value * sc, 1)}</span><span class="l">${esc(lab)}${unit ? ` (${unit})` : ""}${m === "board_minutes" && dims.length ? `<br><span class="small">${dims.map(([k, v]) => `${esc(k)} ${fmt(v, 1)}`).join(" · ")}</span>` : ""}</span></div>`;
+    };
+    const sq = `${encodeURIComponent(period)}${org ? `&org_id=${encodeURIComponent(org)}` : ""}`;
+    const cols = Object.keys(METER_VIEW);
+    el.innerHTML = `<div class="page-h"><div><h1>Usage &amp; billing</h1><p class="muted">${esc(d.org.name)} · ${esc(d.org.tier)} plan · billing period ${esc(d.period)} (UTC)${d.closed ? ` · <span class="badge b-ok">closed ${esc(d.closed_at)}</span>` : d.current ? " · in progress" : ""}</p></div>
+      <div class="row"><input type="month" id="up" value="${esc(period)}" aria-label="billing period"><a class="btn sm" href="/api/org/usage/statement?period=${sq}&format=csv">⬇ Statement CSV</a><a class="btn sm" href="/api/org/usage/statement?period=${sq}" target="_blank">JSON</a></div></div>
+      ${d.exempt ? `<div class="callout">Platform staff usage is metered for cost tracking; allowances do not apply.</div>` : ""}
+      <div class="grid g4">${["job_cpu_seconds", "sai_compiles", "board_minutes", "storage_gb_days"].map(tile).join("")}</div>
+      <div class="grid g2" style="margin-top:16px"><div class="card"><h2>Monthly allowances</h2><div class="stack">${d.quotas.map(quotaBar).join("")}</div>
+        <p class="small muted" style="margin-top:8px">Warning from ${fmt(d.warn_at * 100)}% of an allowance; at 100% new jobs or board runs behind it are refused until the next period (storage only warns).</p></div>
+        <div class="card"><div class="row"><h2 style="flex:1">Per day</h2><select id="um" aria-label="meter">${cols.map((m) => `<option value="${m}" ${m === meter ? "selected" : ""}>${esc(METER_VIEW[m][0])}${METER_VIEW[m][1] ? ` (${METER_VIEW[m][1]})` : ""}</option>`).join("")}</select></div><div id="uchart">${dayBars(d.daily, meter, METER_VIEW[meter][2])}</div></div></div>
+      <div class="card" style="margin-top:16px"><h2>By project</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Project</th>${cols.map((m) => `<th class="n">${esc(METER_VIEW[m][0])}${METER_VIEW[m][1] ? ` (${METER_VIEW[m][1]})` : ""}</th>`).join("")}</tr></thead><tbody>
+        ${d.projects.map((p) => `<tr><td>${p.project_id ? `<a href="#/project/${esc(p.project_id)}">${esc(p.name || p.project_id)}</a>` : `<span class="muted">${esc(p.name)}</span>`}</td>${cols.map((m) => `<td class="n">${fmt((p.meters[m] || 0) * METER_VIEW[m][2], 2)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${cols.length + 1}" class="empty">No usage in this period</td></tr>`}</tbody></table></div></div>
+      ${ME.perms.platform_admin ? `<div class="card" style="margin-top:16px" id="uadm"><h2>All organisations</h2><div class="small muted">Loading…</div></div>` : ""}`;
+    $("#up").onchange = () => { period = $("#up").value || period; draw(); };
+    $("#um").onchange = () => { meter = $("#um").value; $("#uchart").innerHTML = dayBars(d.daily, meter, METER_VIEW[meter][2]); };
+    if (!ME.perms.platform_admin) return;
+    const a = await api(`/api/admin/usage?period=${encodeURIComponent(period)}`);
+    const worst = (qs) => qs.filter((x) => x.pct !== null).sort((x, y) => y.pct - x.pct)[0];
+    $("#uadm").innerHTML = `<h2>All organisations · ${esc(a.period)}</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Organisation</th><th>Tier</th><th class="n">CPU-h</th><th class="n">Compiles</th><th class="n">Board min (phys / emu)</th><th class="n">GB-days</th><th>Highest allowance use</th><th>Stripe customer</th><th></th></tr></thead><tbody>
+      ${a.orgs.map((o) => { const w = worst(o.quotas); return `<tr><td><b>${esc(o.name)}</b>${o.internal ? ` <span class="badge">internal</span>` : ""}<div class="small muted mono">${esc(o.id)}</div></td><td>${esc(o.tier)}</td><td class="n">${fmt(o.totals.job_cpu_seconds / 3600, 2)}</td><td class="n">${fmt(o.totals.sai_compiles)}</td><td class="n">${fmt(o.board_minutes.physical || 0, 1)} / ${fmt(o.board_minutes.emulated || 0, 1)}</td><td class="n">${fmt(o.totals.storage_gb_days, 2)}</td><td class="small">${w && !o.internal ? `${esc(w.label)} <span class="badge ${w.state === "over" ? "b-bad" : w.state === "warn" ? "b-warn" : ""}">${fmt(w.pct * 100)}%</span>` : "–"}</td><td class="small">${o.internal ? "–" : `<input data-cus="${esc(o.id)}" value="${esc(o.stripe_customer_id || "")}" placeholder="cus_…" style="width:130px" aria-label="Stripe customer id">`}</td><td><button class="btn sm ghost" data-view="${esc(o.id)}">View</button></td></tr>`; }).join("")}</tbody></table></div>
+      <div class="row" style="margin-top:12px"><button class="btn" id="usnap">Storage snapshot now</button><button class="btn" id="uclose">Close ${esc(a.period)}</button><a class="btn" href="/api/admin/billing/export?period=${encodeURIComponent(a.period)}&format=csv">⬇ Stripe meter events (CSV)</a><a class="btn" href="/api/admin/billing/export?period=${encodeURIComponent(a.period)}" target="_blank">JSON</a></div>
+      <p class="small muted" style="margin-top:8px">Closing freezes every customer's statement for the period (idempotent; usage recorded later goes into the next period). Exports are files to send to Stripe; the platform never calls a payment service. Last storage snapshot: ${a.storage_last ? esc(a.storage_last.day) : "none yet"}.</p>`;
+    $$("[data-view]", el).forEach((b) => (b.onclick = () => { org = b.dataset.view; draw(); }));
+    $$("[data-cus]", el).forEach((x) => (x.onchange = async () => { try { await api(`/api/admin/orgs/${x.dataset.cus}/billing`, { json: { stripe_customer_id: x.value } }); toast("Stripe customer saved"); } catch (e) { toast(e.message); } }));
+    $("#usnap").onclick = () => busy($("#usnap"), "Measuring…", async () => { const r = await api("/api/admin/metering/storage-snapshot", { method: "POST" }); toast(`Storage snapshot ${r.day}: ${r.events} new event(s)`); draw(); });
+    $("#uclose").onclick = async () => { if (!confirm(`Close ${a.period} for every customer organisation? Statements are frozen.`)) return; try { const r = await api("/api/admin/billing/close", { json: { period: a.period } }); toast(`${r.statements.length} statement(s) closed`); draw(); } catch (e) { toast(e.message); } };
+  };
+  await draw();
 });
 
 /* ------------------------------------------------------------------------------------------------ security (user) */
