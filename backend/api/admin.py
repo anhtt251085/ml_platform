@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel
-from .. import auth, commercial, config, db, pipeline
+from .. import auth, commercial, config, db, pipeline, ratelimit
 from ..web import _bad, app
 
 # ---- admin -------------------------------------------------------------------------------------------------------
@@ -88,7 +88,7 @@ def admin_users(u: dict = Depends(auth.require("org_admin"))):
     return auth.users(auth.scope(u))
 
 
-@app.post("/api/admin/users")
+@app.post("/api/admin/users", dependencies=[Depends(ratelimit.per_user("user_create"))])
 def admin_user_create(body: UserIn, u: dict = Depends(auth.require("org_admin"))):
     org_id = body.org_id if auth.has(u, "platform_admin") and body.org_id else u["org_id"]
     if not auth.org(org_id):
@@ -123,7 +123,7 @@ def admin_agents(u: dict = Depends(auth.require("farm_admin"))):
     return auth.agents()
 
 
-@app.post("/api/admin/agents")
+@app.post("/api/admin/agents", dependencies=[Depends(ratelimit.per_user("credential"))])
 def admin_agent_create(body: dict, u: dict = Depends(auth.require("farm_admin"))):
     a, token = auth.create_agent(body.get("name") or "lab agent", (body.get("partner") or "").strip()[:80] or None)
     auth.audit(u, "agent_created", a["id"], {"name": a["name"]})

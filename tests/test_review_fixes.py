@@ -171,7 +171,7 @@ def test_api_hardening():
         for _ in range(10):
             c.post("/api/auth/login", json={"email": "m@cyber.test", "password": "nope"})
         r = c.post("/api/auth/login", json={"email": "m@cyber.test", "password": "password-2"})
-        assert r.status_code == 401 and "too many" in r.json()["detail"]
+        assert r.status_code == 429 and "too many" in r.json()["detail"] and r.headers["Retry-After"]
 
 
 # ---- follow-ups: cookies, retention, queued ingest ---------------------------------------------------------------

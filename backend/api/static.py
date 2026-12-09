@@ -20,17 +20,5 @@ async def _unhandled(request, exc):
                         headers={"X-Request-ID": eid})
 
 
-@app.middleware("http")
-async def _security_headers(request, call_next):
-    resp = await call_next(request)
-    resp.headers.setdefault("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' "
-                            "'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; "
-                            "base-uri 'none'")
-    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-    resp.headers.setdefault("Referrer-Policy", "no-referrer")
-    if request.url.scheme == "https":
-        resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-    return resp
-
-
+# security headers, CSP, the cross-site check and body limits: backend/httpsec.py (installed by backend/app.py)
 app.mount("/", StaticFiles(directory=FRONT, html=True), name="frontend")

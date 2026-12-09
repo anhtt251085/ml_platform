@@ -236,6 +236,14 @@ MIGRATIONS.append("""
     ALTER TABLE jobs ADD COLUMN request_id TEXT;
     """)
 
+# security review (round 19): request rate limits shared by every API process and machine (backend/ratelimit.py):
+# one row per counted request, sliding window per key
+MIGRATIONS.append("""
+    CREATE TABLE rate_hits (key TEXT, ts REAL);
+    CREATE INDEX rate_hits_i ON rate_hits(key, ts);
+    CREATE INDEX rate_hits_ts_i ON rate_hits(ts);
+    """)
+
 
 def postgres() -> bool:
     return bool(config.DB_URL)

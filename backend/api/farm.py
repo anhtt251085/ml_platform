@@ -9,7 +9,7 @@ from fastapi import Depends, Header, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import numpy as np
-from .. import auth, boards, commercial, config, features, pipeline, sai_engine
+from .. import auth, boards, commercial, config, features, pipeline, ratelimit, sai_engine
 from ..web import _bad, _busy, _one_start, _job, app
 from .automl import _file
 
@@ -56,7 +56,7 @@ def board_runs(job_id: str | None = None, u: dict = Depends(auth.current)):
     return boards.list_runs(job_id, org_id=auth.scope(u))
 
 
-@app.post("/api/agent/register")
+@app.post("/api/agent/register", dependencies=[Depends(ratelimit.per_client("agent_register"))])
 def agent_register(body: dict, authorization: str | None = Header(None)):
     aid = auth.agent_from_token(authorization)
     return {"agent_id": aid, "boards": boards.register(aid, body.get("boards", []))}

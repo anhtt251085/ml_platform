@@ -14,13 +14,17 @@ from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
-from .. import apitokens, auth, config, db, ipallow, mfa, saml, scim, sso
+from .. import apitokens, auth, config, db, ipallow, mfa, ratelimit, saml, scim, sso
 from ..web import _bad, app
 from .accounts import _secure, set_session_cookie
 
 
 def _client(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    return ipallow.client_str(request)          # trusted-proxy aware, like the IP allowlist and the rate limits
+
+
+_MFA_LIMIT = [Depends(ratelimit.per_client("mfa", "sign-in attempts"))]
+_SSO_LIMIT = [Depends(ratelimit.per_client("sso", "single sign-on requests"))]
 
 
 def _mfa_call(fn, *a):
@@ -60,7 +64,7 @@ class MfaStepIn(BaseModel):
     code: str = ""
 
 
-@app.post("/api/auth/2fa")
+@app.post("/api/auth/2fa", dependencies=_MFA_LIMIT)
 def auth_2fa(body: MfaStepIn, response: Response, request: Request):
     try:
         token, u, method = mfa.complete_login(body.mfa_token, body.code)
@@ -73,13 +77,13 @@ def auth_2fa(body: MfaStepIn, response: Response, request: Request):
     return {"user": u, "token": token, "recovery_codes_left": left}
 
 
-@app.post("/api/auth/2fa/enrol")
+@app.post("/api/auth/2fa/enrol", dependencies=_MFA_LIMIT)
 def auth_2fa_enrol(body: MfaStepIn):
     """The organisation requires 2FA and this member has none yet: the authenticator secret to scan."""
     return _mfa_call(mfa.enrol_from_challenge, body.mfa_token)
 
 
-@app.post("/api/auth/2fa/enrol/confirm")
+@app.post("/api/auth/2fa/enrol/confirm", dependencies=_MFA_LIMIT)
 def auth_2fa_enrol_confirm(body: MfaStepIn, response: Response, request: Request):
     token, u, codes = _mfa_call(mfa.confirm_from_challenge, body.mfa_token, body.code)
     set_session_cookie(response, request, token)
@@ -101,7 +105,8 @@ def me_2fa_enrol(u: dict = Depends(auth.session_only)):
 @app.post("/api/me/2fa/confirm")
 def me_2fa_confirm(body: CodeIn, u: dict = Depends(auth.session_only)):
     codes = _mfa_call(mfa.confirm_enrol, u["id"], body.code)
-    auth.audit(u, "mfa_enabled", u["id"])
+    ended = auth.end_other_sessions(u["id"], u["token"])     # sessions signed in without the second factor end
+    auth.audit(u, "mfa_enabled", u["id"], {"other_sessions_ended": ended})
     return {"ok": True, "recovery_codes": codes}
 
 
@@ -146,6 +151,7 @@ def me_tokens(u: dict = Depends(auth.session_only)):
 
 @app.post("/api/me/tokens")
 def me_token_create(body: TokenIn, u: dict = Depends(auth.session_only)):
+    ratelimit.enforce("credential", u["id"], "new credentials")
     try:
         t, token = apitokens.create(u, body.name, body.scopes, body.days)
     except ValueError as e:
@@ -224,11 +230,12 @@ def org_sso_set(body: dict, org_id: str | None = None, u: dict = Depends(org_adm
 
 @app.post("/api/org/sso/test")
 def org_sso_test(org_id: str | None = None, u: dict = Depends(org_admin_session)):
+    ratelimit.enforce("fetch", u["id"], "outbound requests")
     return _sso_call(sso.test, _target_org(u, org_id))
 
 
 # ---- single sign-on: the browser flow -----------------------------------------------------------------------------
-@app.get("/api/auth/sso/discover")
+@app.get("/api/auth/sso/discover", dependencies=_SSO_LIMIT)
 def sso_discover(email: str = ""):
     hit = sso.for_email(email)
     if not hit:
@@ -238,7 +245,7 @@ def sso_discover(email: str = ""):
             "start": f"/api/auth/{'saml' if kind == 'saml' else 'sso'}/{hit['org_id']}/start"}
 
 
-@app.get("/api/auth/sso/{org_id}/start")
+@app.get("/api/auth/sso/{org_id}/start", dependencies=_SSO_LIMIT)
 def sso_start(org_id: str, request: Request, next: str = "/"):
     url, state = _sso_call(sso.start, org_id, _redirect_uri(request), next)
     r = RedirectResponse(url, status_code=302)
@@ -253,7 +260,7 @@ def _sso_fail(msg: str) -> RedirectResponse:
     return r
 
 
-@app.get("/api/auth/sso/callback")
+@app.get("/api/auth/sso/callback", dependencies=_SSO_LIMIT)
 def sso_callback(request: Request, state: str = "", code: str = "", error: str = "", error_description: str = ""):
     if error:
         return _sso_fail(f"the identity provider refused the sign-in: {error_description or error}")
@@ -314,6 +321,7 @@ def admin_audit_export(request: Request, format: str = "csv", org_id: str | None
     start = start if start is not None else q.get("from")
     end = end if end is not None else q.get("to")
     fmt = format.lower()
+    ratelimit.enforce("export", u["id"], "exports")
     if fmt not in ("csv", "jsonl"):
         raise HTTPException(400, "format must be csv or jsonl")
     if org_id == "*":

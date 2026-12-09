@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from fastapi import Depends, HTTPException, Request, Response
 from pydantic import BaseModel
-from .. import auth, commercial, config, db, ipallow
+from .. import auth, commercial, config, db, ipallow, ratelimit
 from ..web import _bad, app
 
 # ---- auth --------------------------------------------------------------------------------------------------------
@@ -28,17 +28,23 @@ def _secure(request: Request) -> bool:
 
 
 def set_session_cookie(response: Response, request: Request, token: str):
+    """A new session's cookie. Every sign-in (password, second step, OIDC, SAML) mints a fresh random id with
+    auth.new_session and never promotes an id the browser already held, so a planted id cannot become a signed-in
+    one (no session fixation)."""
     response.set_cookie("sai_session", token, httponly=True, samesite="lax", secure=_secure(request),
-                        max_age=auth.SESSION_S)
+                        max_age=auth.SESSION_S, path="/")
 
 
-@app.post("/api/auth/login")
+@app.post("/api/auth/login", dependencies=[Depends(ratelimit.per_client("login", "sign-in attempts"))])
 def login(body: LoginIn, response: Response, request: Request):
     """Password sign-in. With two-factor sign-in on (or required by the organisation) the answer is a second-step
     ticket instead of a session: {"mfa_required": true, "mfa_token"} -> POST /api/auth/2fa, or
     {"mfa_enrol_required": true, "mfa_token"} -> POST /api/auth/2fa/enrol and /api/auth/2fa/enrol/confirm."""
     try:
         r = auth.login(body.email, body.password, ipallow.client_str(request))
+    except auth.Throttled as e:
+        auth.audit(None, "login_throttled", body.email.strip().lower()[:200], {"ip": ipallow.client_str(request)})
+        raise ratelimit.too_many(e.retry_after, "failed sign-ins") from None
     except PermissionError as e:
         auth.audit(None, "login_failed", body.email.lower())
         raise HTTPException(401, str(e)) from None
@@ -74,14 +80,17 @@ class PasswordIn(BaseModel):
 
 @app.post("/api/me/password")
 def change_password(body: PasswordIn, request: Request, u: dict = Depends(auth.session_only)):
+    ratelimit.enforce("password", u["id"], "password changes")
     try:
-        auth.verify_password(u["email"], body.old, request.client.host if request.client else None)
+        auth.verify_password(u["email"], body.old, ipallow.client_str(request))
         if len(body.new) < 8:
             raise ValueError("password must have at least 8 characters")
+    except auth.Throttled as e:
+        raise ratelimit.too_many(e.retry_after, "failed attempts") from None
     except (PermissionError, ValueError) as e:
         _bad(e)
     with db.conn() as c:     # new password; every other session of this user is signed out
         c.execute("UPDATE users SET pw_hash=? WHERE id=?", (auth.hash_pw(body.new), u["id"]))
-        c.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", (u["id"], auth._th(u["token"])))
+    auth.end_other_sessions(u["id"], u["token"])
     auth.audit(u, "password_changed")
     return {"ok": True}

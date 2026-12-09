@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from fastapi import Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
-from .. import archspec, auth, pipeline
+from .. import archspec, auth, pipeline, ratelimit
 from ..web import _bad, _busy, _one_start, app
 from .datasets import MAX_MODEL_BYTES, _ds, _stage_upload, _tpl
 
@@ -61,7 +61,7 @@ def pool_weights(u: dict = Depends(auth.current)):
     return pipeline.pool_weights_index()
 
 
-@app.post("/api/explorer/analyze")
+@app.post("/api/explorer/analyze", dependencies=[Depends(ratelimit.per_user("upload"))])
 async def explorer_analyze(file: UploadFile = File(...), targets: str = Form("md6605,cortex-m7"),
                            goal: str = Form("balanced"), max_ram: int | None = Form(None),
                            u: dict = Depends(auth.require("research"))):

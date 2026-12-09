@@ -118,6 +118,34 @@ the workers (priority above training), never in the API request; the run stays `
 - **Worker heartbeats:** every worker thread refreshes its row in the `workers` table every 30 s (Admin > Health &
   queue lists them); `sai_platform_worker_capacity{kind}` shows a kind no live worker takes (e.g. `boardprep`).
 
+## Security settings (`docs/THREAT_MODEL.md`)
+
+- **Client address:** set `SAI_PLATFORM_TRUSTED_PROXIES` to the load balancer / reverse proxy addresses. The IP
+  allowlist, the rate limits and the audit log read the client from `X-Forwarded-For` only through these proxies;
+  without it every client behind the proxy shares the proxy's address (and its rate-limit budget).
+- **Rate limits** (`backend/ratelimit.py`), counted in the database (`rate_hits`), so they hold across every API
+  process and machine; 429 with `Retry-After`. Defaults (count per window): `login` 20/min per client,
+  `login_fail_ip` 50 failed passwords/15 min per client (next to 10 per account+client), `mfa` 30/min per client,
+  `sso` 60/min per client (discovery, OIDC start/callback, SAML metadata/start/ACS), `password` 10/15 min per user,
+  `credential` 20/h per user (API, SCIM, VPC-worker and lab-agent tokens), `user_create` 100/h per user, `scim`
+  600/min per client, `agent_register` 30/min per client, `vpc_profile` 120/min per VPC worker, `fetch` 30/min per
+  user (URL imports, connector test/browse/import, SSO test, SAML metadata URL), `upload` 60/min per user, `export`
+  10/min per user. Override with `SAI_PLATFORM_RATE_LIMITS="login=40/60,scim=1200/60"` (count/seconds, up to an
+  hour); `SAI_PLATFORM_RATE_LIMITS=0` switches them off (when the gateway limits instead). Counting and inserting are
+  two statements: concurrent requests on several processes can overshoot a limit by the number in flight.
+- **HTTP headers** (`backend/httpsec.py`): CSP (`script-src 'self'`, no framing), `X-Frame-Options`,
+  `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, COOP/CORP on every response;
+  `Strict-Transport-Security` on HTTPS (`SAI_PLATFORM_HSTS`, default `max-age=31536000; includeSubDomains`; `0`
+  to leave it to the proxy). Behind a TLS-terminating proxy run uvicorn with `--proxy-headers` or set
+  `SAI_PLATFORM_PUBLIC_URL=https://…` so the API knows it is served over HTTPS (Secure cookies, HSTS).
+- **Cross-site requests:** state-changing requests without an `Authorization` header are refused when the browser
+  reports another origin (`Sec-Fetch-Site`, `Origin`). If the platform is reached under several host names, they all
+  work as long as the proxy forwards the original `Host` (or `X-Forwarded-Host` from a trusted proxy).
+- **Request bodies:** JSON / forms / capture pushes up to `SAI_PLATFORM_MAX_BODY` (32 MB); multipart uploads up to
+  `SAI_PLATFORM_MAX_UPLOAD`. Set the proxy's own limit (e.g. nginx `client_max_body_size`) to the upload limit.
+- **API schema pages** (`/openapi.json`, `/docs`, `/redoc`) are off; `SAI_PLATFORM_API_DOCS=1` turns them on.
+- **Dependency audit:** `pip-audit -r requirements.txt` (and `-r requirements-sai-plugins.txt`) before a release.
+
 ## Load test (`tools/load_test.py`)
 
     python tools/load_test.py --url https://staging.example --users 50 --seconds 300 --email ... --password ...

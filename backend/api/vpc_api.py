@@ -9,7 +9,7 @@ from fastapi import Depends, Header, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 import numpy as np
-from .. import auth, config, connectors, data, db, features, pipeline, recordings, sai_engine, store, vpc
+from .. import auth, config, connectors, data, db, features, pipeline, ratelimit, recordings, sai_engine, store, vpc
 from ..web import _bad, _busy, _own, app
 from .connectors_api import ConnImportIn, _ingest_connector, ingest_job
 from .datasets import _ds
@@ -20,7 +20,7 @@ def vpc_workers(u: dict = Depends(auth.require("org_admin"))):
     return vpc.workers(auth.scope(u))
 
 
-@app.post("/api/admin/vpc-workers")
+@app.post("/api/admin/vpc-workers", dependencies=[Depends(ratelimit.per_user("credential"))])
 def vpc_worker_create(body: dict, u: dict = Depends(auth.require("org_admin"))):
     w, token = vpc.create_worker(u["org_id"], str(body.get("name") or "VPC worker"))
     auth.audit(u, "vpc_worker_created", w["id"], {"name": w["name"]})
@@ -154,6 +154,7 @@ def vpc_profile(body: dict, w: dict = Depends(_vpc_worker)):
     """SAI resource profile for an on-site AutoML search (L2): the worker sends an architecture description
     (candidate, configuration, input shape), never data; the SAI compiler stays on the platform."""
     from .. import automl_bridge
+    ratelimit.enforce("vpc_profile", w["id"], "profile requests")
     targets = [t for t in (body.get("targets") or []) if t in sai_engine.MCU_TARGETS][:4]
     spec = body.get("input_spec") or {}
     if not isinstance(spec, dict) or not isinstance(body.get("config"), dict) or not targets:

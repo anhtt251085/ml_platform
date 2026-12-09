@@ -183,18 +183,43 @@ def clear_failures(key: str):
         c.execute("DELETE FROM login_failures WHERE key=?", (key,))
 
 
+class Throttled(PermissionError):
+    """Too many failed sign-ins: the API answers 429 with Retry-After."""
+
+    def __init__(self, msg: str, retry_after: int):
+        super().__init__(msg)
+        self.retry_after = retry_after
+
+
+def _client_subject(client: str | None) -> str:
+    """The per-client key of backend/ratelimit.py for an address string (IPv6 by /64)."""
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(client or "")
+    except ValueError:
+        return "unknown"
+    return str(ipaddress.ip_network(f"{ip}/64", strict=False)) if ip.version == 6 else str(ip)
+
+
 def verify_password(email: str, password: str, client: str | None = None) -> dict:
     """Check credentials without creating a session. Throttled: FAIL_MAX failures per (email, client address) per
-    FAIL_WINDOW_S, counted in the database (shared by every API process and machine)."""
+    FAIL_WINDOW_S, and ratelimit's `login_fail_ip` failures per client address across accounts (password spraying),
+    both counted in the database (shared by every API process and machine)."""
+    from . import ratelimit
     email = email.strip().lower()
     key = _fail_key(email, client)
     if throttled(key):
-        raise PermissionError("too many failed sign-ins; try again in 15 minutes")
+        raise Throttled("too many failed sign-ins; try again in 15 minutes", FAIL_WINDOW_S)
+    ip_subject = _client_subject(client)
+    wait = ratelimit.retry_after("login_fail_ip", ip_subject)
+    if wait is not None:
+        raise Throttled(f"too many failed sign-ins from your network; try again in {wait} s", wait)
     with db.conn() as c:
         r = db.row(c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone())
     ok = check_pw(password, r["pw_hash"] if r else _DUMMY_HASH)     # always one scrypt
     if not r or r["disabled"] or not ok:
         record_failure(key)
+        ratelimit.hit("login_fail_ip", ip_subject)
         raise PermissionError("wrong email or password")
     clear_failures(key)
     return r
@@ -262,6 +287,13 @@ def new_session(uid: str) -> str:
 def logout(token: str):
     with db.conn() as c:
         c.execute("DELETE FROM sessions WHERE token_hash=?", (_th(token),))
+
+
+def end_other_sessions(uid: str, keep_token: str | None) -> int:
+    """Sign the user out everywhere except the session `keep_token` (credential changes: new password, 2FA on)."""
+    with db.conn() as c:
+        return c.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?",
+                         (uid, _th(keep_token or ""))).rowcount
 
 
 def bootstrap():

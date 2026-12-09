@@ -52,6 +52,13 @@ PUBLIC_URL = os.environ.get("SAI_PLATFORM_PUBLIC_URL", "").strip().rstrip("/")
 TRUSTED_PROXIES = os.environ.get("SAI_PLATFORM_TRUSTED_PROXIES", "")
 # break-glass: platform admins are let through organisation IP allowlists (set on the server, audited; unset it again)
 IP_ALLOWLIST_BYPASS = os.environ.get("SAI_PLATFORM_IP_ALLOWLIST_BYPASS", "0").lower() in ("1", "true", "yes")
+# HTTP hardening (backend/httpsec.py, docs/THREAT_MODEL.md). Strict-Transport-Security on HTTPS responses (the request
+# came over HTTPS, or SAI_PLATFORM_PUBLIC_URL is https://): the header value, or 0 / off to leave it to the proxy.
+HSTS = os.environ.get("SAI_PLATFORM_HSTS", "max-age=31536000; includeSubDomains").strip()
+# request bodies other than file uploads (multipart, VPC-worker files): JSON, forms, live-capture pushes
+MAX_BODY_BYTES = int(os.environ.get("SAI_PLATFORM_MAX_BODY", str(32 * 1024 * 1024)))
+# the OpenAPI schema and the /docs and /redoc pages (off by default: they map the whole API for anyone)
+API_DOCS = os.environ.get("SAI_PLATFORM_API_DOCS", "0").lower() in ("1", "true", "yes")
 BRAND_NAME =os.environ.get("SAI_PLATFORM_BRAND", "SAI Platform")         # white-label (M6)
 SIGNING_KEY = os.environ.get("SAI_PLATFORM_SIGNING_KEY", "")                # Ed25519 PEM; generated when unset
 
