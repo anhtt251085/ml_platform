@@ -3,13 +3,22 @@ name: tests
 # Public CI. It never checks out, installs or downloads the private SAI compiler: SAI-dependent tests skip here
 # and run on a machine with the SAI checkout (tools/full_check.sh).
 
+# When it runs (cost: ~30 runner-minutes per run, 4 jobs): pull requests only, not on every push. A push to a branch
+# without a pull request runs nothing; draft pull requests run nothing until marked ready; a newer push to a pull
+# request cancels the run still going; changes to documentation only run nothing. main is not re-tested after a
+# merge (the pull request's run tested that code). Run it by hand any time: Actions -> tests -> Run workflow.
 on:
-  push:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "deploy/grafana/**"
+      - "LICENSE"
   workflow_dispatch:
 
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -18,6 +27,7 @@ permissions:
 jobs:
   unit:
     name: unit (no SAI)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -40,6 +50,7 @@ jobs:
 
   docker:
     name: docker image (no SAI inside)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -62,6 +73,7 @@ jobs:
 
   postgres:
     name: unit on PostgreSQL 16 (no SAI)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -108,6 +120,7 @@ jobs:
 
   toolchains:
     name: MCU toolchains + QEMU (SAI tests skip)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

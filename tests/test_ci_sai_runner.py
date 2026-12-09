@@ -25,13 +25,13 @@ def test_only_trusted_code_reaches_the_sai_runner():
     text, wf = _sai_workflow()
     on = wf.get("on", wf.get(True))
     assert "pull_request_target" not in on and "workflow_run" not in on
-    assert on["push"]["branches"] == ["main"]
+    assert "push" not in on                                             # no run on every push (cost)
     job = wf["jobs"]["sai-qemu"]
     assert job["runs-on"] == ["self-hosted", "sai"]
     cond = re.sub(r"\s+", " ", job["if"])
     assert "github.event.pull_request.head.repo.full_name == github.repository" in cond
     assert "vars.SAI_RUNNER_ENABLED == 'true' &&" in cond              # off until a runner is registered
-    assert "(github.event_name == 'push' && github.ref == 'refs/heads/main')" in cond
+    assert "!github.event.pull_request.draft" in cond
     assert job.get("continue-on-error") is True                         # non-blocking until made required
     assert wf["permissions"] == {"contents": "read"}
     # every other job of the repository stays on GitHub-hosted runners
@@ -75,3 +75,15 @@ def test_junit_report_is_redacted(tmp_path):
     cases = {c.get("name"): [x.tag for x in c] for c in root.iter("testcase")}
     assert cases == {"test_ok": [], "test_bad": ["failure"], "test_skip": ["skipped"]}
     assert root.find("testsuite").get("failures") == "1"
+
+
+def test_hosted_ci_runs_on_pull_requests_only():
+    """CI cost: no run on every push, none for drafts or documentation-only changes; manual runs stay possible."""
+    wf = yaml.safe_load((WF / "tests.yml").read_text())
+    on = wf.get("on", wf.get(True))
+    assert set(on) == {"pull_request", "workflow_dispatch"}
+    assert set(on["pull_request"]["types"]) == {"opened", "synchronize", "reopened", "ready_for_review"}
+    assert "docs/**" in on["pull_request"]["paths-ignore"]
+    assert wf["concurrency"]["cancel-in-progress"] is True
+    for name, j in wf["jobs"].items():
+        assert "!github.event.pull_request.draft" in j.get("if", ""), name

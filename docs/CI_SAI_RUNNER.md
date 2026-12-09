@@ -11,7 +11,7 @@ machine.
 | | |
 |---|---|
 | Runs on | `runs-on: [self-hosted, sai]`: only a runner you registered with the `sai` label |
-| Runs for | pushes to `main`; manual runs (*Actions → SAI + QEMU (self-hosted) → Run workflow*, needs write access); pull requests **whose branch is in this repository**. A pull request from a fork is skipped (`github.event.pull_request.head.repo.full_name == github.repository`); the workflow has no `pull_request_target` trigger |
+| Runs for | manual runs (*Actions → SAI + QEMU (self-hosted) → Run workflow*, needs write access); pull requests **whose branch is in this repository** (not drafts, not documentation-only changes; nothing runs on a plain push or after a merge to `main`). A pull request from a fork is skipped (`github.event.pull_request.head.repo.full_name == github.repository`); the workflow has no `pull_request_target` trigger |
 | Enabled by | the repository variable `SAI_RUNNER_ENABLED=true` (*Settings → Secrets and variables → Actions → Variables*). Without it the job is skipped, so nothing waits for a runner that does not exist |
 | Blocking | no: `continue-on-error: true` until you make it required (below) |
 | SAI | `SAI_REPO` from the runner's environment; SAI runs in place through `bin/sai` (the job sets `SAI_BIN` empty so a `sai` on `PATH` is not used). The job checks the checkout's git state before and after the run and fails if it changed |
@@ -110,7 +110,7 @@ staging branch), which runs the job on trusted code.
 - **Fork workflow approvals are not enough.** GitHub's "require approval for fork pull requests" is a useful second
   layer (*Settings → Actions → General → Fork pull request workflows*: require approval for all outside
   collaborators), but an approval is easy to give by mistake: the job condition is the guard.
-- **People with write access are trusted.** A branch in this repository, a manual run and a push to `main` all come
+- **People with write access are trusted.** A branch in this repository and a manual run both come
   from people with write access, who could also change this workflow. Keep write access to the people who may see
   SAI Core, and protect `main`.
 - **Outputs.** Test failures can quote SAI output (plans, generated C, compiler messages, paths of the checkout):
