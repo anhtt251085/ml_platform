@@ -357,6 +357,55 @@ class _SelfAttention(nn.Module):
         return self.norm(x + self.att(x, x, x, need_weights=False)[0])
 
 
+class SeededDropout(nn.Module):
+    """Dropout that draws its mask from `generator` when the trainer sets one (a per-run torch.Generator), so a seeded
+    training run is reproducible even while other jobs train in threads of the same process (torch's global RNG is
+    process-wide). Without a generator it is nn.Dropout; in eval mode (and in the exported graph) it is the identity."""
+
+    def __init__(self, p: float):
+        super().__init__()
+        self.p = float(p)
+        self.generator: torch.Generator | None = None
+
+    def forward(self, x):
+        if not self.training or self.p <= 0:
+            return x
+        if self.generator is None:
+            return nn.functional.dropout(x, self.p, True)
+        keep = torch.rand(x.shape, generator=self.generator, device=self.generator.device) >= self.p
+        return x * keep.to(x.device, x.dtype) / (1.0 - self.p)
+
+
+def seeded_init(net: nn.Module, generator: torch.Generator) -> nn.Module:
+    """Re-draw every randomly initialised parameter from `generator`, with torch's own default distributions
+    (Linear/Conv: kaiming-uniform a=sqrt(5) and a 1/sqrt(fan_in) bias; RNN/LSTM/GRU: U(+-1/sqrt(hidden));
+    MultiheadAttention: xavier-uniform in-projection, zero biases). Norm layers start at ones/zeros anyway. So the
+    initial weights depend on the seed alone, not on torch's process-wide RNG that other jobs' threads also draw from."""
+    with torch.no_grad():
+        for m in net.modules():
+            if isinstance(m, (nn.Linear, nn.Conv1d, nn.Conv2d)):
+                nn.init.kaiming_uniform_(m.weight, a=math.sqrt(5), generator=generator)
+                if m.bias is not None:
+                    fan_in = nn.init._calculate_fan_in_and_fan_out(m.weight)[0]
+                    bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0.0
+                    nn.init.uniform_(m.bias, -bound, bound, generator=generator)
+            elif isinstance(m, nn.RNNBase):
+                stdv = 1.0 / math.sqrt(m.hidden_size) if m.hidden_size > 0 else 0.0
+                for w in m.parameters():
+                    nn.init.uniform_(w, -stdv, stdv, generator=generator)
+        for m in net.modules():                 # after the Linear pass: out_proj is a Linear inside the attention
+            if isinstance(m, nn.MultiheadAttention):
+                if m.in_proj_weight is not None:
+                    nn.init.xavier_uniform_(m.in_proj_weight, generator=generator)
+                else:
+                    for w in (m.q_proj_weight, m.k_proj_weight, m.v_proj_weight):
+                        nn.init.xavier_uniform_(w, generator=generator)
+                if m.in_proj_bias is not None:
+                    nn.init.zeros_(m.in_proj_bias)
+                    nn.init.zeros_(m.out_proj.bias)
+    return net
+
+
 class SpecNet(nn.Module):
     """A torch module built from a normalized spec. forward(x, record) fills `record[name] = tensor` for every
     tensor the exporter quantizes (names: "x", "L{i}", "L{i}_a" for the residual's inner tensor)."""
@@ -393,7 +442,7 @@ class SpecNet(nn.Module):
                 fin = int(math.prod(prev_shape))
                 self.mods.append(_Linear(fin, layer["out"]))
             elif op == "dropout":
-                self.mods.append(nn.Dropout(layer["p"]))
+                self.mods.append(SeededDropout(layer["p"]))
             else:
                 self.mods.append(nn.Identity())
             prev_shape = row["shape"]
@@ -415,7 +464,7 @@ class SpecNet(nn.Module):
             elif op == "fc":
                 self.mods.append(_Linear(f, layer["out"]))
             elif op == "dropout":
-                self.mods.append(nn.Dropout(layer["p"]))
+                self.mods.append(SeededDropout(layer["p"]))
             else:
                 self.mods.append(nn.Identity())
             f = row["shape"][-1]
