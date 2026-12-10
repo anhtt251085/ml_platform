@@ -25,8 +25,14 @@ user, or the SCIM / VPC-worker credential, per rule below.
   client_event      60 per minute        user           browser-reported onboarding events, tour state
 
 Configuration: SAI_PLATFORM_RATE_LIMITS=0 switches every limit off (tests, or a deployment that limits at its
-gateway); "login=40/60,scim=1200/60" overrides rules (count/window in seconds). The count and the insert are two
-statements, so requests racing on several processes can overshoot a limit by the number of concurrent requests.
+gateway); "login=40/60,scim=1200/60" overrides rules (count/window in seconds).
+
+Atomic (round 20): the count and the insert of a request run in one transaction that first takes a lock on the key -
+a PostgreSQL transaction-scoped advisory lock on (namespace, hashtext(key)), or SQLite's write lock (BEGIN
+IMMEDIATE) - so requests racing on several threads, processes or machines can no longer overshoot a limit. Each
+check holds the lock for two indexed statements only. Failed-password counting (`login_fail_ip`) reserves its slot
+before the password is checked (`acquire`) and gives it back when the password was right (`release`), so a burst of
+parallel guesses cannot pass the limit either.
 """
 
 from __future__ import annotations
@@ -87,17 +93,30 @@ def client_key(request: Request) -> str:
     return str(ip)
 
 
-def count(key: str, window: float) -> tuple[int, float | None]:
-    with db.conn() as c:
-        r = c.execute("SELECT COUNT(*), MIN(ts) FROM rate_hits WHERE key=? AND ts>?",
-                      (key, time.time() - window)).fetchone()
+LOCK_NS = 7261                           # PostgreSQL advisory-lock namespace of the rate limits (two-key form)
+
+
+def _lock_key(c, key: str):
+    """Serialise check-and-count of one key for the rest of this transaction (every process and machine)."""
+    if db.postgres():
+        c.execute("SELECT pg_advisory_xact_lock(CAST(? AS INTEGER), hashtext(CAST(? AS TEXT)))", (LOCK_NS, key))
+    else:
+        c.execute("BEGIN IMMEDIATE")        # the database's write lock (a fresh block is never inside a transaction)
+
+
+def count(key: str, window: float, c=None) -> tuple[int, float | None]:
+    if c is None:
+        with db.conn() as c2:
+            return count(key, window, c2)
+    r = c.execute("SELECT COUNT(*), MIN(ts) FROM rate_hits WHERE key=? AND ts>?", (key, time.time() - window)).fetchone()
     return int(r[0]), r[1]
 
 
-def record(key: str):
-    now = time.time()
-    with db.conn() as c:
-        c.execute("INSERT INTO rate_hits (key, ts) VALUES (?,?)", (key, now))
+def _wait(oldest: float | None, window: float) -> int:
+    return max(1, math.ceil((oldest or time.time()) + window - time.time()))
+
+
+def _sweep_due(now: float):
     with _lock:
         _sweep["n"] += 1
         due = _sweep["n"] % _SWEEP_EVERY == 1
@@ -106,23 +125,53 @@ def record(key: str):
             c.execute("DELETE FROM rate_hits WHERE ts<?", (now - MAX_WINDOW,))
 
 
+def record(key: str):
+    """Count one request without a limit check (tests, imports of old data)."""
+    now = time.time()
+    with db.conn() as c:
+        c.execute("INSERT INTO rate_hits (key, ts) VALUES (?,?)", (key, now))
+    _sweep_due(now)
+
+
 def retry_after(name: str, subject: str) -> int | None:
-    """Seconds until `subject` may make another `name` request, or None while it is under the limit."""
+    """Seconds until `subject` may make another `name` request, or None while it is under the limit (a read: use
+    `hit` / `acquire` to count)."""
     if not enabled():
         return None
     n, window = rule(name)
     used, oldest = count(f"{name}:{subject}", window)
-    if used < n:
-        return None
-    return max(1, math.ceil((oldest or time.time()) + window - time.time()))
+    return None if used < n else _wait(oldest, window)
+
+
+def acquire(name: str, subject: str) -> tuple[int | None, float | None]:
+    """Atomically check `name`'s limit for `subject` and count one request: (None, ticket) when admitted, (Retry-After
+    seconds, None) when over the limit (nothing counted). The ticket gives the slot back with `release`."""
+    if not enabled():
+        return None, None
+    n, window = rule(name)
+    key = f"{name}:{subject}"
+    with db.conn() as c:
+        _lock_key(c, key)
+        used, oldest = count(key, window, c)
+        if used >= n:
+            return _wait(oldest, window), None
+        now = time.time()
+        c.execute("INSERT INTO rate_hits (key, ts) VALUES (?,?)", (key, now))
+    _sweep_due(now)
+    return None, now
+
+
+def release(name: str, subject: str, ticket: float | None):
+    """Un-count a request admitted by `acquire` (e.g. the password turned out right)."""
+    if ticket is None:
+        return
+    with db.conn() as c:
+        c.execute("DELETE FROM rate_hits WHERE key=? AND ts=?", (f"{name}:{subject}", ticket))
 
 
 def hit(name: str, subject: str) -> int | None:
-    """Count one request; returns the Retry-After seconds (and counts nothing) when over the limit."""
-    wait = retry_after(name, subject)
-    if wait is None and enabled():
-        record(f"{name}:{subject}")
-    return wait
+    """Count one request; returns the Retry-After seconds (and counts nothing) when over the limit. Atomic."""
+    return acquire(name, subject)[0]
 
 
 def too_many(wait: int, what: str = "requests") -> HTTPException:

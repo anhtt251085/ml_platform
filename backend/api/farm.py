@@ -72,6 +72,21 @@ def agent_poll(body: dict, authorization: str | None = Header(None)):
     return {"run": boards.agent_view(boards.claim(aid))}
 
 
+@app.post("/api/agent/token/rotate")
+def agent_token_rotate(authorization: str | None = Header(None)):
+    """The agent replaces its own token before it expires (agent/board_agent.py with a token file). Only the current
+    token may do this; the old one keeps working for the overlap (SAI_PLATFORM_MACHINE_TOKEN_OVERLAP_HOURS)."""
+    a = auth.agent_from_token(authorization, full=True)
+    if a["which"] == "dev":
+        raise HTTPException(400, "the shared development token does not rotate")
+    if a["which"] != "current":
+        raise HTTPException(409, "this token was already replaced; use the new one (ask an admin to rotate again)")
+    ratelimit.enforce("credential", a["id"], "token rotations")
+    r, token = auth.rotate_machine_token("agents", a["id"])
+    auth.audit(None, "agent_token_rotated", a["id"], {"previous_token_until": r["previous_token_until"], "by": "agent"})
+    return {**r, "token": token}
+
+
 @app.post("/api/agent/runs/{rid}/result")
 def agent_result(rid: str, body: dict, authorization: str | None = Header(None)):
     aid = auth.agent_from_token(authorization)

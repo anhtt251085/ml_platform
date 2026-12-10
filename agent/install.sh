@@ -76,6 +76,7 @@ VENV="$PREFIX/venv"
 PY="$VENV/bin/python"
 AGENT="$PREFIX/agent/board_agent.py"
 ENV_FILE="$CONF_DIR/agent.env"
+TOKEN_FILE="$CONF_DIR/token/agent.token"
 BOARDS_JSON="$CONF_DIR/boards.json"
 
 step() { printf '\n==> %s\n' "$*"; }
@@ -113,7 +114,7 @@ echo "source $SRC -> $PREFIX, config $CONF_DIR, service user $RUN_USER"
 step "Copying the agent"
 run install -d "$PREFIX/agent" "$PREFIX/backend" "$PREFIX/harness"
 run cp "$SRC/agent/board_agent.py" "$PREFIX/agent/"
-run cp "$SRC/backend/__init__.py" "$SRC/backend/hil.py" "$PREFIX/backend/"
+run cp "$SRC/backend/__init__.py" "$SRC/backend/hil.py" "$SRC/backend/tokenkeeper.py" "$PREFIX/backend/"
 run cp -r "$SRC/harness/." "$PREFIX/harness/"
 
 step "Python environment (numpy, pyserial, pyocd)"
@@ -143,12 +144,22 @@ else
   "$PY" "$AGENT" init --out "$BOARDS_JSON" ${INIT_ARGS[@]+"${INIT_ARGS[@]}"}
 fi
 
-step "Server and token ($ENV_FILE, root only)"
+step "Server ($ENV_FILE) and token ($TOKEN_FILE, readable by the service user only)"
 write_file "$ENV_FILE" 600 <<EOF
 SAI_AGENT_SERVER=$SERVER
-SAI_AGENT_TOKEN=$TOKEN${RISCV_GCC:+
+SAI_AGENT_TOKEN_FILE=$TOKEN_FILE${RISCV_GCC:+
 SAI_MD6605_GCC=$RISCV_GCC}
 EOF
+# the agent rotates its token before it expires and writes the new one here (backend/tokenkeeper.py): the file and
+# its directory belong to the service user
+if [ "$DRY" = 1 ]; then
+  printf '[dry-run] write %s (mode 600, owner %s): <hidden>\n' "$TOKEN_FILE" "$RUN_USER"
+else
+  install -d -m 700 -o "$RUN_USER" "$(dirname "$TOKEN_FILE")"
+  ( umask 077; printf '%s\n' "$TOKEN" > "$TOKEN_FILE" )
+  chown "$RUN_USER" "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+fi
 
 if [ "$NO_REGISTER" = 0 ]; then
   step "Registering the boards"

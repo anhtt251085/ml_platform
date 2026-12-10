@@ -14,7 +14,7 @@ from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
-from .. import apitokens, auth, config, db, ipallow, mfa, ratelimit, saml, scim, sso
+from .. import apitokens, auth, config, db, ipallow, mfa, ratelimit, saml, scim, sso, ssodomains
 from ..web import _bad, app
 from .accounts import _secure, set_session_cookie
 
@@ -200,23 +200,85 @@ def org_security(request: Request, org_id: str | None = None, u: dict = Depends(
             "ip_allowlist": ipallow.get(oid), "your_ip": ipallow.client_str(request),
             "ip_bypass_on": config.IP_ALLOWLIST_BYPASS, "scim": {"base_url": base + "/scim/v2",
                                                                   "tokens": scim.tokens(oid), **scim.settings(oid)},
-            "all_roles": list(auth.ROLES)}
+            "all_roles": list(auth.ROLES), "domains": ssodomains.list_for(oid),
+            "domain_policy": {"unverified_allowed": ssodomains.allow_unverified(), "record": ssodomains.RECORD,
+                              "value_prefix": ssodomains.VALUE_PREFIX}}
 
 
 class PolicyIn(BaseModel):
     require_2fa: bool | None = None
     sso_required: bool | None = None
+    session_idle_minutes: int | None = None     # 0 clears the organisation's own idle timeout
 
 
 @app.put("/api/org/security")
 def org_security_set(body: PolicyIn, org_id: str | None = None, u: dict = Depends(org_admin_session)):
     oid = _target_org(u, org_id)
     try:
-        pol = auth.set_policy(oid, u["id"], body.require_2fa, body.sso_required)
+        pol = auth.set_policy(oid, u["id"], body.require_2fa, body.sso_required, body.session_idle_minutes)
     except ValueError as e:
         _bad(e)
     auth.audit(u, "security_policy_changed", oid, body.model_dump(exclude_none=True))
     return pol
+
+
+# ---- single sign-on: proof of the email domains (DNS TXT, backend/ssodomains.py) ---------------------------------
+class DomainIn(BaseModel):
+    domain: str
+
+
+def _dom_call(fn, *a):
+    try:
+        return fn(*a)
+    except ssodomains.DomainError as e:
+        raise HTTPException(e.status, str(e)) from None
+
+
+@app.post("/api/org/sso/domains")
+def org_sso_domain_claim(body: DomainIn, org_id: str | None = None, u: dict = Depends(org_admin_session)):
+    """Start proving a domain (before or after configuring it): the TXT record to publish."""
+    oid = _target_org(u, org_id)
+    r = _dom_call(ssodomains.claim, oid, body.domain, u["id"])
+    auth.audit(u, "sso_domain_claimed", oid, {"domain": r["domain"]})
+    return r
+
+
+@app.post("/api/org/sso/domains/verify")
+def org_sso_domain_verify(body: DomainIn, org_id: str | None = None, u: dict = Depends(org_admin_session)):
+    """Look the domain's TXT record up now; verified when it holds this organisation's token."""
+    oid = _target_org(u, org_id)
+    ratelimit.enforce("fetch", u["id"], "outbound requests")
+    try:
+        r = ssodomains.verify(oid, body.domain, u["id"])
+    except ssodomains.DomainError as e:
+        auth.audit(u, "sso_domain_verify_failed", oid, {"domain": body.domain[:253], "reason": str(e)[:200]})
+        raise HTTPException(e.status, str(e)) from None
+    auth.audit(u, "sso_domain_verified", oid, {"domain": r["domain"], "method": r["method"]})
+    return r
+
+
+class DomainMarkIn(BaseModel):
+    org_id: str
+    domain: str
+    move: bool = False          # take the domain from the organisation that has it verified now
+    note: str = ""              # how ownership was checked (kept in the audit log)
+
+
+@app.post("/api/admin/sso-domains/verify")
+def admin_sso_domain_mark(body: DomainMarkIn, u: dict = Depends(auth.session_only)):
+    """Platform admins mark a domain verified for an organisation after checking ownership another way."""
+    if not auth.has(u, "platform_admin"):
+        raise HTTPException(403, f"your role ({u['role']}) cannot do this")
+    if not auth.org(body.org_id):
+        raise HTTPException(404, "unknown organisation")
+    r = _dom_call(ssodomains.mark_verified, body.org_id, body.domain, u["id"], body.move)
+    detail = {"domain": r["domain"], "method": "manual", "moved_from": r["moved_from"], "note": body.note[:300],
+              "by_platform_admin": u["email"]}
+    auth.audit({**u, "org_id": body.org_id}, "sso_domain_verified", body.org_id, detail)   # in the customer's log
+    if r["moved_from"]:
+        auth.audit({**u, "org_id": r["moved_from"]}, "sso_domain_moved", r["moved_from"],
+                   {**detail, "to": body.org_id})
+    return r
 
 
 @app.put("/api/org/sso")

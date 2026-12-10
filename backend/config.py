@@ -59,6 +59,30 @@ HSTS = os.environ.get("SAI_PLATFORM_HSTS", "max-age=31536000; includeSubDomains"
 MAX_BODY_BYTES = int(os.environ.get("SAI_PLATFORM_MAX_BODY", str(32 * 1024 * 1024)))
 # the OpenAPI schema and the /docs and /redoc pages (off by default: they map the whole API for anyone)
 API_DOCS = os.environ.get("SAI_PLATFORM_API_DOCS", "0").lower() in ("1", "true", "yes")
+
+# Sessions and machine credentials (round 20, docs/THREAT_MODEL.md, docs/OPERATIONS.md "Security settings").
+def _num(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return float(default)
+
+
+# a browser session ends after this many minutes without user activity (0: no idle timeout); an organisation may set
+# a shorter one in its security policy. The absolute lifetime of a session stays 7 days.
+SESSION_IDLE_MINUTES = max(0.0, _num("SAI_PLATFORM_SESSION_IDLE_MINUTES", 720))
+# lab-agent and VPC-worker tokens: lifetime, how long the old token keeps working after a rotation, and how early
+# agents / workers / the admin console are warned (and agents with a token file rotate on their own)
+MACHINE_TOKEN_DAYS = max(1.0, _num("SAI_PLATFORM_MACHINE_TOKEN_DAYS", 90))
+MACHINE_TOKEN_OVERLAP_HOURS = max(0.0, _num("SAI_PLATFORM_MACHINE_TOKEN_OVERLAP_HOURS", 168))
+MACHINE_TOKEN_WARN_DAYS = max(0.0, _num("SAI_PLATFORM_MACHINE_TOKEN_WARN_DAYS", 14))
+# single sign-on email domains must be proven with a DNS TXT record (backend/ssodomains.py). deny (default): only
+# verified domains (and, until their deadline, domains configured before round 20) route sign-in, provision new users
+# and allow "require SSO"; allow: unverified domains work as before round 20 (single-customer installs).
+SSO_UNVERIFIED_DOMAINS = os.environ.get("SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS", "deny").strip().lower()
+SSO_LEGACY_DOMAIN_DAYS = max(0.0, _num("SAI_PLATFORM_SSO_LEGACY_DOMAIN_DAYS", 30))
+# DNS servers for the TXT check ("1.1.1.1,9.9.9.9:53"); empty: the system's (/etc/resolv.conf)
+DNS_SERVERS = os.environ.get("SAI_PLATFORM_DNS_SERVERS", "").strip()
 BRAND_NAME =os.environ.get("SAI_PLATFORM_BRAND", "SAI Platform")         # white-label (M6)
 SIGNING_KEY = os.environ.get("SAI_PLATFORM_SIGNING_KEY", "")                # Ed25519 PEM; generated when unset
 

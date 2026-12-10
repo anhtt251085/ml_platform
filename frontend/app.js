@@ -21,13 +21,27 @@ function errText(body, status) {
   if (Array.isArray(d)) return d.map((x) => `${(x.loc || []).slice(1).join(".")}: ${x.msg}`).join("; ");
   return d || `HTTP ${status}`;
 }
+/* the session's idle timeout counts the user's own activity, not the page's background polls: every request says how
+   long ago the user last clicked, typed or scrolled (X-SAI-Idle, seconds; backend/auth.py touch_session) */
+let LAST_ACTIVITY = Date.now();
+["pointerdown", "keydown", "wheel", "touchstart"].forEach((t) => window.addEventListener(t, () => { LAST_ACTIVITY = Date.now(); }, { capture: true, passive: true }));
 async function api(path, opts = {}) {
   const gen = GEN;
   const init = { ...opts };
   if (opts.json !== undefined) { init.method = init.method || "POST"; init.headers = { "Content-Type": "application/json" }; init.body = JSON.stringify(opts.json); }
+  init.headers = { ...(init.headers || {}), "X-SAI-Idle": String(Math.max(0, Math.floor((Date.now() - LAST_ACTIVITY) / 1000))) };
   const r = await fetch(path, init);
   if (gen !== GEN && !opts.anyPage) throw new Stale("stale");
-  if (r.status === 401 && !path.startsWith("/api/auth/")) { showLogin(); throw new Stale("signed out"); }
+  if (r.status === 401 && !path.startsWith("/api/auth/")) {
+    // signed out (idle timeout, 7-day lifetime, revoked): back to the sign-in form once, with the reason; the page's
+    // address is kept, so signing in again returns to it
+    const ended = r.headers.get("X-SAI-Session-Ended");
+    let msg = "";
+    if (ended) { try { msg = errText(await r.json(), 401); } catch { msg = "Your session ended: sign in again."; } }
+    ME = null; SYS = null;
+    if (!document.body.classList.contains("signed-out")) showLogin(msg);
+    throw new Stale("signed out");
+  }
   const qw = r.headers.get("X-SAI-Quota-Warning");          // 80 % of a metered monthly allowance (docs/BILLING.md)
   if (qw) setTimeout(() => toast("Usage notice: " + qw), 0);
   const ct = r.headers.get("content-type") || "";
@@ -2815,8 +2829,18 @@ route(/^\/security$/, async (el) => {
       <div class="row" style="margin-top:8px"><button class="btn primary" id="tc">Create token</button></div><div id="tok"></div></div></div>
     <div class="card" style="margin-top:16px" id="mailpref"><h2>Email</h2>
       <label class="check"><input type="checkbox" id="mopt" ${nt.mail_opt_out ? "" : "checked"}> Send me emails from the platform (a welcome email with next steps when an account is created)</label>
-      <p class="small muted" style="margin:6px 0 0">${nt.mail_enabled ? "Emails never contain a password, a token or a sign-in link." : "Email is not set up on this server: nothing is sent either way."}</p></div>`;
+      <p class="small muted" style="margin:6px 0 0">${nt.mail_enabled ? "Emails never contain a password, a token or a sign-in link." : "Email is not set up on this server: nothing is sent either way."}</p></div>
+    ${s.has_password ? `<div class="card" style="margin-top:16px"><h2>Password</h2><p class="small muted">A new password signs you out everywhere else.</p>
+      <div class="grid g2"><label class="f">Current password<input id="pwo" type="password" autocomplete="current-password"></label><label class="f">New password<input id="pwn" type="password" autocomplete="new-password" placeholder="≥ 8 characters"></label></div>
+      <label class="check small" style="margin-top:8px"><input type="checkbox" id="pwr" checked>Also revoke my API tokens (recommended: anyone who knew the password could have made one)</label>
+      <div class="row" style="margin-top:8px"><button class="btn" id="pwc">Change password</button></div></div>` : ""}`;
     $("#mopt").onchange = async () => { try { await api("/api/me/notifications", { method: "PUT", json: { mail_opt_out: !$("#mopt").checked } }); toast($("#mopt").checked ? "Emails on" : "Emails off"); } catch (e) { toast(e.message); } };
+    if ($("#pwc")) $("#pwc").onclick = () => busy($("#pwc"), "Saving…", async () => {
+      try {
+        const r = await api("/api/me/password", { json: { old: $("#pwo").value, new: $("#pwn").value, revoke_tokens: $("#pwr").checked } });
+        await draw(`<div class="callout ok" style="margin-bottom:12px">Password changed. ${fmt(r.other_sessions_ended)} other session(s) signed out, ${fmt(r.api_tokens_revoked)} API token(s) revoked.</div>`);
+      } catch (e) { toast(e.message); }
+    });
     $$("[data-rv]", el).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this token? Anything using it stops working.")) return; await api(`/api/me/tokens/${b.dataset.rv}/revoke`, { method: "POST" }); draw(); }));
     $("#tc").onclick = () => busy($("#tc"), "Creating…", async () => {
       try {
@@ -2921,7 +2945,19 @@ async function adminSecurity(box, redraw) {
     <div class="card"><h2>Policy</h2>
       <label class="check"><input type="checkbox" id="p2" ${s.policy.require_2fa ? "checked" : ""}>Require two-factor sign-in for password sign-ins</label>
       <label class="check" style="margin-top:8px"><input type="checkbox" id="psso" ${s.policy.sso_required ? "checked" : ""} ${s.policy.sso_enabled ? "" : "disabled"}>Require single sign-on (password sign-in off for members; platform admins excepted)</label>
+      <label class="f" style="margin-top:8px;max-width:340px">Sign out after inactivity (minutes; empty: the platform's${s.policy.platform_idle_minutes ? `, ${fmt(s.policy.platform_idle_minutes)}` : ", none"})<input id="pidle" type="number" min="5" ${s.policy.platform_idle_minutes ? `max="${esc(s.policy.platform_idle_minutes)}"` : ""} value="${esc(s.policy.session_idle_minutes || "")}"></label>
+      <p class="small muted">In force: ${s.policy.effective_idle_minutes ? `${fmt(s.policy.effective_idle_minutes)} minutes without activity` : "no idle timeout"}; every session also ends 7 days after sign-in.</p>
       <div class="row" style="margin-top:10px"><button class="btn" id="psave">Save policy</button></div></div></div>
+    <div class="card" style="margin-top:16px"><h2>Verified domains</h2>
+      <p class="small muted">An email domain is used for single sign-on (the sign-in page, new accounts at first sign-in, requiring SSO) once your organisation proves it owns it: publish the TXT record below in the domain's DNS, then click Verify.${s.domain_policy.unverified_allowed ? " This install also accepts unverified domains (SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS=allow)." : ""}</p>
+      <div class="tbl-wrap"><table class="t"><thead><tr><th>Domain</th><th>DNS record</th><th>Status</th><th></th></tr></thead><tbody>
+      ${s.domains.map((d) => `<tr><td><b>${esc(d.domain)}</b></td><td class="small"><div class="mono">${esc(d.record_name)}</div><div class="mono muted">TXT "${esc(d.record_value)}"</div></td>
+        <td class="small">${d.status === "verified" ? `<span class="badge b-ok">verified</span> ${esc(d.method || "")} ${d.verified ? esc(when(d.verified)) : ""}` : d.verified_by_another_org ? `<span class="badge b-bad">verified by another organisation</span>` : d.status === "legacy" ? `<span class="badge b-warn">unverified (configured before)</span> ${d.legacy_expired ? "grace period over" : `works until ${esc(when(d.legacy_until))}`}` : `<span class="badge">pending</span>`}${d.usable ? "" : ` <span class="muted">not in use</span>`}${d.last_error && d.status !== "verified" ? `<div class="muted">${esc(d.last_error)}</div>` : ""}</td>
+        <td>${d.status === "verified" ? "" : `<button class="btn sm" data-dv="${esc(d.domain)}">Verify</button>`}${ME.perms.platform_admin && d.status !== "verified" ? ` <button class="btn sm ghost" data-dm="${esc(d.domain)}" title="Platform admins: mark verified after checking ownership another way (audit logged)">Mark verified</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="4" class="empty">No domains yet: they come from the SSO set-up above, or add one</td></tr>`}</tbody></table></div>
+      <div class="row" style="margin-top:10px"><input id="dnew" placeholder="example.com"><button class="btn" id="dadd">Add domain</button></div>
+      ${ME.perms.platform_admin ? `<h3 style="margin-top:14px">Mark a customer's domain verified (platform admins)</h3><p class="small muted">After checking ownership another way (a support ticket from the domain's admin, a signed contract). Audit logged; a domain verified by another organisation is only moved when you confirm.</p>
+      <div class="row"><select id="dmo"></select><input id="dmd" placeholder="example.com"><input id="dmn" placeholder="how ownership was checked"><button class="btn" id="dmgo">Mark verified</button></div>` : ""}
+      <div id="dres" class="small" style="margin-top:8px"></div></div>
     <div class="card" style="margin-top:16px"><h2>API tokens in this organisation</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Owner</th><th>Name</th><th>Scopes</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>
       ${toks.map((t) => `<tr><td class="small">${esc(t.email || t.user_id)}</td><td><b>${esc(t.name)}</b><div class="mono small muted">${esc(t.prefix)}…</div></td><td class="small">${t.scopes.map((x) => `<span class="badge">${esc(x)}</span>`).join(" ")}</td><td class="small">${t.revoked ? `<span class="badge b-bad">revoked</span>` : t.active ? esc(when(t.expires)) : `<span class="badge">expired</span>`}</td><td class="small muted">${t.last_used ? esc(ago(t.last_used)) : "never"}</td><td>${t.active ? `<button class="btn sm ghost" data-arv="${esc(t.id)}">Revoke</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No tokens</td></tr>`}</tbody></table></div></div>`;
   $("#ssave").onclick = () => busy($("#ssave"), "Saving…", async () => {
@@ -2935,9 +2971,32 @@ async function adminSecurity(box, redraw) {
     catch (e) { $("#sres").innerHTML = `<div class="callout bad">${esc(e.message)}</div>`; }
   });
   $("#psave").onclick = async () => {
-    try { await api("/api/org/security", { method: "PUT", json: { require_2fa: $("#p2").checked, sso_required: $("#psso").checked } }); toast("Policy saved"); redraw(); }
+    try { await api("/api/org/security", { method: "PUT", json: { require_2fa: $("#p2").checked, sso_required: $("#psso").checked, session_idle_minutes: Number($("#pidle").value || 0) } }); toast("Policy saved"); redraw(); }
     catch (e) { toast(e.message); }
   };
+  const domErr = (e) => { $("#dres").innerHTML = `<div class="callout bad">${esc(e.message)}</div>`; };
+  $("#dadd").onclick = () => busy($("#dadd"), "Adding…", async () => {
+    try { await api("/api/org/sso/domains", { json: { domain: $("#dnew").value } }); redraw(); } catch (e) { domErr(e); }
+  });
+  $$("[data-dv]", box).forEach((b) => (b.onclick = () => busy(b, "Checking DNS…", async () => {
+    try { await api("/api/org/sso/domains/verify", { json: { domain: b.dataset.dv } }); toast(`${b.dataset.dv} verified`); redraw(); } catch (e) { domErr(e); }
+  })));
+  const markVerified = async (orgId, domain, note) => {
+    const go = async (move) => api("/api/admin/sso-domains/verify", { json: { org_id: orgId, domain, note, move } });
+    try { await go(false); toast(`${domain} marked verified`); redraw(); }
+    catch (e) {
+      if (e.status === 409 && confirm(`${e.message}\n\nMove the domain to this organisation?`)) { try { await go(true); redraw(); } catch (e2) { domErr(e2); } }
+      else domErr(e);
+    }
+  };
+  $$("[data-dm]", box).forEach((b) => (b.onclick = () => {
+    const note = prompt(`Mark ${b.dataset.dm} verified for this organisation: how was ownership checked? (kept in the audit log)`);
+    if (note) markVerified(s.org_id, b.dataset.dm, note);
+  }));
+  if ($("#dmgo")) {
+    api("/api/admin/orgs").then((orgs) => { $("#dmo").innerHTML = orgs.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join(""); }).catch(() => {});
+    $("#dmgo").onclick = () => { if (!$("#dmn").value.trim()) { toast("Say how ownership was checked"); return; } markVerified($("#dmo").value, $("#dmd").value, $("#dmn").value); };
+  }
   $$("[data-arv]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this token?")) return; await api(`/api/admin/tokens/${b.dataset.arv}/revoke`, { method: "POST" }); redraw(); }));
   const more = document.createElement("div");
   box.appendChild(more);
@@ -3022,6 +3081,24 @@ function adminEnterprise2(box, s, redraw) {
   });
 }
 
+/* lab-agent and VPC-worker tokens expire (round 20): the expiry cell, a warning above the table, the new token */
+function tokenExpiryHtml(x) {
+  if (x.disabled) return "";
+  const cell = !x.expires ? `<span class="small muted">set at first use</span>`
+    : x.expired ? `<span class="badge b-bad">expired</span>`
+    : x.expiring_soon ? `<span class="badge b-warn" title="${esc(when(x.expires))}">in ${fmt(x.expires_in_days, 1)} d</span>`
+    : `<span class="small muted">${esc(when(x.expires))}</span>`;
+  return cell + (x.previous_token_until ? `<div class="small muted">old token works until ${esc(when(x.previous_token_until))}</div>` : "");
+}
+function tokenExpiryWarning(rows, what) {
+  const soon = rows.filter((x) => !x.disabled && (x.expiring_soon || x.expired));
+  return soon.length ? `<div class="callout bad" style="margin-bottom:10px">${fmt(soon.length)} ${esc(what)} token(s) expired or expire soon: ${soon.map((x) => `<b>${esc(x.name)}</b>`).join(", ")}. Rotate them and install the new token (clients with a token file rotate on their own).</div>` : "";
+}
+function rotatedTokenHtml(r, where) {
+  return `<div class="callout ok" style="margin-top:10px">New token (copy now, it will not be shown again; expires ${esc(when(r.expires))}):<div class="log" style="margin-top:6px">${esc(r.token)}</div>
+    <p class="small">Put it in ${esc(where)}. ${r.previous_token_until ? `The old token keeps working until ${esc(when(r.previous_token_until))}.` : "The old token stopped working."}</p></div>`;
+}
+
 /* ------------------------------------------------------------------------------------------------ admin */
 route(/^\/admin$/, async (el) => {
   const m = ME;
@@ -3036,9 +3113,14 @@ route(/^\/admin$/, async (el) => {
     if (tab === "vpc") {
       const ws = await api("/api/admin/vpc-workers");
       box.innerHTML = `<div class="card"><h2>Customer-VPC workers</h2><p class="small muted">A worker runs inside your network, next to data the platform cannot reach (MinIO, an internal InfluxDB or PostgreSQL). It only makes outbound HTTPS calls to the platform; the credentials of your data sources stay in its local secrets file. Connections marked "through a VPC worker" are browsed and imported by it.</p>
-        <div class="tbl-wrap"><table class="t"><thead><tr><th>Worker</th><th>Host</th><th>Last seen</th><th>Status</th><th></th></tr></thead><tbody>${ws.map((w) => `<tr><td><b>${esc(w.name)}</b><div class="mono small muted">${esc(w.id)}</div></td><td class="small">${esc(w.info.host || "")}${(w.info.connections_with_secrets || []).length ? `<div class="muted">secrets for: ${esc(w.info.connections_with_secrets.join(", "))}</div>` : ""}</td><td class="muted">${w.last_seen ? ago(w.last_seen) : "never"}</td><td>${w.disabled ? `<span class="badge b-bad">disabled</span>` : w.online ? `<span class="badge b-ok">online</span>` : `<span class="badge">offline</span>`}</td><td>${w.disabled ? "" : `<button class="btn sm ghost" data-wd="${esc(w.id)}">Disable</button>`}</td></tr>`).join("") || `<tr><td colspan="5" class="empty">No workers yet</td></tr>`}</tbody></table></div>
+        ${tokenExpiryWarning(ws, "VPC worker")}<div class="tbl-wrap"><table class="t"><thead><tr><th>Worker</th><th>Host</th><th>Last seen</th><th>Token expires</th><th>Status</th><th></th></tr></thead><tbody>${ws.map((w) => `<tr><td><b>${esc(w.name)}</b><div class="mono small muted">${esc(w.id)}</div></td><td class="small">${esc(w.info.host || "")}${(w.info.connections_with_secrets || []).length ? `<div class="muted">secrets for: ${esc(w.info.connections_with_secrets.join(", "))}</div>` : ""}</td><td class="muted">${w.last_seen ? ago(w.last_seen) : "never"}</td><td>${tokenExpiryHtml(w)}</td><td>${w.disabled ? `<span class="badge b-bad">disabled</span>` : w.online ? `<span class="badge b-ok">online</span>` : `<span class="badge">offline</span>`}</td><td>${w.disabled ? "" : `<button class="btn sm ghost" data-wrot="${esc(w.id)}">Rotate</button> <button class="btn sm ghost" data-wd="${esc(w.id)}">Disable</button>`}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No workers yet</td></tr>`}</tbody></table></div>
         <div class="row" style="margin-top:12px"><input id="wn" placeholder="e.g. Plant 3 data gateway"><button class="btn primary" id="wc">Create worker token</button></div><div id="wtok"></div></div>`;
       $$("[data-wd]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Disable this worker? Its token stops working.")) return; await api(`/api/admin/vpc-workers/${b.dataset.wd}/disable`, { method: "POST" }); draw(); }));
+      $$("[data-wrot]", box).forEach((b) => (b.onclick = () => busy(b, "Rotating…", async () => {
+        if (!confirm("Issue a new token for this worker? The current one keeps working for the overlap period.")) return;
+        try { const r = await api(`/api/admin/vpc-workers/${b.dataset.wrot}/rotate`, { method: "POST" }); await draw(); $("#wtok").innerHTML = rotatedTokenHtml(r, "the worker's token file (--token-file / SAI_VPC_TOKEN_FILE) or SAI_VPC_TOKEN, then restart it"); }
+        catch (e) { toast(e.message); }
+      })));
       $("#wc").onclick = () => busy($("#wc"), "Creating…", async () => { const w = await api("/api/admin/vpc-workers", { json: { name: $("#wn").value } }); $("#wtok").innerHTML = `<div class="callout ok" style="margin-top:10px">Token for <b>${esc(w.name)}</b> (copy now, it will not be shown again):<div class="log" style="margin-top:6px">export SAI_VPC_TOKEN=${esc(w.token)}
 python tools/vpc_worker.py --server ${esc(location.origin)} --secrets vpc-secrets.json</div><p class="small muted">vpc-secrets.json maps each connection name to its secrets, pinned to the endpoint they belong to, e.g. {"plant MinIO": {"endpoint": "http://minio.plant:9000", "bucket": "sensors", "secret_key": "…"}} (S3: endpoint + bucket, Azure: account, InfluxDB: url, PostgreSQL: host + port).</p></div>`; });
     }
@@ -3065,21 +3147,32 @@ python tools/vpc_worker.py --server ${esc(location.origin)} --secrets vpc-secret
       const roles = ["engineer", "researcher", "manager", "admin"];
       const alone = us.filter((x) => x.org_id === m.org_id && !x.disabled).length <= 1;
       box.innerHTML = `${alone ? emptyState({ icon: "👥", title: "Invite your team", text: "You are the only user here. Engineers build projects, managers approve package downloads, researchers use AutoML and Model Studio. Add them below with a role and an initial password, or set up single sign-on under Security &amp; SSO.", actions: [`<button class="btn primary" id="uinv">Add a user</button>`], doc: "admin" }) : ""}<div class="card"><div class="tbl-wrap"><table class="t"><thead><tr><th>User</th><th>Organisation</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>
-        ${us.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="small muted">${esc(x.email)}</div></td><td>${esc(on[x.org_id] || x.org_id)}</td><td><span class="badge">${esc(x.role)}</span></td><td>${x.disabled ? `<span class="badge b-bad">disabled</span>` : `<span class="badge b-ok">active</span>`}</td><td>${!x.disabled && x.id !== m.id ? `<button class="btn sm ghost" data-dis="${x.id}">Disable</button>` : ""}</td></tr>`).join("")}</tbody></table></div>
+        ${us.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="small muted">${esc(x.email)}</div></td><td>${esc(on[x.org_id] || x.org_id)}</td><td><span class="badge">${esc(x.role)}</span></td><td>${x.disabled ? `<span class="badge b-bad">disabled</span>` : `<span class="badge b-ok">active</span>`}</td><td>${!x.disabled && x.id !== m.id ? `<button class="btn sm ghost" data-pwr="${esc(x.id)}" data-em="${esc(x.email)}">Reset password</button> <button class="btn sm ghost" data-dis="${esc(x.id)}">Disable</button>` : ""}</td></tr>`).join("")}</tbody></table></div><div id="pwres"></div>
         <h3 style="margin-top:14px">Invite a user</h3><div class="grid g4"><label class="f">Name<input id="un"></label><label class="f">Email<input id="ue" type="email"></label><label class="f">Initial password<input id="up" type="text" placeholder="≥ 8 characters"></label>
         <label class="f">Role<select id="ur">${roles.map((r) => `<option>${r}</option>`).join("")}</select></label></div>
         ${m.perms.platform_admin ? `<label class="f" style="margin-top:8px;max-width:320px">Organisation<select id="uo">${orgs.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select></label>` : ""}
         <div class="row" style="margin-top:10px"><button class="btn primary" id="uc">Create user</button></div></div>`;
-      $$("[data-dis]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Disable this user and sign them out?")) return; await api(`/api/admin/users/${b.dataset.dis}/disable`, { method: "POST" }); draw(); }));
+      $$("[data-dis]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Disable this user? They are signed out and their API tokens are revoked.")) return; await api(`/api/admin/users/${b.dataset.dis}/disable`, { method: "POST" }); draw(); }));
+      $$("[data-pwr]", box).forEach((b) => (b.onclick = async () => {
+        const pw = prompt(`New password for ${b.dataset.em} (≥ 8 characters). They are signed out everywhere and their API tokens are revoked.`);
+        if (!pw) return;
+        try { const r = await api(`/api/admin/users/${b.dataset.pwr}/password`, { json: { password: pw } }); $("#pwres").innerHTML = `<div class="callout ok" style="margin-top:10px">Password of ${esc(b.dataset.em)} reset: ${fmt(r.sessions_ended)} session(s) ended, ${fmt(r.api_tokens_revoked)} API token(s) revoked. Give them the new password over a separate channel.</div>`; }
+        catch (e) { toast(e.message); }
+      }));
       if ($("#uinv")) $("#uinv").onclick = () => { $("#un").scrollIntoView({ behavior: "smooth", block: "center" }); $("#un").focus(); };
       $("#uc").onclick = async () => { try { await api("/api/admin/users", { json: { name: $("#un").value, email: $("#ue").value, password: $("#up").value, role: $("#ur").value, org_id: $("#uo")?.value } }); toast("User created"); draw(); } catch (e) { toast(e.message); } };
     }
     if (tab === "agents") {
       const ag = await api("/api/admin/agents");
-      box.innerHTML = `<div class="card"><p class="small muted">Each lab PC gets its own token. Tokens are shown once and stored hashed.</p><div class="tbl-wrap"><table class="t"><thead><tr><th>Agent</th><th>Created</th><th>Last seen</th><th>Status</th><th></th></tr></thead><tbody>
-        ${ag.map((a) => `<tr><td><b>${esc(a.name)}</b><div class="mono small muted">${esc(a.id)}</div></td><td class="muted">${ago(a.created)}</td><td class="muted">${a.last_seen ? ago(a.last_seen) : "never"}</td><td>${a.disabled ? `<span class="badge b-bad">disabled</span>` : `<span class="badge b-ok">active</span>`}</td><td>${a.disabled ? "" : `<button class="btn sm ghost" data-ad="${a.id}">Revoke</button>`}</td></tr>`).join("") || `<tr><td colspan="5" class="empty">No agents yet</td></tr>`}</tbody></table></div>
+      box.innerHTML = `<div class="card">${tokenExpiryWarning(ag, "lab agent")}<p class="small muted">Each lab PC gets its own token. Tokens are shown once, stored hashed and expire; an agent installed with agent/install.sh rotates its own token before that. Rotate replaces a token now (the old one keeps working for a while, so the lab PC can be switched).</p><div class="tbl-wrap"><table class="t"><thead><tr><th>Agent</th><th>Created</th><th>Last seen</th><th>Token expires</th><th>Status</th><th></th></tr></thead><tbody>
+        ${ag.map((a) => `<tr><td><b>${esc(a.name)}</b><div class="mono small muted">${esc(a.id)}</div></td><td class="muted">${ago(a.created)}</td><td class="muted">${a.last_seen ? ago(a.last_seen) : "never"}</td><td>${tokenExpiryHtml(a)}</td><td>${a.disabled ? `<span class="badge b-bad">disabled</span>` : `<span class="badge b-ok">active</span>`}</td><td>${a.disabled ? "" : `<button class="btn sm ghost" data-arot="${esc(a.id)}">Rotate</button> <button class="btn sm ghost" data-ad="${esc(a.id)}">Revoke</button>`}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No agents yet</td></tr>`}</tbody></table></div>
         <div class="row" style="margin-top:12px"><input id="an" placeholder="e.g. Lab 1 - bench PC"><input id="apn" placeholder="partner (optional, for a partner-hosted lab)"><button class="btn primary" id="ac">Create agent token</button></div><div id="atok"></div></div>`;
       $$("[data-ad]", box).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this agent token? Its boards go offline.")) return; await api(`/api/admin/agents/${b.dataset.ad}/disable`, { method: "POST" }); draw(); }));
+      $$("[data-arot]", box).forEach((b) => (b.onclick = () => busy(b, "Rotating…", async () => {
+        if (!confirm("Issue a new token for this agent? The current one keeps working for the overlap period.")) return;
+        try { const r = await api(`/api/admin/agents/${b.dataset.arot}/rotate`, { method: "POST" }); await draw(); $("#atok").innerHTML = rotatedTokenHtml(r, "the agent's token file (SAI_AGENT_TOKEN_FILE, /etc/sai-agent/token/agent.token) or SAI_AGENT_TOKEN, then restart it"); }
+        catch (e) { toast(e.message); }
+      })));
       $("#ac").onclick = async () => { const a = await api("/api/admin/agents", { json: { name: $("#an").value, partner: $("#apn").value } }); $("#atok").innerHTML = `<div class="callout ok" style="margin-top:10px">Token for <b>${esc(a.name)}</b> (copy now, it will not be shown again):<div class="log" style="margin-top:6px">${esc(a.token)}</div></div>`; };
     }
     if (tab === "security") await adminSecurity(box, draw);

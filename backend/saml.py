@@ -272,6 +272,8 @@ def set_config(org_id: str, by: str, body: dict) -> dict:
         sso.check_domains_free(org_id, domains)
     cfg = {"idp_entity_id": entity, "idp_sso_url": sso_url, "certs": certs, "domains": domains,
            "default_role": role, "metadata_url": murl or (old.get("metadata_url", "") if not mxml else "")}
+    from . import ssodomains
+    ssodomains.ensure(org_id, domains, by)          # each domain gets its DNS proof token (backend/ssodomains.py)
     with db.conn() as c:
         c.execute("INSERT INTO org_security (org_id, require_2fa, sso_required, saml_enabled, saml_config, updated,"
                   " updated_by) VALUES (?,0,0,?,?,?,?) ON CONFLICT(org_id) DO UPDATE SET"
