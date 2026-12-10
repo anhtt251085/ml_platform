@@ -96,8 +96,17 @@ def _clean_domains(v) -> list[str]:
 
 def check_domains_free(org_id: str, domains: list[str]):
     """An email domain routes sign-in (`for_email`) to one organisation's identity provider: refuse a domain that
-    another organisation already uses for enabled single sign-on (OIDC or SAML). Without this, a second organisation
-    could list a victim organisation's domain and the sign-in page could send its members to an attacker's IdP."""
+    another organisation has verified (backend/ssodomains.py). With unverified domains allowed
+    (SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS=allow), also a domain another organisation already uses for enabled single
+    sign-on (OIDC or SAML), as before round 20. Without this, a second organisation could list a victim
+    organisation's domain and the sign-in page could send its members to an attacker's IdP."""
+    from . import ssodomains
+    owned = sorted(d for d in domains if (ssodomains.verified_owner(d) or org_id) != org_id)
+    if owned:
+        raise SSOError(f"{', '.join(owned)} is verified by another organisation; ask SAI support to move the domain",
+                       409)
+    if not ssodomains.allow_unverified():
+        return
     with db.conn() as c:
         rows = [db.row(r) for r in c.execute("SELECT org_id, sso_enabled, sso_config, saml_enabled, saml_config"
                                              " FROM org_security WHERE org_id<>? AND (sso_enabled=1 OR saml_enabled=1)",
@@ -139,6 +148,8 @@ def set_config(org_id: str, by: str, body: dict) -> dict:
     if enabled and not blob:
         raise SSOError("the client secret is required")
     cfg = {"issuer": issuer, "client_id": client_id, "domains": domains, "default_role": role}
+    from . import ssodomains
+    ssodomains.ensure(org_id, domains, by)          # each domain gets its DNS proof token (claims grant nothing)
     with db.conn() as c:
         c.execute("INSERT INTO org_security (org_id, require_2fa, sso_required, sso_kind, sso_enabled, sso_config,"
                   " sso_secret, updated, updated_by) VALUES (?,0,0,?,?,?,?,?,?) ON CONFLICT(org_id) DO UPDATE SET"
@@ -153,16 +164,20 @@ def set_config(org_id: str, by: str, body: dict) -> dict:
 
 def for_email(email: str) -> dict | None:
     """The organisation whose enabled SSO covers this email's domain (sign-in page: 'Sign in with SSO'), and its
-    method: SAML when the organisation has SAML enabled for the domain, else OIDC."""
+    method: SAML when the organisation has SAML enabled for the domain, else OIDC. Only a domain the organisation may
+    use counts: verified by it (backend/ssodomains.py), or legacy / allowed while nobody has verified it."""
+    from . import ssodomains
     dom = email.strip().lower().rpartition("@")[2]
     if not dom:
         return None
     with db.conn() as c:
         rows = [db.row(r) for r in c.execute("SELECT org_id, sso_enabled, sso_config, saml_enabled, saml_config"
                                              " FROM org_security WHERE sso_enabled=1 OR saml_enabled=1")]
+    ok = ssodomains.usable_map(dom)
+    unclaimed = ssodomains.allow_unverified() and ssodomains.verified_owner(dom) is None   # a row may be missing
     for kind, en, col in (("saml", "saml_enabled", "saml_config"), ("oidc", "sso_enabled", "sso_config")):
         for r in rows:
-            if r[en] and dom in (db.uj(r[col], {}) or {}).get("domains", []):
+            if r[en] and ok.get(r["org_id"], unclaimed) and dom in (db.uj(r[col], {}) or {}).get("domains", []):
                 o = auth.org(r["org_id"])
                 return {"org_id": r["org_id"], "org_name": o["name"] if o else r["org_id"], "kind": kind}
     return None
@@ -379,6 +394,11 @@ def provision(org_id: str, cfg: dict, issuer: str, claims: dict) -> dict:
         u = auth.user(r["id"]) if r else None
     created = False
     if u is None:
+        from . import ssodomains
+        dom = email.rpartition("@")[2]
+        if not ssodomains.usable(org_id, dom):
+            raise SSOError(f"{dom} is not a verified domain of this organisation: new accounts are not created at "
+                           "sign-in until an admin verifies it (Admin > Security & SSO > Verified domains)", 403)
         name = str(claims.get("name") or claims.get("preferred_username") or email.split("@")[0])[:120]
         u = auth.create_user(org_id, email, name, cfg["default_role"], None)
         created = True

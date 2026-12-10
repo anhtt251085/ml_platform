@@ -5,6 +5,8 @@ it protects it from, where the trust boundaries are, the threats at each boundar
 **T**ampering, **R**epudiation, **I**nformation disclosure, **D**enial of service, **E**levation of privilege), the
 mitigations with code pointers, and the risks that remain. Keep it current when a boundary or an entry point is added:
 `tests/test_round19_security.py` fails for every new route until it is classified (see "Route authorisation").
+Round 20 closed five residual risks of round 19 (idle sessions, API tokens after a password change, expiring
+agent / VPC-worker tokens, atomic rate limits, unproven SSO domains): `tests/test_round20_security.py`.
 
 ## Assets
 
@@ -50,10 +52,12 @@ mitigations with code pointers, and the risks that remain. Keep it current when 
 
 | STRIDE | Threat | Mitigation (code) |
 | --- | --- | --- |
-| S | password guessing, credential stuffing, password spraying | scrypt (`backend/auth.py` `hash_pw`), one scrypt also for unknown accounts (`_DUMMY_HASH`: no timing oracle); 10 failures per account+client per 15 min (`verify_password`, DB-backed); 50 failures per client across accounts (`ratelimit` rule `login_fail_ip`); 20 sign-in requests per client per minute (`login`); 429 + Retry-After; 2FA (TOTP, replay-safe steps, `backend/mfa.py`) and SSO policy |
+| S | password guessing, credential stuffing, password spraying | scrypt (`backend/auth.py` `hash_pw`), one scrypt also for unknown accounts (`_DUMMY_HASH`: no timing oracle); 10 failures per account+client per 15 min (`verify_password`, DB-backed); 50 failures per client across accounts (`ratelimit` rule `login_fail_ip`; **round 20**: the slot is reserved atomically before the password is checked and given back when it was right, so parallel guesses cannot pass it); 20 sign-in requests per client per minute (`login`); 429 + Retry-After; 2FA (TOTP, replay-safe steps, `backend/mfa.py`) and SSO policy |
 | S | 2FA code guessing | challenge: 5 minutes, 5 tries (`mfa._redeem`); 10 wrong codes per user per 15 min (`mfa._throttle`); 30 second-step requests per client per minute (`mfa` rule) |
 | S | session fixation | every sign-in mints a new random 256-bit id (`auth.new_session`) and never promotes an id the browser held; turning 2FA on and changing the password end the user's other sessions (`auth.end_other_sessions`) |
 | S | session theft | cookie `HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS (`api/accounts.py` `set_session_cookie`, `SAI_PLATFORM_COOKIE_SECURE`); only SHA-256 of the id stored; strict CSP against XSS (below) |
+| S | an unattended signed-in browser | **round 20**: sessions end after `SAI_PLATFORM_SESSION_IDLE_MINUTES` (default 12 h) without activity, or less per organisation (Security & SSO policy, stricter only); 7 days after sign-in in any case (`auth.touch_session`). Activity is written at most every 5 minutes; the web app sends `X-SAI-Idle` (seconds since the user's last input) so its background polls do not keep an idle tab signed in, and on the 401 (`X-SAI-Session-Ended: idle`) returns to the sign-in form with the reason |
+| S | a password known to someone else | **round 20**: changing it ends the other sessions and revokes the user's API tokens (opt-out per change); an admin's password reset (`POST /api/admin/users/{uid}/password`) and disabling a user end every session, API token and pending second step (`auth.cut_access`, also used by SCIM de-provisioning) |
 | T | CSRF on cookie-authenticated state changes | SameSite=Lax; JSON bodies (a cross-site form cannot send `application/json`); `backend/httpsec.py` refuses unsafe methods without `Authorization` when `Sec-Fetch-Site` is cross-site/same-site or `Origin` is not the platform (SAML ACS exempt, protected by its RelayState cookie) |
 | T | XSS | SPA escapes every interpolation (`esc` in `frontend/app.js`); CSP `script-src 'self'` with no inline script, no inline handlers, no `<style>` elements (`tests/test_round19_security.py::test_the_spa_has_nothing_inline_that_the_csp_would_block`); `object-src 'none'`, `base-uri 'none'`, `form-action 'self'` |
 | T | clickjacking | `frame-ancestors 'none'`, `X-Frame-Options: DENY` |
@@ -61,7 +65,7 @@ mitigations with code pointers, and the risks that remain. Keep it current when 
 | I | leaking server paths / stack traces | `_strip_paths`; 500s carry a reference id only (`api/static.py` `_unhandled`); `Cache-Control: no-store` on API answers; `Referrer-Policy: no-referrer` |
 | I | API surface discovery | OpenAPI schema, `/docs`, `/redoc` off unless `SAI_PLATFORM_API_DOCS=1` |
 | E | role bypass | `auth.require(perm)` per route, `PERMS` table; platform-only permissions need `org_sai`; roles are read from the database on every request (a demotion applies at once) |
-| D | request floods, huge bodies | rate limits on the abuse-prone routes (`backend/ratelimit.py`); body limits before parsing (`httpsec`: 32 MB for JSON/forms, `SAI_PLATFORM_MAX_UPLOAD` for multipart, streamed counting for chunked bodies); uploads streamed to disk in 1 MB chunks |
+| D | request floods, huge bodies | rate limits on the abuse-prone routes (`backend/ratelimit.py`; **round 20**: check and count are one transaction under a per-key lock, so concurrent processes cannot overshoot); body limits before parsing (`httpsec`: 32 MB for JSON/forms, `SAI_PLATFORM_MAX_UPLOAD` for multipart, streamed counting for chunked bodies); uploads streamed to disk in 1 MB chunks |
 | R | denial of an action | audit log for sign-ins (ok / failed / throttled), credential changes, admin actions, downloads, every state change made with an API token (`apitokens.authenticate`) |
 
 ### 2. CI / scripts (personal API tokens) ↔ API
@@ -78,7 +82,7 @@ mitigations with code pointers, and the risks that remain. Keep it current when 
 | S | forged ID token / assertion | OIDC: discovery + JWKS over HTTPS, signature, `iss`, `aud`, `exp`, nonce, PKCE, state bound to a browser cookie (`backend/sso.py`); SAML: XML-DSig with the configured certificate only, audience, recipient, `InResponseTo` single-use request bound to the RelayState cookie, assertion replay cache (`backend/saml.py`) |
 | S | login CSRF through SSO | state / RelayState must match the browser's cookie |
 | E | IdP of organisation A signs in a user of organisation B | `sso.provision`: allowed email domains, link by (issuer, subject), refuses a user of another organisation |
-| S | organisation A claims organisation B's email domain so the sign-in page sends B's people to A's IdP | **round 19**: a domain is exclusive to one organisation's enabled SSO (`sso.check_domains_free`, OIDC and SAML) |
+| S | organisation A claims organisation B's email domain so the sign-in page sends B's people to A's IdP, or its IdP creates accounts with B's addresses | **round 20**: a domain is used for discovery, just-in-time accounts and "require SSO" only once proven by a DNS TXT record `_sai-verify.<domain>` holding the organisation's own token (`backend/ssodomains.py`, lookup `backend/dnstxt.py`); one organisation per verified domain (unique index); unproven claims grant nothing and do not block the real owner; platform admins can verify by hand or move a domain (audit-logged in the customer's log). Domains enabled before round 20 keep working for `SAI_PLATFORM_SSO_LEGACY_DOMAIN_DAYS` (30); `SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS=allow` restores round 19 (first enabled organisation owns the domain) for single-customer installs |
 | S/E | SCIM token of A provisioning into B | tokens hashed and bound to one organisation (`scim.authenticate`); every SCIM object lookup is scoped to it (tested); 600 SCIM requests per client per minute (`scim`) |
 | I | open redirect after sign-in | `next` only `/` or `/#…` (`sso._safe_next`, ACS / callback handlers) |
 
@@ -87,6 +91,7 @@ mitigations with code pointers, and the risks that remain. Keep it current when 
 | STRIDE | Threat | Mitigation |
 | --- | --- | --- |
 | S | fake agent | per-agent random tokens, hashed; the shared dev token only with `SAI_PLATFORM_ALLOW_DEV_AGENT_TOKEN=1` (compared with `hmac.compare_digest`); registration 30 per client per minute |
+| S | a leaked agent / VPC-worker token used for ever | **round 20**: tokens expire (`SAI_PLATFORM_MACHINE_TOKEN_DAYS`, 90); rotation by an admin (Admin > Lab agents / VPC workers) or by the client itself with its current token keeps the old token for an overlap (`SAI_PLATFORM_MACHINE_TOKEN_OVERLAP_HOURS`, 168) and then ends it; answers carry `X-SAI-Token-Expires` and, 14 days before, `X-SAI-Token-Rotate: due` (clients with a token file rotate on their own, `backend/tokenkeeper.py`); the admin console flags tokens close to expiry; every rotation is audit-logged. A token rotated by someone else shows as `replaced` to the agent still using it |
 | T/E | agent claims another agent's boards or runs | board ids belong to the first agent (`boards.register`); result and package routes check `board_agent(run) == agent` (tested) |
 | T | wrong results | the server checks outputs bit-exactly against the expected vectors it never sends (`boards.agent_view`) |
 | I | agent sees customer data | gets only the build and HIL vectors of the runs it is handed; partner labs run only allowed board kinds per plan |
@@ -145,22 +150,35 @@ A new route, path parameter or id field fails the test until it is classified th
 
 `backend/ratelimit.py` (table in its docstring and in `docs/OPERATIONS.md`): sliding windows counted in the
 `rate_hits` table, so every API process and machine shares them; the client address comes from `backend/ipallow.py`
-(trusted-proxy aware; IPv6 by /64); over the limit: 429 with `Retry-After`, nothing counted.
+(trusted-proxy aware; IPv6 by /64); over the limit: 429 with `Retry-After`, nothing counted. Round 20: the count and
+the insert run in one transaction after taking a lock on the key (PostgreSQL `pg_advisory_xact_lock`, SQLite
+`BEGIN IMMEDIATE`), so concurrent threads, processes and machines never overshoot a limit
+(`tests/test_round20_security.py`: 32 threads, and 6 processes x 4 threads, against SQLite and PostgreSQL).
 
 ## Residual risks
 
 | Risk | Rating | Notes / what would remove it |
 | --- | --- | --- |
 | Distributed password guessing (botnet, many addresses, one account) | Medium | per account+client and per client limits do not stop it; no per-account lockout on purpose (a stranger could lock a victim out). Mitigate with 2FA / SSO policy; add breached-password checks or a per-account CAPTCHA step later |
-| Rate-limit counting is not atomic across processes | Low | concurrent requests can overshoot a limit by the number in flight |
-| SSO domain ownership is not verified (no DNS TXT proof) | Medium | first organisation to enable a domain owns it; platform admins must check new SSO domains (and public-mail domains) by hand |
+| SSO domains during the migration window / in `allow` mode | Low | domains enabled before round 20 work unproven until their deadline (30 days by default), and indefinitely with `SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS=allow` (meant for single-customer installs). A verified domain is not re-checked later: a domain that changes hands keeps its verification until SAI support moves it |
+| Per account+client failure throttle | Low | the 10-failures-per-account+client counter (`auth.throttled` / `record_failure`) is still check-then-insert: parallel guesses can pass it by the number in flight; the atomic per-client `login_fail_ip` and `login` limits bound them |
 | `style-src-attr 'unsafe-inline'` | Low | the SPA builds markup with `style=""`; injected style attributes could restyle the page (no script). Moving the ~350 inline styles to classes would remove it |
 | Email addresses are unique across organisations | Low | user creation and SCIM answer "exists" for an email of another organisation (cross-tenant existence oracle for admins / IdPs only) |
-| Sessions: 7 days, no idle timeout; API tokens survive a password change | Low | add an idle timeout; offer "revoke my tokens" with password change |
+| Idle timeout trusts the browser's `X-SAI-Idle` | Low | the web app reports the user's idle time; a client that lies only keeps its own session alive (it could also just send requests). Scripts using a session cookie count every request as activity |
 | Compiler and toolchains parse customer models | Medium | ONNX / TFLite parsing bugs in the compiler or onnx run on workers; isolate workers (containers without network, seccomp) |
 | AutoML resume checkpoints load with `weights_only=False` | Low | only the study's own files (`automl/sai_automl/adapters/deep.py`); anyone able to write them already runs code on the worker |
 | Keys in backups | Medium | backups hold `secret.key` and the signing key (marked sensitive): encrypt and restrict backups |
 | `NAT64` / exotic address mappings in SSRF checks | Low | addresses are checked with `ipaddress.is_global`; a NAT64 gateway inside the platform's network could map to private space |
-| Agent and VPC-worker tokens never expire | Low | revocable; add rotation and expiry |
+| Machine tokens installed through the environment | Low | an agent / worker whose token comes from `SAI_AGENT_TOKEN` / `SAI_VPC_TOKEN` (not a file) cannot store a rotated token, so it only warns; an admin must rotate and install the new token before expiry (the admin console warns 14 days ahead). `agent/install.sh` now uses a token file |
 | Single-customer installs allow private endpoints for connectors and IdP fetches | by design | the install lives inside the customer's network |
+
+### Closed in round 20
+
+| Round-19 residual risk | Now |
+| --- | --- |
+| Rate-limit counting is not atomic across processes | atomic check-and-count per key (above) |
+| SSO domain ownership is not verified | DNS TXT proof per organisation, manual verification by platform admins, legacy grace period (boundary 3) |
+| Sessions: 7 days, no idle timeout | idle timeout, 12 h by default, stricter per organisation (boundary 1) |
+| API tokens survive a password change | revoked by a password change (opt-out), an admin's reset and disabling the user (boundary 1) |
+| Agent and VPC-worker tokens never expire | 90-day expiry, rotation with overlap, self-rotation with a token file, warnings (boundary 4) |
 | Dependencies | Low | `pip-audit -r requirements.txt` (round 19): no known vulnerabilities; a long-lived venv had old transitive `filelock` / `setuptools` (fixed in a fresh build) |

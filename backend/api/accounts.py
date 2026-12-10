@@ -76,21 +76,22 @@ def me(u: dict = Depends(auth.current)):
 class PasswordIn(BaseModel):
     old: str
     new: str
+    revoke_tokens: bool = True      # also revoke the user's API tokens (the default: a new password often means a leak)
 
 
 @app.post("/api/me/password")
 def change_password(body: PasswordIn, request: Request, u: dict = Depends(auth.session_only)):
+    """A new password signs the user out everywhere else and, unless `revoke_tokens` is false, revokes their personal
+    API tokens (anyone who had the password could have made one)."""
     ratelimit.enforce("password", u["id"], "password changes")
     try:
         auth.verify_password(u["email"], body.old, ipallow.client_str(request))
-        if len(body.new) < 8:
-            raise ValueError("password must have at least 8 characters")
+        auth.set_password(u["id"], body.new)
     except auth.Throttled as e:
         raise ratelimit.too_many(e.retry_after, "failed attempts") from None
     except (PermissionError, ValueError) as e:
         _bad(e)
-    with db.conn() as c:     # new password; every other session of this user is signed out
-        c.execute("UPDATE users SET pw_hash=? WHERE id=?", (auth.hash_pw(body.new), u["id"]))
-    auth.end_other_sessions(u["id"], u["token"])
-    auth.audit(u, "password_changed")
-    return {"ok": True}
+    ended = auth.end_other_sessions(u["id"], u["token"])
+    revoked = auth.revoke_api_tokens(u["id"]) if body.revoke_tokens else 0
+    auth.audit(u, "password_changed", u["id"], {"other_sessions_ended": ended, "api_tokens_revoked": revoked})
+    return {"ok": True, "other_sessions_ended": ended, "api_tokens_revoked": revoked}

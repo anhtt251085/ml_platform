@@ -350,11 +350,7 @@ def _adopt(c, uid: str, org_id: str):
 
 def deprovision(uid: str):
     """Disable the user and cut every way in at once: sessions, API tokens, pending second-step sign-ins."""
-    with db.conn() as c:
-        c.execute("UPDATE users SET disabled=1 WHERE id=?", (uid,))
-        c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-        c.execute("UPDATE api_tokens SET revoked=? WHERE user_id=? AND revoked IS NULL", (db.now(), uid))
-        c.execute("DELETE FROM mfa_challenges WHERE user_id=?", (uid,))
+    auth.cut_access(uid, disable=True)
 
 
 def _set_active(ctx: dict, uid: str, active: bool, was_disabled: bool):

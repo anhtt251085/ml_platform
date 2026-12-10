@@ -109,11 +109,9 @@ def admin_user_disable(uid: str, u: dict = Depends(auth.require("org_admin"))):
     t = auth.user(uid)
     if not t or not auth.can_see(u, t["org_id"]) or uid == u["id"]:
         raise HTTPException(404, "unknown user")
-    with db.conn() as c:
-        c.execute("UPDATE users SET disabled=1 WHERE id=?", (uid,))
-        c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-    auth.audit(u, "user_disabled", uid)
-    return {"ok": True}
+    cut = auth.cut_access(uid, disable=True)          # sessions, API tokens, pending second steps: all at once
+    auth.audit(u, "user_disabled", uid, cut)
+    return {"ok": True, **cut}
 
 
 @app.get("/api/admin/audit")
@@ -138,6 +136,46 @@ def admin_agent_disable(aid: str, u: dict = Depends(auth.require("farm_admin")))
     auth.disable_agent(aid)
     auth.audit(u, "agent_disabled", aid)
     return {"ok": True}
+
+
+class RotateIn(BaseModel):
+    overlap_hours: float | None = None        # how long the current token keeps working (default: the platform's)
+
+
+@app.post("/api/admin/agents/{aid}/rotate", dependencies=[Depends(ratelimit.per_user("credential"))])
+def admin_agent_rotate(aid: str, body: RotateIn | None = None, u: dict = Depends(auth.require("farm_admin"))):
+    """A new token for a lab agent; the current one keeps working for the overlap so the lab PC can be switched."""
+    try:
+        r, token = auth.rotate_machine_token("agents", aid, body.overlap_hours if body else None)
+    except LookupError:
+        raise HTTPException(404, "unknown agent") from None
+    except ValueError as e:
+        _bad(e)
+    auth.audit(u, "agent_token_rotated", aid, {"previous_token_until": r["previous_token_until"], "by": "admin"})
+    return {**r, "token": token,
+            "note": "shown once; put it in the agent's token file (or SAI_AGENT_TOKEN) before the old one stops working"}
+
+
+class ResetPasswordIn(BaseModel):
+    password: str
+
+
+@app.post("/api/admin/users/{uid}/password")
+def admin_user_password(uid: str, body: ResetPasswordIn, u: dict = Depends(auth.require("org_admin"))):
+    """An admin sets a new password for a member (forgotten password, suspected compromise): every session, API token
+    and pending second-step sign-in of that user ends at once."""
+    if u.get("api_token"):
+        raise HTTPException(403, "API tokens cannot manage credentials or security settings; sign in")
+    t = auth.user(uid)
+    if not t or not auth.can_see(u, t["org_id"]) or uid == u["id"]:
+        raise HTTPException(404, "unknown user")
+    try:
+        auth.set_password(uid, body.password)
+    except ValueError as e:
+        _bad(e)
+    cut = auth.cut_access(uid)
+    auth.audit(u, "password_reset_by_admin", uid, cut)
+    return {"ok": True, **cut}
 
 
 @app.get("/api/admin/queue")

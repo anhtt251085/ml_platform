@@ -27,6 +27,7 @@ Body size
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 from urllib.parse import urlsplit
@@ -48,6 +49,15 @@ PERMISSIONS = ("accelerometer=(), camera=(), geolocation=(), gyroscope=(), magne
 SAFE = (b"GET", b"HEAD", b"OPTIONS")
 CSRF_EXEMPT = re.compile(r"^/api/auth/saml/[^/]+/acs$")
 UPLOAD_PATHS = re.compile(r"^/api/vpc/tasks/[^/]+/file$")
+# headers a route or dependency adds to the current response (machine-token expiry, backend/auth.py), whatever response
+# the route returns (a dict, a 204 Response, a file): set per request by the middleware below
+_EXTRA: contextvars.ContextVar[dict | None] = contextvars.ContextVar("sai_response_headers", default=None)
+
+
+def add_response_headers(headers: dict[str, str]):
+    box = _EXTRA.get()
+    if box is not None:
+        box.update(headers)
 
 
 def _headers(scope) -> dict[str, str]:
@@ -122,12 +132,14 @@ class Middleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         extra = security_headers(scope)
+        added: dict[str, str] = {}
 
         async def send_h(message):
             if message["type"] == "http.response.start":
                 have = {k.lower() for k, _ in message.get("headers") or []}
+                more = [(k.lower().encode(), v.encode("latin-1", "replace")) for k, v in added.items()]
                 message = {**message, "headers": list(message.get("headers") or [])
-                           + [(k, v) for k, v in extra if k not in have]}
+                           + [(k, v) for k, v in extra + more if k not in have]}
             await send(message)
 
         why = cross_site(scope)
@@ -151,7 +163,11 @@ class Middleware:
                     raise HTTPException(413, f"request body too large (at most {limit} bytes here)")
             return message
 
-        await self.app(scope, receive_limited, send_h)
+        ctx = _EXTRA.set(added)
+        try:
+            await self.app(scope, receive_limited, send_h)
+        finally:
+            _EXTRA.reset(ctx)
 
 
 async def _reply(send, status: int, detail: str):

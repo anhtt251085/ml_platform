@@ -37,12 +37,45 @@ def vpc_worker_disable(wid: str, u: dict = Depends(auth.require("org_admin"))):
     return {"ok": True}
 
 
+class RotateIn(BaseModel):
+    overlap_hours: float | None = None        # how long the current token keeps working (default: the platform's)
+
+
+@app.post("/api/admin/vpc-workers/{wid}/rotate", dependencies=[Depends(ratelimit.per_user("credential"))])
+def vpc_worker_rotate(wid: str, body: RotateIn | None = None, u: dict = Depends(auth.require("org_admin"))):
+    """A new token for the worker; the current one keeps working for the overlap so the worker can be switched."""
+    w = next((x for x in vpc.workers(auth.scope(u)) if x["id"] == wid), None)
+    if not w or w["disabled"]:
+        raise HTTPException(404, "unknown worker")
+    try:
+        r, token = auth.rotate_machine_token("vpc_workers", wid, (body.overlap_hours if body else None))
+    except ValueError as e:
+        _bad(e)
+    auth.audit(u, "vpc_worker_token_rotated", wid, {"name": w["name"], "previous_token_until": r["previous_token_until"],
+                                                     "by": "admin"})
+    return {**r, "name": w["name"], "token": token,
+            "note": "shown once; put it in the worker's token file or SAI_VPC_TOKEN before the old one stops working"}
+
+
 def _vpc_worker(authorization: str | None = Header(None)) -> dict:
     tok = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
     w = vpc.worker_from_token(tok)
     if not w:
         raise HTTPException(401, "bad VPC worker token")
     return w
+
+
+@app.post("/api/vpc/token/rotate")
+def vpc_token_rotate(w: dict = Depends(_vpc_worker)):
+    """The worker replaces its own token before it expires (tools/vpc_worker.py with --token-file). Only the current
+    token may do this; the old one keeps working for the overlap."""
+    if w["which"] != "current":
+        raise HTTPException(409, "this token was already replaced; use the new one (ask an admin to rotate again)")
+    ratelimit.enforce("credential", w["id"], "token rotations")
+    r, token = auth.rotate_machine_token("vpc_workers", w["id"])
+    auth.audit({"org_id": w["org_id"]}, "vpc_worker_token_rotated", w["id"],
+               {"previous_token_until": r["previous_token_until"], "by": "worker"})
+    return {**r, "token": token}
 
 
 @app.post("/api/vpc/claim")

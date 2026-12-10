@@ -81,10 +81,12 @@ MACHINE = {
     "metrics": {("GET", "/metrics")},
     "capture": {("POST", "/api/capture/{rid}/push")},
     "agent": {("POST", "/api/agent/register"), ("POST", "/api/agent/poll"), ("POST", "/api/agent/runs/{rid}/result"),
-              ("GET", "/api/agent/runs/{rid}/package")},
+              ("GET", "/api/agent/runs/{rid}/package"),
+              ("POST", "/api/agent/token/rotate")},           # round 20: the agent's own token, current only
     "vpc": {("POST", "/api/vpc/claim"), ("POST", "/api/vpc/tasks/{tid}/complete"),
             ("POST", "/api/vpc/tasks/{tid}/file"), ("POST", "/api/vpc/tasks/{tid}/progress"),
-            ("POST", "/api/vpc/profile")},
+            ("POST", "/api/vpc/profile"),
+            ("POST", "/api/vpc/token/rotate")},               # round 20: the worker's own token, current only
     "scim": {(m, p) for p, ms in {"/scim/v2/ServiceProviderConfig": "G", "/scim/v2/ResourceTypes": "G",
                                    "/scim/v2/Schemas": "G", "/scim/v2/Users": "GP", "/scim/v2/Users/{uid}": "GUAD",
                                    "/scim/v2/Groups": "GP", "/scim/v2/Groups/{gid}": "GUAD"}.items()
@@ -413,7 +415,8 @@ def BODY_REFS(a: Tenant, b: Tenant) -> dict:
             ("GET", "/api/org/security"), ("PUT", "/api/org/security"), ("PUT", "/api/org/sso"),
             ("POST", "/api/org/sso/test"), ("GET", "/api/admin/audit/export"), ("GET", "/api/org/saml"),
             ("PUT", "/api/org/saml"), ("GET", "/api/org/ip-allowlist"), ("PUT", "/api/org/ip-allowlist"),
-            ("GET", "/api/org/scim"), ("POST", "/api/org/scim/tokens"), ("PUT", "/api/org/scim/mapping"))},
+            ("GET", "/api/org/scim"), ("POST", "/api/org/scim/tokens"), ("PUT", "/api/org/scim/mapping"),
+            ("POST", "/api/org/sso/domains"), ("POST", "/api/org/sso/domains/verify"))},       # round 20
     }
 
 
@@ -425,6 +428,8 @@ ID_FIELD_REVIEWED = {
     ("POST", "/api/admin/users"): "org_id is honoured for platform admins only (test_admin_user_org_id_is_ignored...)",
     ("GET", "/api/org/usage"): "org_id is honoured for platform admins only (test_usage_org_id_is_ignored...)",
     ("GET", "/api/org/usage/statement"): "org_id is honoured for platform admins only (test_usage_org_id_is_ignored...)",
+    ("POST", "/api/admin/sso-domains/verify"): "platform admins only: marks a domain verified for any organisation "
+                                               "(round 20, test_round20_security.py checks the refusal)",
 }
 
 
@@ -705,8 +710,13 @@ def test_capture_push_stops_reading_at_16_mb(tenants):
 
 
 # ---- 4. single sign-on domains ----------------------------------------------------------------------------------
-def test_sso_email_domain_is_exclusive_to_one_organisation(tenants):
+def test_sso_email_domain_is_exclusive_to_one_organisation(tenants, monkeypatch):
+    """Round 19: the first organisation to enable a domain owned it (still the rule with
+    SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS=allow). Round 20 (the default): ownership is proven by DNS; claims grant
+    nothing, and a verified domain is exclusive (tests/test_round20_security.py covers the DNS proof)."""
+    from backend import ssodomains
     a, b = tenants
+    monkeypatch.setattr(config, "SSO_UNVERIFIED_DOMAINS", "allow")
     dom = f"corp-{uuid.uuid4().hex[:6]}.test"
     body = {"issuer": "https://idp.example.com/realms/x", "client_id": "c", "client_secret": "s", "domains": [dom]}
     sso.set_config(a.org, a.uid, body)
@@ -718,6 +728,18 @@ def test_sso_email_domain_is_exclusive_to_one_organisation(tenants):
     sso.set_config(a.org, a.uid, {**body, "enabled": False})
     sso.set_config(b.org, b.uid, body)                                  # released: the other organisation may use it
     assert sso.for_email(f"x@{dom}")["org_id"] == b.org
+    sso.set_config(b.org, b.uid, {**body, "enabled": False})
+    # verified domains (the default policy)
+    monkeypatch.setattr(config, "SSO_UNVERIFIED_DOMAINS", "deny")
+    sso.set_config(a.org, a.uid, body)
+    sso.set_config(b.org, b.uid, body)                                  # unproven claims do not exclude each other
+    assert sso.for_email(f"x@{dom}") is None                            # ... and route nobody
+    ssodomains.mark_verified(a.org, dom, "test")
+    assert sso.for_email(f"x@{dom}")["org_id"] == a.org
+    with pytest.raises(sso.SSOError) as e:
+        sso.set_config(b.org, b.uid, body)                              # verified by A: B cannot enable it
+    assert e.value.status == 409
+    sso.set_config(a.org, a.uid, {**body, "enabled": False})
     sso.set_config(b.org, b.uid, {**body, "enabled": False})
 
 

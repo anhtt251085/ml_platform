@@ -14,6 +14,10 @@ sent to the platform.
          export SAI_VPC_TOKEN=sai_vpc_...
          python tools/vpc_worker.py --server https://platform.example.com --secrets vpc-secrets.json
 
+       or keep the token in a file the worker may write (--token-file, SAI_VPC_TOKEN_FILE): worker tokens expire
+       (90 days by default) and a worker with a token file rotates its own before that (backend/tokenkeeper.py);
+       without one it warns, and an admin rotates the token under Admin > VPC workers.
+
        vpc-secrets.json maps a connection *name* to its secrets, pinned to the endpoint they belong to, e.g.
          {"plant MinIO": {"endpoint": "http://minio.plant:9000", "bucket": "sensors", "secret_key": "..."},
           "historian": {"host": "db.plant", "port": 5432, "password": "..."},
@@ -61,16 +65,27 @@ VERSION = "1"
 
 
 class Platform:
-    def __init__(self, server: str, token: str):
-        self.server, self.token = server.rstrip("/"), token
+    def __init__(self, server: str, token: str, token_file: str | None = None):
+        from backend.tokenkeeper import TokenKeeper
+        self.server = server.rstrip("/")
+        self.keeper = TokenKeeper(token, token_file, "VPC worker token")
 
-    def call(self, path: str, body: bytes | None = None, ctype: str = "application/json", headers: dict | None = None):
+    @property
+    def token(self) -> str:
+        return self.keeper.token
+
+    def call(self, path: str, body: bytes | None = None, ctype: str = "application/json", headers: dict | None = None,
+             rotate: bool = True):
         req = urllib.request.Request(self.server + path, data=body if body is not None else b"{}", method="POST",
                                      headers={"Authorization": f"Bearer {self.token}", "Content-Type": ctype,
                                               **(headers or {})})
         with urllib.request.urlopen(req, timeout=120) as r:
             raw = r.read()
-            return r.status, (json.loads(raw) if raw else None)
+            out = r.status, (json.loads(raw) if raw else None)
+            hdr = r.headers
+        if rotate:                      # expiry headers: rotate before the token expires (token file), or warn
+            self.keeper.seen(hdr, lambda: self.call("/api/vpc/token/rotate", rotate=False)[1])
+        return out
 
 
 PIN_FIELDS = {"s3": ("endpoint", "bucket"), "azure": ("account",), "influxdb": ("url",), "postgres": ("host", "port")}
@@ -184,14 +199,18 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--server", required=True)
     ap.add_argument("--token", default=os.environ.get("SAI_VPC_TOKEN"))
+    ap.add_argument("--token-file", default=os.environ.get("SAI_VPC_TOKEN_FILE"),
+                    help="file holding the worker token; rewritten when the worker rotates its token")
     ap.add_argument("--secrets", help="JSON file: connection name -> secrets pinned to their endpoint")
     ap.add_argument("--once", action="store_true", help="handle the queued tasks, then exit")
     ap.add_argument(_toolenv.USE_PLATFORM_DATA, action="store_true", help=_toolenv.HELP)
     a = ap.parse_args()
+    from backend.tokenkeeper import read_token
+    a.token = read_token(a.token, a.token_file)
     if not a.token:
-        sys.exit("give --token or set SAI_VPC_TOKEN")
+        sys.exit("give --token / --token-file or set SAI_VPC_TOKEN / SAI_VPC_TOKEN_FILE")
     table = json.loads(Path(a.secrets).read_text()) if a.secrets else {}
-    pf = Platform(a.server, a.token)
+    pf = Platform(a.server, a.token, a.token_file)
     info = {"host": platform.node(), "worker": VERSION, "python": platform.python_version(),
             "connections_with_secrets": sorted(table)}
     idle = 0
@@ -200,7 +219,7 @@ def main():
             st, task = pf.call("/api/vpc/claim", json.dumps({"info": info}).encode())
         except urllib.error.HTTPError as e:
             if e.code == 401:
-                sys.exit("the platform refused the token (disabled or wrong)")
+                sys.exit("the platform refused the token (disabled, expired or wrong)")
             time.sleep(5)
             continue
         except urllib.error.URLError as e:

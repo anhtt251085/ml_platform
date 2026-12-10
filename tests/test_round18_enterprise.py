@@ -33,6 +33,15 @@ PROTO, ASSERT, DSIG = saml.PROTO, saml.ASSERT, saml.DSIG
 OFFICE, HOME, OTHER = "198.51.100.7", "203.0.113.9", "192.0.2.44"
 
 
+@pytest.fixture(autouse=True)
+def _unverified_sso_domains(monkeypatch):
+    """These single sign-on tests use made-up email domains that no DNS can prove: they run with unverified domains
+    allowed (the pre-round-20 behaviour, SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS=allow). Domain proof itself:
+    tests/test_round20_security.py."""
+    from backend import config as _config
+    monkeypatch.setattr(_config, "SSO_UNVERIFIED_DOMAINS", "allow")
+
+
 def _client(ip: str = OFFICE, https: bool = False):
     from fastapi.testclient import TestClient
 

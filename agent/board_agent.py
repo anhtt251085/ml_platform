@@ -6,7 +6,9 @@
     python agent/board_agent.py register --server URL --boards boards.json        # one-shot registration check
     python agent/board_agent.py [run] --server https://platform.example --token $AGENT_TOKEN --boards boards.json
 
-The token may also come from $SAI_AGENT_TOKEN (and the server from $SAI_AGENT_SERVER), so it never shows in `ps`.
+The token may also come from $SAI_AGENT_TOKEN (and the server from $SAI_AGENT_SERVER), so it never shows in `ps`,
+or from a file (--token-file, $SAI_AGENT_TOKEN_FILE; what install.sh sets up): agent tokens expire (90 days by
+default) and an agent with a writable token file rotates its token on its own before that (backend/tokenkeeper.py).
 Installation on a lab PC (venv, systemd service): agent/install.sh, docs/LAB_SETUP.md.
 
 boards.json (one entry per board on this PC):
@@ -41,6 +43,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from backend import hil  # noqa: E402
+from backend.tokenkeeper import TokenKeeper, read_token  # noqa: E402
 
 import numpy as np  # noqa: E402
 
@@ -167,17 +170,27 @@ DRIVERS = {"qemu": QemuDriver, "pyocd": PyOcdDriver, "jlink": JLinkDriver}
 
 
 class Agent:
-    def __init__(self, server: str, token: str, boards: list[dict], work: Path = Path("agent_work")):
-        self.server, self.token, self.boards = server.rstrip("/"), token, boards
+    def __init__(self, server: str, token: str, boards: list[dict], work: Path = Path("agent_work"),
+                 token_file: str | None = None):
+        self.server, self.boards = server.rstrip("/"), boards
+        self.keeper = TokenKeeper(token, token_file, "agent token")
         self.drivers = {b["id"]: DRIVERS[b.get("driver", "qemu")](b) for b in boards}
         self.work = work
 
-    def _req(self, method: str, path: str, body: dict | None = None, raw: bool = False):
+    @property
+    def token(self) -> str:
+        return self.keeper.token
+
+    def _req(self, method: str, path: str, body: dict | None = None, raw: bool = False, rotate: bool = True):
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.server + path, data=data, method=method,
                                      headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=120) as r:      # noqa: S310 - operator-configured server URL
-            return r.read() if raw else json.loads(r.read() or b"{}")
+            out = r.read() if raw else json.loads(r.read() or b"{}")
+            headers = r.headers
+        if rotate:                          # expiry headers: rotate before the token expires (token file), or warn
+            self.keeper.seen(headers, lambda: self._req("POST", "/api/agent/token/rotate", {}, rotate=False))
+        return out
 
     def register(self):
         info = [{k: v for k, v in b.items() if k not in ("power",)} | {"emulated": self.drivers[b["id"]].emulated}
@@ -627,8 +640,12 @@ def main(argv: list[str] | None = None):
     env_server, env_token = os.environ.get("SAI_AGENT_SERVER"), os.environ.get("SAI_AGENT_TOKEN")
     if cmd in ("run", "register", "doctor"):
         ap.add_argument("--server", default=env_server, required=cmd != "doctor" and not env_server)
+        env_file = os.environ.get("SAI_AGENT_TOKEN_FILE")
         ap.add_argument("--token", default=env_token, help="agent token (default: $SAI_AGENT_TOKEN)",
-                        required=cmd != "doctor" and not env_token)
+                        required=cmd != "doctor" and not env_token and not env_file)
+        ap.add_argument("--token-file", default=env_file,
+                        help="file holding the agent token (default: $SAI_AGENT_TOKEN_FILE); kept up to date when the "
+                             "agent rotates its token")
         ap.add_argument("--boards", required=cmd != "doctor", help="JSON file listing the boards on this machine")
     if cmd == "doctor":
         ap.add_argument("--json", action="store_true", help="machine-readable output")
@@ -648,6 +665,10 @@ def main(argv: list[str] | None = None):
         ap.add_argument("--pyocd-target")
         ap.add_argument("--uhubctl", help="uhubctl location args for power cycling, e.g. '-l 1-1 -p 2'")
     a = ap.parse_args(argv)
+    if cmd in ("run", "register", "doctor"):
+        a.token = read_token(a.token, a.token_file)
+        if cmd != "doctor" and not a.token:
+            ap.error("give --token, --token-file, $SAI_AGENT_TOKEN or $SAI_AGENT_TOKEN_FILE")
     if cmd == "init":
         try:
             return init_boards(a)
@@ -663,7 +684,7 @@ def main(argv: list[str] | None = None):
         rows = doctor(bl, a.server, a.token)
         print(json.dumps(rows, indent=1) if a.json else format_doctor(rows))
         return 1 if any(r["status"] == FAIL for r in rows) else 0
-    agent = Agent(a.server, a.token, _load_boards(a.boards))
+    agent = Agent(a.server, a.token, _load_boards(a.boards), token_file=a.token_file)
     if cmd == "register":
         try:
             r = agent.register()
