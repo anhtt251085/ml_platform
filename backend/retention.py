@@ -13,6 +13,8 @@ Deleted by the sweep (hourly in every worker, or Admin -> Job queue -> Clean up 
   jobs/<id>/hil_build_<target>/ older than RETENTION_DAYS (recompiled on demand for the next board run)
   jobs/<id>/ of failed or cancelled jobs older than RETENTION_DAYS (the job row and its log stay)
   expired sessions
+  onboarding funnel events older than SAI_PLATFORM_ONBOARDING_EVENTS_DAYS (default 400; backend/onboarding_events.py)
+  sent / failed / skipped outbox mails older than SAI_PLATFORM_MAIL_KEEP_DAYS (default 30; backend/mail.py)
 """
 
 from __future__ import annotations
@@ -96,5 +98,12 @@ def sweep(now: float | None = None) -> dict:
             _remove(p, report, "hil_builds")
         if (jd / "hil").exists():
             _remove(jd / "hil", report, "hil_firmware")
+    from . import mail, onboarding_events
+    n = onboarding_events.purge(now)
+    if n:
+        report["removed"]["onboarding_events"] = n
+    n = mail.purge(now)
+    if n:
+        report["removed"]["mail_outbox"] = n
     db.set_setting("retention_last", {"at": now, "freed_bytes": report["freed_bytes"], "removed": report["removed"]})
     return report

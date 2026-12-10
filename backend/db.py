@@ -268,6 +268,25 @@ MIGRATIONS.append("""
     CREATE INDEX onboarding_org_i ON onboarding(org_id);
     """)
 
+# onboarding analytics, tours and welcome email (round 20): first-party funnel events (the first time each user reached
+# each step: one row per (user, event), detail JSON with the board / data kind / sample; swept after
+# SAI_PLATFORM_ONBOARDING_EVENTS_DAYS), per-user in-app tour state (seen / completed / dismissed), the mail outbox
+# (sent by the maintenance loop with retries; `dedupe` makes a second welcome for the same user insert nothing) and
+# per-user mail preferences (opt-out)
+MIGRATIONS.append("""
+    CREATE TABLE onboarding_events (user_id TEXT, org_id TEXT, event TEXT, detail TEXT, ref TEXT, ts REAL);
+    CREATE UNIQUE INDEX onboarding_events_u ON onboarding_events(user_id, event);
+    CREATE INDEX onboarding_events_org_i ON onboarding_events(org_id, ts);
+    CREATE INDEX onboarding_events_ts_i ON onboarding_events(ts);
+    CREATE TABLE ui_tours (user_id TEXT, tour TEXT, status TEXT, updated REAL, PRIMARY KEY (user_id, tour));
+    CREATE TABLE mail_outbox (id TEXT PRIMARY KEY, dedupe TEXT, user_id TEXT, org_id TEXT, kind TEXT, subject TEXT,
+                              body_text TEXT, body_html TEXT, status TEXT, attempts INTEGER DEFAULT 0, next_try REAL,
+                              last_error TEXT, created REAL, sent REAL);
+    CREATE UNIQUE INDEX mail_outbox_dedupe_u ON mail_outbox(dedupe);
+    CREATE INDEX mail_outbox_due_i ON mail_outbox(status, next_try);
+    CREATE TABLE user_prefs (user_id TEXT PRIMARY KEY, mail_opt_out INTEGER DEFAULT 0, updated REAL);
+    """)
+
 
 def postgres() -> bool:
     return bool(config.DB_URL)

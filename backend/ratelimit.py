@@ -21,7 +21,8 @@ user, or the SCIM / VPC-worker credential, per rule below.
   vpc_profile       120 per minute       VPC worker     POST /api/vpc/profile (runs the SAI compiler)
   fetch             30 per minute        user           URL imports, connector test/browse/import, SSO test
   upload            60 per minute        user           dataset / recording / model uploads
-  export            10 per minute        user           audit-log export
+  export            10 per minute        user           audit-log and onboarding-analytics exports
+  client_event      60 per minute        user           browser-reported onboarding events, tour state
 
 Configuration: SAI_PLATFORM_RATE_LIMITS=0 switches every limit off (tests, or a deployment that limits at its
 gateway); "login=40/60,scim=1200/60" overrides rules (count/window in seconds). The count and the insert are two
@@ -44,6 +45,7 @@ RULES: dict[str, tuple[int, float]] = {
     "login": (20, 60), "login_fail_ip": (50, 900), "mfa": (30, 60), "sso": (60, 60), "password": (10, 900),
     "credential": (20, 3600), "user_create": (100, 3600), "scim": (600, 60), "agent_register": (30, 60),
     "vpc_profile": (120, 60), "fetch": (30, 60), "upload": (60, 60), "export": (10, 60),
+    "client_event": (60, 60),
 }
 MAX_WINDOW = 3600
 _SWEEP_EVERY = 200
