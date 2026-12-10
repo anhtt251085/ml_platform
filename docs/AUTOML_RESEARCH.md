@@ -633,6 +633,63 @@ loss is invisible (one window is 1.4 to 25 points) and most ties threw a useful 
   needed: 59 at 5 points) trade it back. Large data is unaffected: with 299 or more held-out windows the rule is
   round 18's.
 
+### Round 20: projects use the same QAT rule
+
+Project training (`backend/pipeline.py`, `training.qat`) had its own fixed rule: fine-tune a size when its PTQ
+INT8 lost more than 0.01 on the validation split, keep the fine-tune when strictly better there. The validation
+split is the trainer's early-stopping hold-out, i.e. exactly the decision data round 19 sized the rule for, and on
+project-sized data it is small (median 60 windows in the benchmark below), so the old rule almost never acted.
+
+- **Same rule, imported, not copied.** `backend/qat_rule.py` calls the engine's `qat_trigger`, `qat_min_windows`,
+  `qat_keep` and `class_nll` (`sai_automl.trial`, loaded the way `automl_bridge.engine()` loads the engine) on the
+  validation split; the test split the job reports is never used. `auto` fine-tunes when PTQ loses more than
+  `training.qat_min_drop` (new setting, default 0.01) there or when the split has fewer than
+  `qat_min_windows(qat_min_drop)` windows (299 for 0.01); the fine-tune is kept when its INT8 is better there, or
+  equal with a lower true-class cross-entropy (classification; ties keep PTQ for regression / anomaly). `always`
+  fine-tunes every size and now uses the same keep rule (before: strictly better only); `off` never fine-tunes.
+  `qat_epochs` and cancellation behave as before. Classification decides on the exact fraction of windows right
+  (the reported accuracy is rounded to 4 decimals); anomaly keeps the pipeline's drop scale (a tenth of the
+  relative change of the reconstruction error / AUC).
+- **Recorded and shown.** Every size's result carries `qat`: mode, threshold, `hold_out_windows`, `min_windows`,
+  float / PTQ / QAT scores on the hold-out, the drop, the trigger reason, whether it ran and was kept, the keep
+  reason, both cross-entropies on a tie, epochs and seconds. The job log has one line per size; the job page shows
+  it under the "Model sizes" table (and "fine-tune kept / not kept" in the Quant column).
+- **Evidence.** `tools/project_qat_benchmark.py`: project-default training (the template architecture per size,
+  the platform's 70 / 15 / 15 split, default preprocessing and trainer settings, the pipeline's PTQ export and
+  QAT fine-tune) on the built-in templates' synthetic data (9 templates, 80-120 per class), 16 UCR / UEA sets
+  (official TRAIN + TEST pooled, then split like a project, `har-imu` architecture) and larger projects (three
+  templates at 500 per class, 300-450 validation windows, plus UWaveGestureLibrary, 64); sizes tiny / small / base, seeds 0-4; 435 runs. QAT is always
+  measured and both rules are applied offline to the same fits; everything is scored on the TEST split.
+
+  | Part (runs) | Float | PTQ | Old rule | **New rule** | QAT always kept |
+  |---|---|---|---|---|---|
+  | classification, demo templates (105) | 0.9844 | 0.9841 | 0.9841 | **0.9855** | 0.9853 |
+  | classification, UCR / UEA (240) | 0.9423 | 0.9375 | 0.9402 | **0.9415** | 0.9412 |
+  | classification, larger projects (60) | 0.9481 | 0.9461 | 0.9461 | **0.9487** | 0.9503 |
+  | classification, hold-out < 299 windows (360) | 0.9522 | 0.9486 | 0.9504 | **0.9521** | 0.9521 |
+  | classification, hold-out >= 299 windows (45) | 0.9688 | 0.9689 | 0.9689 | **0.9689** | 0.9696 |
+  | classification, all (405) | 0.9541 | 0.9509 | 0.9525 | **0.9540** | 0.9540 |
+  | regression, battery-soh R² (15) | 0.9912 | 0.9897 | 0.9907 | **0.9943** | 0.9943 |
+  | anomaly, vibration-anomaly AUC (15) | 0.9245 | 0.9709 | 0.9709 | **0.9734** | 0.9734 |
+
+  | Rule (435 runs) | Fine-tuned | Kept | Kept but worse than PTQ on TEST | Kept and better | QAT s per run |
+  |---|---|---|---|---|---|
+  | old | 28 | 21 | 2 | 11 | 0.14 |
+  | **new** | 390 | 315 | 22 | 62 | 1.54 |
+
+  Findings: the new rule recovers the INT8 loss on classification (0.9540 against float 0.9541; PTQ 0.9509, old
+  rule 0.9525) and is ahead of the old rule on regression and anomaly too. Per run it beats the old rule's final
+  INT8 on TEST in 51 runs and is behind in 20. On the 28 runs where PTQ loses more than 1 point on TEST it averages
+  0.800 (old 0.783, PTQ 0.767, float 0.838). Where the hold-out has 299+ windows the rule is the old one (no
+  fine-tune in those 45 runs: PTQ lost nothing there), so larger projects are unaffected. The honest cost: of the
+  315 kept fine-tunes 22 are worse than PTQ on TEST (7 %; old 2 of 21), most of them kept on a tie (249 kept on a
+  tie: 12 worse, 23 better on TEST, the rest equal; 37 kept as strictly better: 8 worse, 17 better). Demo data is
+  easy (most runs at 1.0), so its numbers move little. Time: on project-sized data every size is now fine-tuned:
+  1.7 s of QAT against a 6.7 s float fit per size (about +25 % training time; the old rule spent 0.14 s per run on
+  average). On the 299+ window projects the rule skipped it; had they fine-tuned it would have cost about 20 s against a 47 s fit
+  (measured).
+  `training.qat: off`, or a larger `training.qat_min_drop` (59 windows suffice at 0.05), trades it back.
+
 ## 3. What this means for the product
 
 The differentiator is not "another AutoML": AutoGluon with foundation models already sets accuracy baselines

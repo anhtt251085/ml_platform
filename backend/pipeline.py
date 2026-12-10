@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
 import zipfile
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from . import archspec, config, data, db, exact_eval, features, preprocess, qexport, sai_engine, trainer
+from . import archspec, config, data, db, exact_eval, features, preprocess, qat_rule, qexport, sai_engine, trainer
 from . import boards as boards_mod
 from .firmware import _app_header, _app_qab, _c_str, _cf, _example_main, _example_main_frontend  # noqa: F401
 from .jobqueue import (  # noqa: F401 - re-exported: pipeline.<name> as before the split
@@ -30,6 +31,62 @@ def get_template(tid: str) -> dict:
     if not t:
         raise ValueError(f"unknown model type {tid}")
     return t
+
+
+def int8_outputs(v, path, xs):
+    """Dequantized outputs of the INT8 ONNX model at `path` (onnxruntime), [N, n_out]."""
+    xq = qexport.quantize_input(xs, v["q"]["input"])
+    return qexport.dequantize_output(qexport.ort_int8_outputs(path, xq).reshape(len(xs), -1), v["q"]["output"])
+
+
+def float_outputs(net, xs):
+    with torch.no_grad():
+        return net(torch.from_numpy(xs)).numpy().reshape(len(xs), -1)
+
+
+def quantize_variant(ctx, v, calib, Xn, y, idx, task, labels, y_stats, tcfg, epochs, m):
+    """PTQ INT8 export of one trained (non-sequence) size, then quantization-aware fine-tuning by training.qat.
+
+    Round 20: the AutoML engine's hold-out-aware rule (backend/qat_rule), decided on the validation split (the
+    early-stopping hold-out), never on the test split the job reports. v gets q, onnx, quant_method and qat (the
+    decision record: hold-out size, why it fine-tuned or not, both INT8 scores, cross-entropies on a tie, whether
+    the fine-tune was kept). m(out, xs, ys, v) -> the job's metric dict. Returns the ONNX path."""
+    xv, yv = Xn[idx["val"]], y[idx["val"]]
+    v["net"].fold_bn()
+    path = ctx.dir / f"model_{v['size']}.onnx"
+    v["q"] = qexport.export_qdq(v["net"], calib, path)
+    v["onnx"] = path
+    fo, po = float_outputs(v["net"], xv), int8_outputs(v, path, xv)
+    fval, ptq = m(fo, xv, yv, v)["value"], m(po, xv, yv, v)["value"]
+    v["quant_method"] = "PTQ"
+    ctx.log(f"size {v['size']}: post-training INT8 on validation {ptq} (float {fval})")
+    rec = qat_rule.trigger(tcfg["qat"], task, qat_rule.score(task, yv, fo, fval), qat_rule.score(task, yv, po, ptq),
+                           len(xv), tcfg["qat_min_drop"])
+    v["qat"] = rec
+    if rec["run"]:
+        ctx.log(f"size {v['size']}: quantization-aware fine-tuning ({rec['trigger']})")
+        act, _ = qexport.calibrate(v["net"], calib)
+        backup = {k: t.clone() for k, t in v["net"].state_dict().items()}
+        t0 = time.time()
+        v["net"], qh = trainer.qat_finetune(v["net"], act, Xn, y, idx, task,
+                                            epochs=tcfg["qat_epochs"] or max(5, epochs // 3), log=ctx.log,
+                                            cancelled=ctx.cancelled, y_stats=y_stats, cfg=tcfg,
+                                            metric=lambda d, s=f"qat:{v['size']}": ctx.metric(s, d))
+        qat_path = ctx.dir / f"model_{v['size']}_qat.onnx"
+        q_qat = qexport.export_qdq(v["net"], calib, qat_path, q=act)
+        qo = int8_outputs({**v, "q": q_qat}, qat_path, xv)
+        qat = m(qo, xv, yv, v)["value"]
+        rec.update(ran=True, epochs=len(qh), seconds=round(time.time() - t0, 3), qat_value=qat,
+                   **qat_rule.keep(task, rec["ptq"], qat_rule.score(task, yv, qo, qat), yv, po, qo, len(labels)))
+        ctx.log(f"size {v['size']}: QAT INT8 on validation {qat}")
+        if rec["kept"]:
+            qat_path.replace(path)
+            v["q"], v["quant_method"] = q_qat, "QAT"
+        else:
+            v["net"].load_state_dict(backup)
+            qat_path.unlink(missing_ok=True)
+    ctx.log(f"size {v['size']}: {qat_rule.summary(rec)}")
+    return path
 
 
 def run_train(ctx: Ctx, p: dict):
@@ -151,7 +208,6 @@ def run_train(ctx: Ctx, p: dict):
     rng = np.random.default_rng(0)
     calib = Xn[rng.choice(idx["train"], size=min(512, len(idx["train"])), replace=False)]
     xt, xv = Xn[idx["test"]], Xn[idx["val"]]
-    yv = y[idx["val"]]
 
     def _m(out, xs, ys, v):
         if task == "anomaly" and not (ys == 1).any():     # validation holds normal data only: score fidelity
@@ -159,14 +215,7 @@ def run_train(ctx: Ctx, p: dict):
         return trainer.metrics(task, ys, out, labels, y_stats, xs.reshape(len(xs), -1), v["threshold"])
 
     def int8_metric(v, path, xs, ys):
-        xq = qexport.quantize_input(xs, v["q"]["input"])
-        out = qexport.dequantize_output(qexport.ort_int8_outputs(path, xq).reshape(len(xs), -1), v["q"]["output"])
-        return _m(out, xs, ys, v)
-
-    def float_metric(net, xs, ys):
-        with torch.no_grad():
-            out = net(torch.from_numpy(xs)).numpy().reshape(len(xs), -1)
-        return _m(out, xs, ys, v)
+        return _m(int8_outputs(v, path, xs), xs, ys, v)
 
     for v in variants:
         if v["seq"]:                       # the SAI front end quantizes sequence models itself (sai-int/1)
@@ -175,37 +224,7 @@ def run_train(ctx: Ctx, p: dict):
             v["onnx"], v["quant_method"], v["int8"] = path, "SAI front end", dict(v["float"])
             ctx.log(f"size {v['size']}: float ONNX exported for the SAI front end (it quantizes with its own contract)")
             continue
-        v["net"].fold_bn()
-        path = ctx.dir / f"model_{v['size']}.onnx"
-        v["q"] = qexport.export_qdq(v["net"], calib, path)
-        v["onnx"] = path
-        fval = float_metric(v["net"], xv, yv)["value"]
-        ptq = int8_metric(v, path, xv, yv)["value"]
-        v["quant_method"] = "PTQ"
-        drop = (fval or 0) - (ptq or 0)
-        if task == "anomaly":                      # relative growth of the reconstruction error
-            drop = (ptq - fval) / max(abs(fval), 1e-9) * -0.1 if fval else 0.0
-        ctx.log(f"size {v['size']}: post-training INT8 on validation {ptq} (float {fval})")
-        if tcfg["qat"] == "always" or (tcfg["qat"] == "auto" and drop > 0.01):
-            ctx.log(f"size {v['size']}: " + ("quantization-aware fine-tuning (always on)" if tcfg["qat"] == "always"
-                                              else f"drop {drop:.3f} > 0.01, quantization-aware fine-tuning"))
-            act, _ = qexport.calibrate(v["net"], calib)
-            backup = {k: t.clone() for k, t in v["net"].state_dict().items()}
-            v["net"], _ = trainer.qat_finetune(v["net"], act, Xn, y, idx, task,
-                                               epochs=tcfg["qat_epochs"] or max(5, epochs // 3), log=ctx.log,
-                                               cancelled=ctx.cancelled, y_stats=y_stats, cfg=tcfg,
-                                               metric=lambda d, s=f"qat:{v['size']}": ctx.metric(s, d))
-            qat_path = ctx.dir / f"model_{v['size']}_qat.onnx"
-            q_qat = qexport.export_qdq(v["net"], calib, qat_path, q=act)
-            cand = {**v, "q": q_qat}
-            qat = int8_metric(cand, qat_path, xv, yv)["value"]
-            ctx.log(f"size {v['size']}: QAT INT8 on validation {qat}")
-            if (qat or 0) > (ptq or 0):
-                qat_path.replace(path)
-                v["q"], v["quant_method"] = q_qat, "QAT"
-            else:
-                v["net"].load_state_dict(backup)
-                qat_path.unlink(missing_ok=True)
+        path = quantize_variant(ctx, v, calib, Xn, y, idx, task, labels, y_stats, tcfg, epochs, _m)
         if task == "anomaly":      # the shipped threshold must match the INT8 program, not the float network
             xvq = qexport.quantize_input(xv, v["q"]["input"])
             vo = qexport.dequantize_output(qexport.ort_int8_outputs(path, xvq).reshape(len(xv), -1), v["q"]["output"])
@@ -363,7 +382,7 @@ def run_train(ctx: Ctx, p: dict):
         "training": tcfg,
         "variants": [{"size": x["size"], "summary": {k: x["summary"][k] for k in ("macs", "params", "spatial_axes")},
                       "layers": x["summary"]["layers"], "spec": x["spec"], "float": x["float"], "int8": x["int8"],
-                      "quant_method": x.get("quant_method"),
+                      "quant_method": x.get("quant_method"), "qat": x.get("qat"),
                       "history": x["history"], "plans": x["plans"]} for x in variants],
         "selected": {**chosen, "note": note},
         "exact": exact, "verify": {"passed": passed, "total": len(checks), "checks": checks},
@@ -484,7 +503,7 @@ def _finish_sequence(ctx, p, tpl, meta, v, variants, chosen, note, goal, targets
         "goal": goal, "targets": targets, "budgets": p.get("budgets"), "metric_target": acc_target, "training": tcfg,
         "variants": [{"size": x["size"], "summary": {k: x["summary"][k] for k in ("macs", "params", "spatial_axes")},
                       "layers": x["summary"]["layers"], "spec": x["spec"], "float": x["float"], "int8": x["int8"],
-                      "quant_method": x.get("quant_method"), "backend": x["backend"],
+                      "quant_method": x.get("quant_method"), "qat": x.get("qat"), "backend": x["backend"],
                       "history": x["history"], "plans": x["plans"]} for x in variants],
         "selected": {**chosen, "note": note},
         "exact": exact, "verify": {"passed": passed, "total": len(checks), "checks": checks},

@@ -110,6 +110,7 @@ upload): see [docs/CI_SAI_RUNNER.md](docs/CI_SAI_RUNNER.md).
 | `backend/qexport.py` | Calibration and QDQ ONNX export in the exact form SAI's ONNX front end imports |
 | `backend/exact_eval.py` + `runner_c/` | Host build + C batch runner: accuracy of the deployed program, bit-exact |
 | `backend/trainer.py` | Training (classification / regression / anomaly autoencoder), metrics, QAT fine-tune |
+| `backend/qat_rule.py` | When a project size gets the QAT fine-tune and whether it is kept: the AutoML engine's hold-out-aware rule (`sai_automl.trial`), decided on the validation split, recorded per size in the job result |
 | `backend/catalog.py`, `synth.py` | 11 built-in model types and their synthetic demo data generators |
 | `backend/data.py` | CSV (windowed per segment) / NPZ / HTTPS ingestion |
 | `backend/boards.py` | Board registry, HIL queue, calibration fit, simulated lab agent |

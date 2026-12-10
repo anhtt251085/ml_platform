@@ -884,6 +884,7 @@ route(/^\/new(?:\?(.*))?$/, async (el, query) => {
       <label class="f">Random seed${num("t_seed", t.seed, "0", 1)}</label>
       <label class="f">Quantization-aware training${sel("t_qat", ["auto", "always", "off"], t.qat)}</label>
       <label class="f">QAT epochs${num("t_qe", t.qat_epochs, "auto", 1)}</label>
+      <label class="f" title="auto fine-tunes when INT8 loses more than this on the validation split, or when that split is too small to see such a loss (299 windows for 0.01)">QAT min. INT8 loss (auto)${num("t_qmd", t.qat_min_drop, "0.01")}</label>
       <label class="check small" style="align-self:end"><input type="checkbox" id="t_ext" ${t.extend_small_data === false ? "" : "checked"}>Extend epochs for small datasets (to 1,500 steps)</label></div>`;
   }
   function readTrainingForm() {
@@ -893,7 +894,7 @@ route(/^\/new(?:\?(.*))?$/, async (el, query) => {
     if (v("t_sch")) t.schedule = v("t_sch");
     if (v("t_qat") && v("t_qat") !== "auto") t.qat = v("t_qat");
     n("lr", "t_lr"); n("batch_size", "t_bs"); n("weight_decay", "t_wd"); n("patience", "t_pat"); n("grad_clip", "t_clip");
-    n("label_smoothing", "t_ls"); n("seed", "t_seed"); n("qat_epochs", "t_qe");
+    n("label_smoothing", "t_ls"); n("seed", "t_seed"); n("qat_epochs", "t_qe"); n("qat_min_drop", "t_qmd");
     if ($("#t_ext") && !$("#t_ext").checked) t.extend_small_data = false;
     return t;
   }
@@ -1274,8 +1275,8 @@ route(/^\/job\/([\w]+)$/, async (el, jid) => {
         <p class="small muted" style="margin-top:8px">SAI verify: <b>${r.verify.passed}/${r.verify.total}</b> checks passed (manifest, hashes, memory certificate replay, SBOM, reproducible library…)${r.certificate_check ? ` · certificate re-derived by <code>sai certify --check</code>: <b>${r.certificate_check.passed}/${r.certificate_check.total}</b>` : ""}</p>
         <div class="row" style="margin-top:10px"><span id="pkgbtn" class="row" style="gap:8px"></span>${r.downloads.filter((d) => !GATED.includes(d)).map((d) => `<a class="btn sm" href="/api/jobs/${jid}/download/${d}">${esc(d)}</a>`).join("")}</div><div id="pkgnote" class="small" style="margin-top:6px"></div></div></div>
     <div class="card" style="margin-top:16px"><h2>Model sizes</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Size</th><th class="n">Params</th><th class="n">MACs</th><th class="n">Float</th><th class="n">INT8</th><th>Quant</th><th class="n">Plans that fit</th><th>Best plan for goal</th></tr></thead><tbody>
-      ${r.variants.map((x) => { const rec = x.plans.recommended; return `<tr class="${x.size === sel.size ? "rec" : ""}"><td><b>${x.size}</b></td><td class="n">${fmt(x.summary.params)}</td><td class="n">${fmt(x.summary.macs)}</td><td class="n">${mt(x.float)}</td><td class="n">${mt(x.int8)}</td><td>${esc(x.quant_method || "PTQ")}</td><td class="n">${x.plans.feasible}/${x.plans.candidates.length}</td><td class="small">${rec ? `${esc(rec.target)} · ${bytes(rec.ram)} RAM · ${ms(rec.latency.ms)}` : `<span class="muted">${esc(x.plans.advice || "none")}</span>`}</td></tr>`; }).join("")}
-    </tbody></table></div></div>
+      ${r.variants.map((x) => { const rec = x.plans.recommended; return `<tr class="${x.size === sel.size ? "rec" : ""}"><td><b>${x.size}</b></td><td class="n">${fmt(x.summary.params)}</td><td class="n">${fmt(x.summary.macs)}</td><td class="n">${mt(x.float)}</td><td class="n">${mt(x.int8)}</td><td>${esc(x.quant_method || "PTQ")}${x.qat ? `<div class="small muted" title="${esc(x.qat.reason || "")}">${esc(qatShort(x.qat))}</div>` : ""}</td><td class="n">${x.plans.feasible}/${x.plans.candidates.length}</td><td class="small">${rec ? `${esc(rec.target)} · ${bytes(rec.ram)} RAM · ${ms(rec.latency.ms)}` : `<span class="muted">${esc(x.plans.advice || "none")}</span>`}</td></tr>`; }).join("")}
+    </tbody></table></div>${qatNote(r.variants)}</div>
     <div class="grid g2" style="margin-top:16px">
       <div class="card"><h2>Plan space: RAM vs latency</h2>${planScatter(r.variants, sel)}<div class="legend"><span><i style="background:var(--c1)"></i>cortex-m7</span><span><i style="background:var(--c2)"></i>md6605</span><span>hollow = does not fit</span><span>ring = selected</span></div></div>
       <div class="card">${task === "classification" ? `<h2>Confusion matrix (bit-exact program)</h2>${confusion(r.exact.confusion, r.dataset.labels)}` : `<h2>Training curve (${esc(sel.size)})</h2>`}
@@ -1488,6 +1489,25 @@ function provCard(r, jid) {
     <div class="tbl-wrap" style="margin-top:8px"><table class="t"><tbody>${rows.map(([k, v]) => `<tr><td class="muted" style="width:170px">${k}</td><td class="mono small" style="word-break:break-all">${esc(v ?? "–")}</td></tr>`).join("")}</tbody></table></div></div>`;
 }
 
+/* round 20: the QAT decision of one project size (backend/qat_rule: the AutoML engine's hold-out-aware rule) */
+function qatShort(q) {
+  if (!q || q.mode === "off") return q ? "QAT off" : "";
+  return !q.ran ? "not fine-tuned" : q.kept ? "fine-tune kept" : "fine-tune not kept";
+}
+function qatDetail(size, q) {
+  if (!q) return "";
+  if (q.mode === "off") return `<b>${esc(size)}</b>: QAT off`;
+  const small = q.hold_out_windows < q.min_windows;
+  let s = `<b>${esc(size)}</b>: validation hold-out ${fmt(q.hold_out_windows)} windows${small ? ` (fewer than the ${fmt(q.min_windows)} needed to see a ${fmt(100 * q.threshold, 1)}-point loss)` : ""}, INT8 PTQ ${fmt(q.ptq, 4)} vs float ${fmt(q.float, 4)}`;
+  if (!q.ran) return s + ` · not fine-tuned: ${esc(q.reason)}`;
+  s += ` · fine-tuned (${esc(q.trigger)}; ${fmt(q.epochs)} epochs, ${fmt(q.seconds, 1)} s) · INT8 on the hold-out PTQ ${fmt(q.ptq, 4)} → QAT ${fmt(q.qat, 4)}`;
+  if (q.nll_qat != null) s += `, cross-entropy PTQ ${fmt(q.nll_ptq, 4)} → QAT ${fmt(q.nll_qat, 4)}`;
+  return s + ` · ${q.kept ? `<span class="badge b-ok">kept</span>` : `<span class="badge">PTQ kept</span>`} <span class="muted">${esc(q.reason)}</span>`;
+}
+function qatNote(variants) {
+  const vs = variants.filter((x) => x.qat);
+  return vs.length ? `<div class="small" style="margin-top:10px"><span class="muted">Quantization-aware fine-tuning (training.qat <b>${esc(vs[0].qat.mode)}</b>; decided on the validation split, never on the test split):</span>${vs.map((x) => `<div style="margin-top:4px">${qatDetail(x.size, x.qat)}</div>`).join("")}</div>` : "";
+}
 function planTable(c) {
   return `<div class="tbl-wrap"><table class="t"><thead><tr><th></th><th>Board</th><th>SAI objective</th><th>Plan</th><th class="n">Workspace</th><th class="n">Stack</th><th class="n">RAM</th><th class="n">Flash</th><th class="n">Latency</th><th>Fits?</th></tr></thead><tbody>
   ${c.map((x) => `<tr class="${x.recommended ? "rec" : ""} ${x.fits ? "" : "nofit"}"><td>${x.recommended ? "★" : ""}</td><td class="nw"><span style="color:${TARGET_COLOR[x.target]}">●</span> ${esc(x.target)}</td><td>${x.chosen_by.map((o) => o === "explored" ? `<span class="badge b-info" title="${esc(x.plan_name || "")}: an explored plan SAI built on request (sai compile --plan)">explored</span>` : `<span class="badge">${esc(o)}</span>`).join(" ")}</td><td class="mono small">${esc(x.schedule)}</td>
