@@ -310,12 +310,160 @@ function statusBadge(s, p) {
 /* ------------------------------------------------------------------------------------------------ help & empty states */
 const DOCS = "/docs/getting-started";
 const docLink = (sec, label = "Read the guide") => `<a href="${DOCS}#${esc(sec)}" target="_blank" rel="noopener">${esc(label)}<span class="sr-only"> (opens in a new tab)</span></a>`;
-const helpLink = (sec) => `<span class="help-link">${docLink(sec, "Help")}</span>`;
 /* An empty page: what it is for, a primary action and the guide's section. `text` and `actions` are trusted markup. */
 function emptyState({ icon = "◆", title, text, actions = [], doc }) {
   return `<section class="empty-state" aria-label="${esc(title)}"><div class="es-ic" aria-hidden="true">${esc(icon)}</div><h2>${esc(title)}</h2><p>${text}</p>
     ${actions.length ? `<div class="row es-actions">${actions.join("")}</div>` : ""}${doc ? `<p class="small">${docLink(doc, "How this works")}</p>` : ""}</section>`;
 }
+
+const helpLink = (sec, tour) => `<span class="help-link">${docLink(sec, "Help")}${tour ? ` · <a href="#" data-tour="${esc(tour)}">Take the tour</a>` : ""}</span>`;
+
+/* ------------------------------------------------------------------------------------------------ in-app tours (round 20)
+   A tour is a few steps that point at real elements of a page. It never blocks the page: the highlight ring does not
+   take clicks, a step whose element is missing or hidden is skipped, and a tour with nothing to show does not open.
+   Keyboard: focus moves to the tour card; Esc closes it; ← / → (inside the card) go back / next; Tab reaches the
+   buttons; focus returns where it was when the tour ends. Seen / completed / dismissed is stored per user on the
+   server (PUT /api/tours); "Take the tour" next to a page's Help link replays it. */
+const TOURS = {
+  automl: { title: "AutoML", page: "#/automl", perm: "research", steps: [
+    { sel: "#ad", title: "Pick a dataset", text: "A study searches models for one dataset of your organisation. Datasets come from the Data page, a sample or the Getting started guide." },
+    { sel: "#acands", title: "Choose the model families", text: "Each family is a kind of model the search may try. Keep “Only families SAI can deploy” ticked to get models that run on your microcontroller." },
+    { sel: "#acr", up: ".grid", title: "Set the board's limits", text: "Maximum RAM, flash and latency are checked with SAI before a configuration trains, so the search never wastes time on models that cannot fit." },
+    { sel: "#apvb", title: "Preview before you spend time", text: "Preview shows what the study will try first, whether it fits your boards and a rough accuracy range, without starting anything." },
+    { sel: "#ago", title: "Start the study", text: "The study runs as a job. Follow it live; the test set stays sealed until you freeze a selection." },
+    { sel: "#astudies", title: "Your studies", text: "Open a study for its leaderboard and Pareto front (accuracy against RAM, flash and latency), then freeze a selection to turn it into a project." },
+  ] },
+  boards: { title: "Board Farm", page: "#/boards", steps: [
+    { sel: "#farm-boards", title: "The boards", text: "Physical boards on lab agents and emulated boards (QEMU). Emulated boards run the real firmware and check outputs bit-exactly, but do not measure latency." },
+    { sel: "#farm-cal", title: "Latency calibration", text: "Measured cycles per MAC on each target. Calibrated latency estimates come from physical boards only." },
+    { sel: "#farm-agent", title: "Connect your own lab", text: "Create a lab-agent token under Admin, then run the installer on a Linux PC with your boards attached." },
+    { sel: "#regrun", title: "Nightly regression", text: "Builds and runs the reference models on every board to catch regressions in the compiler or the boards." },
+    { sel: "#farm-runs", title: "Run your model on a board", text: "Start a run from a finished project's page with Flash & measure. Every run appears here with its result, outputs check and stack use." },
+  ] },
+  studio: { title: "Model Studio", page: "#/studio", perm: "research", steps: [
+    { sel: "#load", title: "Start from something", text: "Load one of your model types or copy a built-in one as a starting point, or start blank with New." },
+    { sel: "#meta", title: "Describe the model type", text: "Name, task, labels and the input contract (channels, window, sample rate) customers' data must match." },
+    { sel: "#arch", title: "Stack the layers", text: "Each size (tiny to large) is a list of layers; every layer maps to a SAI operator, so what you design can be compiled." },
+    { sel: "#runfit", title: "Fit check", text: "Builds the selected size and asks SAI for every plan on every board in seconds: RAM, flash and latency before any training." },
+    { sel: "#pub", title: "Publish to the pool", text: "Save a draft while you work; publish to make the model type available to every project." },
+  ] },
+};
+let TOUR_STATE = null, TOUR = null, PENDING_TOUR = null;
+async function tourStates() {
+  if (!TOUR_STATE) TOUR_STATE = (await api("/api/tours", { anyPage: true })).tours;
+  return TOUR_STATE;
+}
+async function saveTour(id, status) {
+  try { TOUR_STATE = (await api("/api/tours", { method: "PUT", json: { tour: id, status }, anyPage: true })).tours; }
+  catch (e) { if (!(e instanceof Stale)) console.warn("tour state not saved:", e.message); }
+}
+/* After a page with a tour renders: start it on the user's first visit, or when "Take the tour" asked for it. */
+function autoTour(id) {
+  const gen = GEN;
+  setTimeout(async () => {
+    if (gen !== GEN || TOUR) return;
+    const asked = PENDING_TOUR === id;
+    PENDING_TOUR = null;
+    try { if (!asked && (await tourStates())[id].status !== "new") return; } catch { return; }
+    if (gen === GEN && !TOUR) startTour(id);
+  }, 500);
+}
+const tourTarget = (s) => { let e = $(s.sel); if (e && s.up) e = e.closest(s.up) || e; return e && e.getClientRects().length ? e : null; };
+function startTour(id) {
+  const t = TOURS[id];
+  if (!t || (t.perm && !ME.perms[t.perm])) return false;
+  if (!t.steps.some(tourTarget)) return false;                 // nothing of it on this page: never an empty tour
+  endTour(null);
+  const ring = document.createElement("div");
+  ring.className = "tour-ring"; ring.setAttribute("aria-hidden", "true");
+  const pop = document.createElement("div");
+  pop.className = "tour-pop"; pop.setAttribute("role", "dialog"); pop.setAttribute("aria-modal", "false");
+  pop.setAttribute("aria-labelledby", "tour-t"); pop.setAttribute("aria-describedby", "tour-d"); pop.tabIndex = -1;
+  document.body.append(ring, pop);
+  TOUR = { id, i: -1, ring, pop, back: document.activeElement, raf: 0 };
+  const onKey = (e) => {
+    if (!TOUR) return;
+    if (e.key === "Escape") { e.preventDefault(); endTour("dismissed"); return; }
+    if (!pop.contains(document.activeElement)) return;     // arrows elsewhere stay with the page
+    if (e.key === "ArrowRight") { e.preventDefault(); tourGo(1); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); tourGo(-1); }
+  };
+  const onMove = () => { if (TOUR && !TOUR.raf) TOUR.raf = requestAnimationFrame(() => { if (TOUR) { TOUR.raf = 0; placeTour(); } }); };
+  document.addEventListener("keydown", onKey);
+  window.addEventListener("resize", onMove);
+  window.addEventListener("scroll", onMove, true);
+  const mo = new MutationObserver(onMove);                 // pages that redraw (Board Farm polls) move the target
+  mo.observe($("#main"), { childList: true, subtree: true });
+  TOUR.off = () => { document.removeEventListener("keydown", onKey); window.removeEventListener("resize", onMove); window.removeEventListener("scroll", onMove, true); mo.disconnect(); };
+  pop.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-tg]"); if (!b) return;
+    const k = b.dataset.tg;
+    if (k === "close") endTour("dismissed"); else if (k === "done") endTour("completed"); else tourGo(k === "next" ? 1 : -1);
+  });
+  onLeave(() => endTour(null));                            // a new page closes it without changing its state
+  saveTour(id, "seen");
+  tourGo(1);
+  return true;
+}
+function tourGo(dir) {
+  const t = TOURS[TOUR.id];
+  let i = TOUR.i + dir;
+  while (i >= 0 && i < t.steps.length && !tourTarget(t.steps[i])) i += dir;   // skip steps not on the page
+  if (i < 0 || i >= t.steps.length) { if (dir > 0) endTour("completed"); return; }
+  TOUR.i = i;
+  const shown = t.steps.map((s, j) => (j === i || tourTarget(s)) ? j : -1).filter((j) => j >= 0);
+  const n = shown.indexOf(i) + 1, last = !t.steps.slice(i + 1).some(tourTarget), first = !t.steps.slice(0, i).some(tourTarget);
+  const s = t.steps[i];
+  TOUR.pop.innerHTML = `<div class="row tour-h"><span class="small muted">${esc(t.title)} tour · ${n} of ${shown.length}</span><span class="spacer"></span><button class="btn ghost sm" data-tg="close" aria-label="Close the tour">✕</button></div>
+    <h2 id="tour-t">${esc(s.title)}</h2><p id="tour-d" class="small">${esc(s.text)}</p>
+    <div class="row"><span class="small muted tour-keys">Esc closes · ← → move</span><span class="spacer"></span>${first ? "" : `<button class="btn sm" data-tg="back">Back</button>`}<button class="btn primary sm" data-tg="${last ? "done" : "next"}">${last ? "Done" : "Next"}</button></div>`;
+  const el = tourTarget(s);
+  if (el) el.scrollIntoView({ block: "center", inline: "nearest" });
+  placeTour();
+  if (el && TOUR.pop.classList.contains("docked")) {      // phone: the target sits above the docked card
+    const r = el.getBoundingClientRect(), room = window.innerHeight - TOUR.pop.offsetHeight - 24;
+    const dy = r.height > room ? r.top - 12 : r.top - Math.max(12, (room - r.height) / 2);
+    if (Math.abs(dy) > 2) { window.scrollBy(0, dy); placeTour(); }
+  }
+  TOUR.pop.focus({ preventScroll: true });
+}
+function placeTour() {
+  const t = TOURS[TOUR.id], el = tourTarget(t.steps[TOUR.i]), { ring, pop } = TOUR;
+  const vw = document.documentElement.clientWidth, vh = window.innerHeight, phone = vw < 640;
+  if (!el) { ring.hidden = true; pop.className = "tour-pop docked"; pop.removeAttribute("style"); return; }
+  const r = el.getBoundingClientRect(), pad = 6;
+  ring.hidden = false;
+  const x = Math.max(2, r.left - pad), y = Math.max(2, r.top - pad);
+  ring.style.cssText = `left:${x}px;top:${y}px;width:${Math.min(vw - 4, r.right + pad) - x}px;height:${Math.max(8, Math.min(vh - 4, r.bottom + pad) - y)}px`;
+  if (phone) { pop.className = "tour-pop docked"; pop.removeAttribute("style"); return; }
+  pop.className = "tour-pop";
+  const w = Math.min(360, vw - 24), h = pop.offsetHeight || 180;
+  const below = r.bottom + pad + 10, above = r.top - pad - 10 - h;
+  const top = below + h <= vh - 8 ? below : above >= 8 ? above : Math.max(8, vh - h - 8);
+  const left = Math.min(Math.max(12, r.left), vw - w - 12);
+  pop.style.cssText = `left:${left}px;top:${top}px;width:${w}px`;
+}
+function endTour(status) {
+  if (!TOUR) return;
+  const { id, ring, pop, back, off, raf } = TOUR;
+  TOUR = null;
+  off(); if (raf) cancelAnimationFrame(raf);
+  ring.remove(); pop.remove();
+  if (status) saveTour(id, status);
+  if (status === "completed") toast(`That's the ${TOURS[id].title} tour. Replay it from “Take the tour” next to Help.`);
+  if (back && back.isConnected && back !== document.body) back.focus({ preventScroll: true });
+  else { const h = $("#main h1"); if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); } }
+}
+/* "Take the tour" (next to a page's Help link, on Getting started): replay it now, or open its page first. */
+document.addEventListener("click", (e) => {
+  const a = e.target.closest && e.target.closest("[data-tour]");
+  if (!a || !TOURS[a.dataset.tour]) return;
+  e.preventDefault();
+  const id = a.dataset.tour, t = TOURS[id];
+  if (location.hash === t.page) { if (!startTour(id)) toast("Nothing to show on this page yet."); return; }
+  PENDING_TOUR = id;
+  location.hash = t.page;
+});
 
 /* ------------------------------------------------------------------------------------------------ sample projects */
 const kbText = (kb) => kb == null ? "–" : kb >= 1024 ? `${fmt(kb / 1024, 1)} MB` : `${fmt(kb, 1)} KB`;
@@ -364,7 +512,8 @@ route(/^\/start$/, async (el) => {
   const draw = () => {
     clearTimeout(timer);
     const s = st(), i = ob.steps.indexOf(s.step);
-    el.innerHTML = `<div class="page-h"><div><h1>Getting started</h1><p class="muted">Four steps from an empty account to a model on your microcontroller. Your progress is saved: come back any time. ${helpLink("first-run-guide")}</p></div>
+    el.innerHTML = `<div class="page-h"><div><h1>Getting started</h1><p class="muted">Four steps from an empty account to a model on your microcontroller. Your progress is saved: come back any time. ${helpLink("first-run-guide")}</p>
+      <p class="small muted" style="margin:4px 0 0">Short tours: ${Object.entries(TOURS).filter(([, t]) => !t.perm || ME.perms[t.perm]).map(([k, t]) => `<a href="#" data-tour="${k}">${esc(t.title)}</a>`).join(" · ")}</p></div>
       <div class="row"><button class="btn ghost" id="obreset">Start over</button><button class="btn" id="obdismiss">Dismiss guide</button></div></div>
       <ol class="steps onb" aria-label="Progress">${ob.steps.map((k, j) => `<li class="step ${j === i ? "on" : j < i ? "done" : ""}" ${j === i ? 'aria-current="step"' : ""}><b aria-hidden="true">${j < i ? "✓" : j + 1}</b><span><span class="sr-only">Step ${j + 1} of ${ob.steps.length}${j < i ? ", done" : ""}: </span>${OB_TITLES[k]}</span></li>`).join("")}</ol>
       <div id="obbody"></div>`;
@@ -513,6 +662,7 @@ route(/^\/start$/, async (el) => {
       <p class="small"><a href="#/job/${esc(jid)}">Open the full project report</a></p></div>
     <h2 style="margin:20px 0 10px">Next steps</h2><div class="grid g4 nexts">${next.join("")}</div>
     <div class="row" style="margin-top:16px"><button class="btn" id="obback">← Back</button><span class="spacer"></span><button class="btn primary" id="obdone">Finish</button></div>`;
+    if (["succeeded", "failed"].includes(r.status)) api("/api/onboarding/events", { json: { event: "results_viewed" } }).catch(() => {});
     $("#obback").onclick = () => go("train");
     $("#obdone").onclick = () => busy($("#obdone"), "Saving…", async () => { await save({ completed: true }); toast("You're set up. The guide stays under Getting started."); location.hash = "#/projects"; });
   }
@@ -1551,7 +1701,7 @@ route(/^\/studio$/, async (el) => {
   onLeave(() => clearTimeout(vtimer));           // the debounced check must not read the next page's fields
   const OPS = Object.keys(sys.ops);
   const PARAMS = LAYER_PARAMS, DEF = LAYER_DEF;
-  el.innerHTML = `<div class="page-h"><div><h1>Model Studio</h1><p class="muted">Design a model type for the pool. Every layer maps to a SAI operator; a fit check compiles it for every board in seconds, before any training. ${helpLink("model-studio")}</p></div>
+  el.innerHTML = `<div class="page-h"><div><h1>Model Studio</h1><p class="muted">Design a model type for the pool. Every layer maps to a SAI operator; a fit check compiles it for every board in seconds, before any training. ${helpLink("model-studio", "studio")}</p></div>
     <div class="row"><select id="load"><option value="">Load…</option><optgroup label="Research templates">${research.map((t) => `<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.status)})</option>`).join("")}</optgroup><optgroup label="Copy a built-in">${builtins.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}</optgroup></select><button class="btn" id="newb">New</button></div></div>
     ${research.length ? "" : `<div class="callout info row" style="margin-bottom:16px"><span><b>No model types of your own yet.</b> Describe the input and labels on the left, stack layers per size, and run a fit check to see every board's RAM, flash and latency before any training. Start blank, or copy a built-in from <i>Load…</i>. ${docLink("model-studio", "How this works")}</span><span class="spacer"></span><button class="btn sm" id="stcopy">Copy a built-in</button></div>`}
     <div class="grid studio-grid"><div class="card" id="meta"></div><div class="stack"><div class="card" id="arch"></div><div class="card" id="fit"><h2>SAI fit check</h2><p class="small muted">Builds the selected size with random weights, exports INT8 and asks SAI for every plan on every board. Resource numbers do not depend on trained weights.</p><button class="btn primary" id="runfit">Run fit check</button><div id="fitres"></div></div></div></div>`;
@@ -1659,6 +1809,7 @@ route(/^\/studio$/, async (el) => {
     m.variants = { tiny: [], small: [], base: [], ...m.variants }; size = "tiny"; drawMeta(); drawArch(); e.target.value = "";
   };
   drawMeta(); drawArch();
+  autoTour("studio");
 });
 
 /* ------------------------------------------------------------------------------------------------ explorer */
@@ -1709,16 +1860,16 @@ route(/^\/boards$/, async (el) => {
     const calBoards = b.boards.filter((x) => x.kind === "physical" || x.kind === "emulated");
     const kind = (x) => x.kind === "physical" ? "" : `<span class="badge ${x.kind === "emulated" ? "b-info" : "b-warn"}">${esc(x.kind)}</span>`;
     const dot = (x) => x.status === "quarantined" ? "off" : x.status === "busy" ? "busy" : x.online ? "on" : "off";
-    el.innerHTML = `<div class="page-h"><div><h1>Board Farm</h1><p class="muted">MCU boards on lab agents. Every run builds the HIL harness around the SAI package, checks outputs bit-exactly, and — on physical boards — measures cycles and stack. ${helpLink("board-farm")}</p></div>
+    el.innerHTML = `<div class="page-h"><div><h1>Board Farm</h1><p class="muted">MCU boards on lab agents. Every run builds the HIL harness around the SAI package, checks outputs bit-exactly, and — on physical boards — measures cycles and stack. ${helpLink("board-farm", "boards")}</p></div>
       ${ME.perms.farm_admin ? `<button class="btn" id="regrun">Run regression now</button>` : ""}</div>
     ${b.boards.length && b.boards.every((x) => x.kind !== "physical") ? `<div class="callout info" style="margin-bottom:16px">No physical boards are connected yet. The <b>emulated</b> boards run the real cross-compiled firmware on QEMU (Cortex-M7, RV32IMAFC): outputs are real and checked bit-exactly; QEMU cycles are not latency and never calibrate. Connect a lab agent (Admin → Lab agents) to add NUCLEO-H753ZI or MD6605 EVB boards.</div>` : ""}
-    <div class="grid g2"><div class="card"><h2>Boards</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Board</th><th>Target</th><th>Agent</th><th>Health</th><th>Status</th><th></th></tr></thead><tbody>
+    <div class="grid g2"><div class="card" id="farm-boards"><h2>Boards</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Board</th><th>Target</th><th>Agent</th><th>Health</th><th>Status</th><th></th></tr></thead><tbody>
       ${b.boards.map((x) => `<tr><td>${esc(x.name)} ${kind(x)}</td><td><span style="color:${TARGET_COLOR[x.target]}">●</span> ${esc(x.target)}</td><td class="mono small">${esc(x.agent_id)}${x.partner ? `<div><span class="badge b-info">hosted by ${esc(x.partner)}</span></div>` : ""}</td>
         <td class="small">${esc(x.health.probe || x.info.probe || "")}${x.fail_count ? ` · ${x.fail_count} fail(s)` : ""}</td><td><span class="dot ${dot(x)}"></span> ${esc(x.status)}</td>
         <td>${x.status === "quarantined" && ME.perms.farm_admin ? `<button class="btn sm" data-reset="${esc(x.id)}">Reset</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No boards registered</td></tr>`}
     </tbody></table></div><p class="small muted" style="margin-top:8px">A board that fails 3 runs in a row is quarantined until the lab resets it; agents power-cycle a failing board once (uhubctl) before reporting.</p></div>
-    <div class="card"><h2>Latency calibration</h2>${Object.keys(b.calibration).length ? `<table class="t"><thead><tr><th>Target : objective</th><th class="n">cycles/MAC</th><th class="n">overhead</th><th class="n">runs</th></tr></thead><tbody>${Object.entries(b.calibration).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n">${v.cycles_per_mac.toFixed(3)}</td><td class="n">${fmt(v.overhead)}</td><td class="n">${v.samples}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">No physical-board measurements yet. Until then latency comes from SAI's kernel cost model where it has one, else a MACs × cycles/MAC heuristic, and is labelled that way everywhere.</p>`}
-      <h3 style="margin-top:14px">Connect a lab agent</h3><p class="small">Create a token in Admin → Lab agents, then on the Linux lab PC (guide: <code>docs/LAB_SETUP.md</code>): the installer writes <code>boards.json</code>, registers the boards, runs the agent as a systemd service and ends with <code>doctor</code> (toolchains, probes, serial ports, clock, platform connection).</p>
+    <div class="card" id="farm-cal"><h2>Latency calibration</h2>${Object.keys(b.calibration).length ? `<table class="t"><thead><tr><th>Target : objective</th><th class="n">cycles/MAC</th><th class="n">overhead</th><th class="n">runs</th></tr></thead><tbody>${Object.entries(b.calibration).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n">${v.cycles_per_mac.toFixed(3)}</td><td class="n">${fmt(v.overhead)}</td><td class="n">${v.samples}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">No physical-board measurements yet. Until then latency comes from SAI's kernel cost model where it has one, else a MACs × cycles/MAC heuristic, and is labelled that way everywhere.</p>`}
+      <h3 style="margin-top:14px" id="farm-agent">Connect a lab agent</h3><p class="small">Create a token in Admin → Lab agents, then on the Linux lab PC (guide: <code>docs/LAB_SETUP.md</code>): the installer writes <code>boards.json</code>, registers the boards, runs the agent as a systemd service and ends with <code>doctor</code> (toolchains, probes, serial ports, clock, platform connection).</p>
       <div class="log">sudo agent/install.sh --server ${esc(location.origin)} \\
   --token $SAI_AGENT_TOKEN --target cortex-m7 --serial /dev/ttyACM0
 python agent/board_agent.py doctor --boards /etc/sai-agent/boards.json</div><p class="small muted">Then pick the new board under Calibration and press <b>Run calibration</b>.</p></div></div>
@@ -1731,7 +1882,7 @@ python agent/board_agent.py doctor --boards /etc/sai-agent/boards.json</div><p c
     <div class="card" style="margin-top:16px"><h2>Nightly regression</h2>${reg.latest.length ? `<p class="small muted">Run ${esc(reg.runs[0].run_id)} · SAI ${esc(reg.runs[0].sai_version)} · ${ago(reg.runs[0].created)}</p>
       <div class="tbl-wrap"><table class="t"><thead><tr><th>Model type (tiny)</th><th>Board</th><th class="n">RAM</th><th class="n">Flash</th><th class="n">Plans that fit</th><th>Emulated HIL</th></tr></thead><tbody>
       ${reg.latest.map((r) => `<tr><td>${esc(r.template)}</td><td>${esc(r.target)}</td><td class="n">${bytes(r.ram)}</td><td class="n">${bytes(r.flash)}</td><td class="n">${r.feasible}</td><td>${r.hil_match === null ? "–" : r.hil_match ? `<span class="badge b-ok">bit-exact</span>` : `<span class="badge b-bad">mismatch</span>`}</td></tr>`).join("")}</tbody></table></div>` : `<p class="small muted">No regression run yet. It checks every pool model type on every board against the current SAI release and alerts on RAM/flash growth, lost fits or HIL mismatches (also run by tools/full_check.sh).</p>`}</div>
-    <div class="card" style="margin-top:16px"><h2>Recent runs</h2>${b.runs.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Run</th><th>Job</th><th>Board</th><th>Status</th><th class="n">Estimated</th><th class="n">Result</th><th>Outputs</th><th class="n">Stack</th><th>When</th></tr></thead><tbody>
+    <div class="card" style="margin-top:16px" id="farm-runs"><h2>Recent runs</h2>${b.runs.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Run</th><th>Job</th><th>Board</th><th>Status</th><th class="n">Estimated</th><th class="n">Result</th><th>Outputs</th><th class="n">Stack</th><th>When</th></tr></thead><tbody>
       ${b.runs.map((x) => { const r = x.result || {}; return `<tr><td class="mono small">${esc(x.id)}</td><td><a href="#/job/${esc(x.job_id)}">${esc(x.job_id)}</a></td><td>${esc(x.board_id || "–")}</td><td>${statusBadge(x.status)}</td><td class="n">${ms(x.request.estimated_ms)}</td>
         <td class="n">${r.emulated ? `<span class="small muted">${fmt(r.cycles)} emu. cycles</span>` : r.simulated ? `${ms(r.latency_ms)} (sim)` : ms(r.latency_ms)}</td>
         <td>${r.outputs_match === undefined ? (r.error ? `<span class="badge b-bad" title="${esc(r.error)}">error</span>` : "–") : r.outputs_match ? `<span class="badge b-ok">match</span>` : `<span class="badge b-bad">mismatch</span>`}</td><td class="n">${bytes(r.stack_painted)}</td><td class="muted">${ago(x.created)}</td></tr>`; }).join("")}</tbody></table></div>` : emptyState({ icon: "🔌", title: "No board runs yet", text: "A board run flashes a finished project's compiled model onto a board in the farm, checks its outputs bit-exactly and, on physical boards, measures latency and stack. Open a finished project and press “Flash &amp; measure”.", actions: [`<a class="btn primary" href="#/projects">Open your projects</a>`], doc: "board-farm" })}</div>`;
@@ -1752,6 +1903,7 @@ python agent/board_agent.py doctor --boards /etc/sai-agent/boards.json</div><p c
     if ($("#pbadd")) $("#pbadd").onclick = () => busy($("#pbadd"), "Adding…", async () => { await api("/api/partner-boards", { json: { partner: $("#pbp").value, board: $("#pbb").value, vendor: $("#pbv").value, mcu: $("#pbm").value, target: $("#pbt").value, status: $("#pbs").value } }); draw(); });
   };
   await draw();
+  autoTour("boards");
   const t = setInterval(draw, 4000); onLeave(() => clearInterval(t));
 });
 
@@ -1832,7 +1984,7 @@ route(/^\/automl$/, async (el) => {
     api("/api/automl/site-studies").catch(() => []), api("/api/connectors").catch(() => ({ connections: [] }))]);
   const vpcConns = (conns.connections || []).filter((c) => c.config && c.config.via_worker);
   const seqCands = cap.candidates.filter((c) => c.tasks.some((t) => t.startsWith("sequence") || t.startsWith("image")));
-  el.innerHTML = `<div class="page-h"><div><h1>AutoML</h1><p class="muted">The AutoML engine (sai_automl ${esc(cap.engine)}) searches model families and hyperparameters on your data with leakage-safe grouped splits, re-evaluates a shortlist across seeds, profiles it with SAI on your boards, and keeps the test set sealed until you freeze a selection. ${helpLink("automl")}</p></div><a class="btn" href="#/automl/capabilities">Capability matrix</a></div>
+  el.innerHTML = `<div class="page-h"><div><h1>AutoML</h1><p class="muted">The AutoML engine (sai_automl ${esc(cap.engine)}) searches model families and hyperparameters on your data with leakage-safe grouped splits, re-evaluates a shortlist across seeds, profiles it with SAI on your boards, and keeps the test set sealed until you freeze a selection. ${helpLink("automl", "automl")}</p></div><a class="btn" href="#/automl/capabilities">Capability matrix</a></div>
     <div class="grid g2"><div class="card"><h2>New study</h2><div class="stack">
       <label class="f">Dataset<select id="ad">${dsets.filter((d) => (d.shape || []).length === 3).map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${fmt(d.n)} windows, ${esc((d.shape || []).join("×"))})</option>`).join("")}</select></label>
       <div class="grid g3"><label class="f">Budget<select id="ap"><option value="smoke">smoke (10 trials)</option><option value="standard">standard (50 trials)</option><option value="thorough">thorough (200 trials)</option></select></label>
@@ -1873,7 +2025,7 @@ route(/^\/automl$/, async (el) => {
       <div class="grid g3"><label class="f">Horizon (steps)<input id="fh" type="number" value="12"></label><label class="f">Season (steps, empty: none)<input id="fs" type="number" value="12"></label><label class="f">Max trials<input id="fmt" type="number" placeholder="preset"></label></div>
       <label class="small"><input type="checkbox" id="fdep" checked> Only forecasters that run on the MCU (uncheck to compare with AutoETS, Theta, ARIMA, global models, Chronos)</label>
       <button class="btn primary" id="fgo">Start forecasting study</button><div id="fo" class="small"></div></div></div>
-    <div class="card"><h2>Studies</h2>${studies.length ? `<table class="t"><tbody>${studies.map((j) => `<tr><td><a href="#/automl/${esc(j.id)}"><b>${esc(j.id)}</b></a><div class="small muted">${esc((dsets.find((d) => d.id === j.params.dataset_id) || {}).name || j.params.dataset_id)} · ${esc(j.params.preset)}</div></td><td>${statusBadge(j.status, j.progress)}</td><td class="muted">${ago(j.created)}</td></tr>`).join("")}</tbody></table>` : emptyState({ icon: "🔎", title: "No studies yet", text: dsets.some((d) => (d.shape || []).length === 3) ? "A study searches model families, sizes and training settings on one of your datasets under your board's limits. Pick a dataset under New study and press Start study (Preview shows what it will try)." : "A study needs a dataset first: upload one, record live or start from a sample, then come back here.", actions: dsets.some((d) => (d.shape || []).length === 3) ? [] : [`<a class="btn primary" href="#/data">Get data</a>`], doc: "automl" })}</div></div>
+    <div class="card" id="astudies"><h2>Studies</h2>${studies.length ? `<table class="t"><tbody>${studies.map((j) => `<tr><td><a href="#/automl/${esc(j.id)}"><b>${esc(j.id)}</b></a><div class="small muted">${esc((dsets.find((d) => d.id === j.params.dataset_id) || {}).name || j.params.dataset_id)} · ${esc(j.params.preset)}</div></td><td>${statusBadge(j.status, j.progress)}</td><td class="muted">${ago(j.created)}</td></tr>`).join("")}</tbody></table>` : emptyState({ icon: "🔎", title: "No studies yet", text: dsets.some((d) => (d.shape || []).length === 3) ? "A study searches model families, sizes and training settings on one of your datasets under your board's limits. Pick a dataset under New study and press Start study (Preview shows what it will try)." : "A study needs a dataset first: upload one, record live or start from a sample, then come back here.", actions: dsets.some((d) => (d.shape || []).length === 3) ? [] : [`<a class="btn primary" href="#/data">Get data</a>`], doc: "automl" })}</div></div>
     <div class="card" style="margin-top:16px"><h2>On your site</h2><p class="small muted">The whole study runs on your VPC worker, next to the data: rows, labels and models never reach the platform. The worker sends back metrics, configurations, SAI resources and split hashes only; SAI profiles the architectures here from their description.</p>
       ${vpcConns.length ? `<div class="grid g3"><label class="f">Connection (through a VPC worker)<select id="sc">${vpcConns.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}</select></label><label class="f">Object (CSV)<input id="sk" placeholder="plant/line7.csv"></label><label class="f">Task<select id="st"><option value="tabular_classification">tabular classification</option><option value="tabular_regression">tabular regression</option><option value="sequence_classification">sequence classification (long format)</option><option value="sequence_regression">sequence regression (long format)</option><option value="anomaly_detection">anomaly detection</option><option value="forecasting">forecasting</option></select></label></div>
         <div class="grid g3"><label class="f">Target column<input id="stg"></label><label class="f">Entity / machine column<input id="sen"></label><label class="f">Time column<input id="sti"></label></div>
@@ -1887,6 +2039,7 @@ route(/^\/automl$/, async (el) => {
     $("#acands").innerHTML = seqCands.map((c) => { const off = c.status !== "supported" || (dep && !seqDeploy(c).sai && c.id !== "dummy"); return `<label class="small" title="${esc(c.reason || c.notes || "")}" style="opacity:${off ? .45 : 1}"><input type="checkbox" data-ac="${esc(c.id)}" ${off ? "disabled" : (c.opt_in || c.foundation) ? "" : "checked"}> ${esc(c.id)}${c.opt_in ? ` <span class="badge b-info">architecture search</span>` : ""} ${c.id === "dummy" ? `<span class="badge">baseline</span>` : DEPLOY_BADGE(seqDeploy(c))}${c.status === "blocked" ? ` <span class="badge b-warn">blocked</span>` : ""}</label>`; }).join("");
   };
   $("#adep").onchange = drawC; drawC();
+  autoTour("automl");
   const catalog = await api("/api/catalog").catch(() => []);
   const drawArch = async () => {
     const ds = dsets.find((d) => d.id === $("#ad").value);
@@ -2642,7 +2795,7 @@ route(/^\/usage$/, async (el) => {
 const when = (t) => t ? new Date(t * 1000).toLocaleString() : "–";
 route(/^\/security$/, async (el) => {
   const draw = async (flash = "") => {
-    const s = await api("/api/me/security");
+    const [s, nt] = await Promise.all([api("/api/me/security"), api("/api/me/notifications")]);
     const m = s.mfa;
     el.innerHTML = `<div class="page-h"><div><h1>Security</h1><p class="muted">Two-factor sign-in and API tokens for ${esc(ME.email)}.</p></div></div>
     ${flash}
@@ -2659,7 +2812,11 @@ route(/^\/security$/, async (el) => {
       <h3 style="margin-top:12px">New token</h3>
       <div class="grid g2"><label class="f">Name<input id="tn" placeholder="e.g. nightly CI"></label><label class="f">Expires in (days)<input id="td" type="number" min="1" max="${esc(s.max_token_days)}" value="90"></label></div>
       <div class="chips" style="margin-top:6px">${Object.entries(s.scopes).filter(([k]) => k !== "audit:read" || ME.perms.org_admin).map(([k, v]) => `<label class="check small" title="${esc(v)}"><input type="checkbox" class="tsc" value="${esc(k)}" ${k === "read" ? "checked" : ""}>${esc(k)}</label>`).join("")}</div>
-      <div class="row" style="margin-top:8px"><button class="btn primary" id="tc">Create token</button></div><div id="tok"></div></div></div>`;
+      <div class="row" style="margin-top:8px"><button class="btn primary" id="tc">Create token</button></div><div id="tok"></div></div></div>
+    <div class="card" style="margin-top:16px" id="mailpref"><h2>Email</h2>
+      <label class="check"><input type="checkbox" id="mopt" ${nt.mail_opt_out ? "" : "checked"}> Send me emails from the platform (a welcome email with next steps when an account is created)</label>
+      <p class="small muted" style="margin:6px 0 0">${nt.mail_enabled ? "Emails never contain a password, a token or a sign-in link." : "Email is not set up on this server: nothing is sent either way."}</p></div>`;
+    $("#mopt").onchange = async () => { try { await api("/api/me/notifications", { method: "PUT", json: { mail_opt_out: !$("#mopt").checked } }); toast($("#mopt").checked ? "Emails on" : "Emails off"); } catch (e) { toast(e.message); } };
     $$("[data-rv]", el).forEach((b) => (b.onclick = async () => { if (!confirm("Revoke this token? Anything using it stops working.")) return; await api(`/api/me/tokens/${b.dataset.rv}/revoke`, { method: "POST" }); draw(); }));
     $("#tc").onclick = () => busy($("#tc"), "Creating…", async () => {
       try {
@@ -2680,6 +2837,53 @@ route(/^\/security$/, async (el) => {
   };
   await draw();
 });
+
+/* the Admin console's "Onboarding" tab (round 20): the first-run funnel from first-party events on this server */
+const DATA_KIND = { sample: "sample", csv: "CSV / file upload", recording: "live recording", existing: "existing dataset" };
+async function adminOnboarding(box, m) {
+  const day = (t) => new Date(t).toISOString().slice(0, 10);
+  const f = adminOnboarding.f || (adminOnboarding.f = { from: day(Date.now() - 90 * 86400e3), to: day(Date.now()), org: m.perms.platform_admin ? "*" : m.org_id });
+  const params = () => { const p = new URLSearchParams({ from: f.from, to: f.to }); if (m.perms.platform_admin) p.set("org_id", f.org); return p; };
+  const [d, orgs] = await Promise.all([api(`/api/admin/onboarding?${params()}`), m.perms.platform_admin ? api("/api/admin/orgs") : Promise.resolve([])]);
+  const rate = (v) => v == null ? "–" : `${fmt(v * 100, 1)} %`;
+  const mins = (v) => v == null ? "–" : v >= 120 ? `${fmt(v / 60, 1)} h` : `${fmt(v, 1)} min`;
+  const trained = d.steps.find((s) => s.event === "train_finished");
+  const groupTable = (rows, head, label) => rows.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>${head}</th><th class="n">Users</th><th class="n">Trained a model</th><th class="n">Finished</th><th class="n">Median time to model</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr><td>${esc(label(r.key))}</td><td class="n">${fmt(r.users)}</td><td class="n">${fmt(r.trained)} <span class="small muted">(${rate(r.trained_rate)})</span>${r.failed ? ` <span class="badge b-bad" title="training failed and never succeeded">${fmt(r.failed)} failed</span>` : ""}</td><td class="n">${fmt(r.finished)}</td><td class="n">${mins(r.median_minutes_to_model)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="small muted">No data in this range.</p>`;
+  const boardName = (k) => ({ md6605: "Sanken MD6605", "cortex-m7": "STM32H753 (Cortex-M7)" })[k] || k;
+  const dataName = (k) => k.startsWith("sample: ") ? `Sample: ${k.slice(8)}` : DATA_KIND[k] || k;
+  const ob = d.mail.outbox;
+  box.innerHTML = `<div class="card"><div class="row onb-filters">
+      <label class="f">From<input id="obf" type="date" value="${esc(f.from)}"></label><label class="f">To<input id="obt" type="date" value="${esc(f.to)}"></label>
+      ${m.perms.platform_admin ? `<label class="f">Organisation<select id="obo"><option value="*">All organisations</option>${orgs.map((o) => `<option value="${esc(o.id)}" ${o.id === f.org ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select></label>` : ""}
+      <a class="btn" id="obcsv" href="/api/admin/onboarding/export?${esc(params().toString())}">⬇ CSV</a></div>
+    <p class="small muted" style="margin:8px 0 0">Users whose guide started in this range (UTC days, both included)${m.perms.platform_admin ? "" : ` in ${esc(m.org.name)}`}. First-party events stored on this server and deleted after ${fmt(d.retention_days)} days; no third-party tracker. Steps are derived from what the platform saw (a board saved, data chosen, a job started or finished); only “results viewed” is reported by the browser. ${docLink("first-run-guide", "About the guide")}</p></div>
+  <div class="kpis" style="margin-top:16px">
+    <div class="kpi"><div class="l">Users in range</div><div class="v">${fmt(d.users)}</div></div>
+    <div class="kpi"><div class="l">First model trained</div><div class="v">${fmt(trained.users)}</div><div class="small muted">${rate(trained.conversion)} of users shown the guide</div></div>
+    <div class="kpi"><div class="l">Median time to first trained model</div><div class="v">${mins(d.median_minutes_to_model)}</div><div class="small muted">from the guide's start</div></div>
+    <div class="kpi"><div class="l">Training failed</div><div class="v">${fmt(d.failed)}</div></div>
+    <div class="kpi"><div class="l">Dismissed the guide</div><div class="v">${fmt(d.dismissed)}</div></div>
+  </div>
+  <div class="card" style="margin-top:16px"><h2>Funnel</h2><div class="tbl-wrap"><table class="t funnel"><thead><tr><th>Step</th><th class="n">Users</th><th class="n">Of the first step</th><th class="n">From the previous step</th><th class="n">Drop-off</th><th class="bar" aria-hidden="true"></th></tr></thead><tbody>
+    ${d.steps.map((s) => `<tr><td>${esc(s.label)}</td><td class="n">${fmt(s.users)}</td><td class="n">${rate(s.conversion)}</td><td class="n">${rate(s.step_conversion)}</td><td class="n">${s.drop_off == null ? "–" : s.drop_off > 0 ? `<span class="t-bad">−${fmt(s.drop_off)}</span>` : "0"}</td>
+      <td class="bar"><div class="meter acc" aria-hidden="true"><i style="width:${s.conversion == null ? 0 : Math.max(s.users ? 1.5 : 0, s.conversion * 100)}%"></i></div></td></tr>`).join("")}</tbody></table></div></div>
+  <div class="grid g2 pair" style="margin-top:16px"><div class="card"><h2>By board</h2>${groupTable(d.by_board, "Board", boardName)}</div>
+    <div class="card"><h2>By data</h2>${groupTable(d.by_data, "Data", dataName)}<p class="small muted" style="margin:8px 0 0">${Object.entries(d.data_kinds).map(([k, v]) => `${esc(DATA_KIND[k])}: ${fmt(v)}`).join(" · ")}</p></div></div>
+  <div class="grid g2 pair" style="margin-top:16px"><div class="card"><h2>In-app tours</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>Tour</th><th class="n">Seen</th><th class="n">Completed</th><th class="n">Dismissed</th></tr></thead><tbody>
+      ${Object.entries(d.tours).map(([k, v]) => `<tr><td>${esc((TOURS[k] || {}).title || k)}</td><td class="n">${fmt(v.seen)}</td><td class="n">${fmt(v.completed)}</td><td class="n">${fmt(v.dismissed)}</td></tr>`).join("")}</tbody></table></div>
+      <p class="small muted" style="margin:8px 0 0">Current state per user (all time): seen means opened and not finished or closed yet.</p></div>
+    <div class="card"><h2>Welcome email</h2><p>${d.mail.enabled ? `<span class="badge b-ok">on</span>${d.mail.host ? ` via <span class="mono">${esc(d.mail.host)}:${esc(d.mail.port)}</span> (${esc(d.mail.security)})` : ""}` : `<span class="badge">off</span> <span class="small muted">Set <span class="mono">SAI_PLATFORM_SMTP_HOST</span> and <span class="mono">SAI_PLATFORM_SMTP_FROM</span> on the server (docs/OPERATIONS.md).</span>`}</p>
+      <p class="small">Outbox: ${fmt(ob.queued + ob.sending)} waiting · ${fmt(ob.sent)} sent · ${fmt(ob.failed)} failed · ${fmt(ob.skipped)} skipped (opted out or disabled)</p>
+      <p class="small muted" style="margin:0">Sent to users an admin creates and to single sign-on users at their first sign-in. Never contains a password or token. Users can turn emails off under Security.</p></div></div>
+  ${d.users_progress ? `<div class="card" style="margin-top:16px"><h2>Your users' progress</h2><div class="tbl-wrap"><table class="t"><thead><tr><th>User</th><th>Role</th><th>Furthest step</th><th>Board</th><th>Data</th><th>Last activity</th></tr></thead><tbody>
+    ${d.users_progress.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="small muted">${esc(x.email)}</div></td><td><span class="badge">${esc(x.role)}</span>${x.disabled ? ` <span class="badge b-bad">disabled</span>` : ""}</td>
+      <td>${esc(x.furthest_label)}${x.trained ? ` <span class="badge b-ok">model trained</span>` : x.failed ? ` <span class="badge b-bad">training failed</span>` : ""}${x.finished ? ` <span class="badge b-ok">finished</span>` : x.dismissed ? ` <span class="badge">dismissed</span>` : ""}</td>
+      <td class="small">${esc(x.board ? boardName(x.board) : "–")}</td><td class="small">${esc(x.data_kind ? DATA_KIND[x.data_kind] : "–")}</td><td class="small muted">${x.last ? esc(ago(x.last)) : "–"}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No users</td></tr>`}</tbody></table></div></div>`
+    : `<p class="small muted" style="margin-top:12px">Pick an organisation to see each of its users' progress.</p>`}`;
+  const redo = () => { f.from = $("#obf").value || f.from; f.to = $("#obt").value || f.to; if ($("#obo")) f.org = $("#obo").value; adminOnboarding(box, m).catch((e) => { if (!(e instanceof Stale)) toast(e.message); }); };
+  ["#obf", "#obt", "#obo"].forEach((k) => { if ($(k)) $(k).onchange = redo; });
+}
 
 /* the Admin console's "Health & queue" tab: readiness checks, workers, queue age, board farm, this API process */
 function adminHealthCard(h) {
@@ -2822,7 +3026,7 @@ function adminEnterprise2(box, s, redraw) {
 route(/^\/admin$/, async (el) => {
   const m = ME;
   if (!m.perms.org_admin) { el.innerHTML = `<div class="callout bad">Only admins can open the admin console (your role: <b>${esc(m.role)}</b>).</div>`; return; }
-  const tabs = [m.perms.org_admin && ["orgs", "Organisations"], m.perms.org_admin && ["users", "Users"], m.perms.farm_admin && ["agents", "Lab agents"], m.perms.org_admin && ["audit", "Audit log"], m.perms.org_admin && ["security", "Security & SSO"], m.perms.org_admin && ["opgaps", "Operator gaps"], m.perms.org_admin && ["vpc", "VPC workers"], m.perms.platform_admin && ["queue", "Health & queue"]].filter(Boolean);
+  const tabs = [m.perms.org_admin && ["orgs", "Organisations"], m.perms.org_admin && ["users", "Users"], m.perms.org_admin && ["onboarding", "Onboarding"], m.perms.farm_admin && ["agents", "Lab agents"], m.perms.org_admin && ["audit", "Audit log"], m.perms.org_admin && ["security", "Security & SSO"], m.perms.org_admin && ["opgaps", "Operator gaps"], m.perms.org_admin && ["vpc", "VPC workers"], m.perms.platform_admin && ["queue", "Health & queue"]].filter(Boolean);
   let tab = tabs[0][0];
   const draw = async () => {
     el.innerHTML = `<div class="page-h"><div><h1>Admin</h1><p class="muted">${m.mode === "single" ? "Single-organisation install" : "Multi-tenant"} · signed in as ${esc(m.email)} (${esc(m.role)}) · ${docLink("admin", "Help")}</p></div></div>
@@ -2879,6 +3083,7 @@ python tools/vpc_worker.py --server ${esc(location.origin)} --secrets vpc-secret
       $("#ac").onclick = async () => { const a = await api("/api/admin/agents", { json: { name: $("#an").value, partner: $("#apn").value } }); $("#atok").innerHTML = `<div class="callout ok" style="margin-top:10px">Token for <b>${esc(a.name)}</b> (copy now, it will not be shown again):<div class="log" style="margin-top:6px">${esc(a.token)}</div></div>`; };
     }
     if (tab === "security") await adminSecurity(box, draw);
+    if (tab === "onboarding") await adminOnboarding(box, m);
     if (tab === "audit") {
       const [log, orgs] = await Promise.all([api("/api/admin/audit"), m.perms.platform_admin ? api("/api/admin/orgs") : Promise.resolve([])]);
       const today = new Date().toISOString().slice(0, 10), monthAgo = new Date(Date.now() - 30 * 86400e3).toISOString().slice(0, 10);
@@ -2990,6 +3195,7 @@ async function boot() {
   const ssoErr = new URLSearchParams(location.search).get("sso_error");     // a failed single sign-on comes back here
   if (ssoErr) { history.replaceState(null, "", location.pathname + (location.hash || "#/")); showLogin(`Single sign-on failed: ${ssoErr}`); return; }
   try { ME = await api("/api/me"); } catch { return; }
+  TOUR_STATE = null;                       // tour state is per user: another user may have signed in
   document.body.classList.remove("signed-out");
   $$("[data-perm]").forEach((a) => (a.hidden = !a.dataset.perm.split("|").some((p) => ME.perms[p])));
   const br = ME.brand || {};

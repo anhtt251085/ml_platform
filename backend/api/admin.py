@@ -101,6 +101,8 @@ def admin_user_create(body: UserIn, u: dict = Depends(auth.require("org_admin"))
     except ValueError as e:
         _bad(e)
     auth.audit(u, "user_created", nu["id"], {"email": nu["email"], "role": nu["role"], "org": org_id})
+    from .. import mail
+    mail.welcome(nu, "admin")                  # queued (never sent here); nothing when email is off
     return nu
 
 

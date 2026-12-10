@@ -11,6 +11,22 @@ The first time you sign in, the app opens **Getting started**: four short steps 
 3. **Train a first model.** One click trains the smallest model size for a short run, so it finishes in a few minutes.
 4. **See the results.** Accuracy, and the model's RAM, flash and latency on your board against that board's budget, with next steps.
 
+## Tours
+
+**AutoML**, **Board Farm** and **Model Studio** each have a short tour that points at the parts of the page, one at a
+time. It starts by itself the first time you open the page. Move with **Next** and **Back** (or the arrow keys while
+the tour card has focus), close it with **Esc** or the close button. The page stays usable while a tour is open, and
+a step whose part is not on your page (a button your role does not have) is skipped.
+
+Each tour is remembered for your account, on any device. Replay it with **Take the tour** next to the page's
+**Help** link, or from the list of tours at the top of **Getting started**.
+
+## Welcome email
+
+When your administrator creates your account, or when you first sign in with single sign-on, you may get a welcome
+email with these next steps (if your platform sends email). It never contains your password or a sign-in link.
+Turn the platform's emails off under **Security › Email**.
+
 ## Boards
 
 A board's **budget** is the part of its memory a model may use; the rest stays free for your application.
@@ -72,7 +88,7 @@ The **Board Farm** runs your compiled model on real or emulated boards: it build
 
 ## Admin
 
-Organisation admins manage users and roles (engineer, researcher, manager, admin), single sign-on, two-factor sign-in, API tokens, the IP allowlist and lab agents on the **Admin** page. Invite your team there: engineers build projects, managers approve package downloads, researchers use AutoML and Model Studio.
+Organisation admins manage users and roles (engineer, researcher, manager, admin), single sign-on, two-factor sign-in, API tokens, the IP allowlist and lab agents on the **Admin** page. Invite your team there: engineers build projects, managers approve package downloads, researchers use AutoML and Model Studio. The **Onboarding** tab shows how far each of your users got in Getting started (and, for the whole organisation, how many reached each step), so you can help those who are stuck.
 
 ## Getting help
 

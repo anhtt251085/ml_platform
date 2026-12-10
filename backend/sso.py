@@ -394,6 +394,14 @@ def provision(org_id: str, cfg: dict, issuer: str, claims: dict) -> dict:
                       " VALUES (?,?,?,?,?,?)", (issuer, sub, u["id"], org_id, db.now(), db.now()))
     if created:
         auth.audit(u, "user_provisioned_sso", u["id"], {"email": email, "role": u["role"], "issuer": issuer})
+    from . import mail                         # the welcome email: a just-in-time user now, a SCIM-provisioned user
+    if created:                                # at their first single sign-on (once per user: dedupe key)
+        mail.welcome(u, "sso")
+    elif link is None:
+        with db.conn() as c:
+            scim_user = c.execute("SELECT 1 FROM scim_users WHERE user_id=? AND deleted=0", (u["id"],)).fetchone()
+        if scim_user:
+            mail.welcome(u, "scim")
     return u
 
 

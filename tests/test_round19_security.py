@@ -425,6 +425,10 @@ ID_FIELD_REVIEWED = {
     ("POST", "/api/admin/users"): "org_id is honoured for platform admins only (test_admin_user_org_id_is_ignored...)",
     ("GET", "/api/org/usage"): "org_id is honoured for platform admins only (test_usage_org_id_is_ignored...)",
     ("GET", "/api/org/usage/statement"): "org_id is honoured for platform admins only (test_usage_org_id_is_ignored...)",
+    ("GET", "/api/admin/onboarding"): "org_id is honoured for platform admins only "
+                                      "(test_round20_onboarding: test_org_admin_sees_only_their_organisation)",
+    ("GET", "/api/admin/onboarding/export"): "org_id is honoured for platform admins only "
+                                             "(test_round20_onboarding: test_org_admin_sees_only_their_organisation)",
 }
 
 

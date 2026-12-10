@@ -233,3 +233,19 @@ a.card.next:hover { border-color: var(--accent); text-decoration: none; }
   dl.facts dd { margin-bottom: 6px; }
 }
 @media (min-width: 901px) and (max-width: 1200px) { .g4.nexts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* ---- in-app tours and onboarding analytics (round 20) ---- */
+.tour-ring { position: fixed; z-index: 990; border-radius: 10px; pointer-events: none; box-shadow: 0 0 0 3px var(--accent), 0 0 0 9999px rgba(15, 18, 22, .28); }
+.tour-pop { position: fixed; z-index: 1000; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-top: 3px solid var(--accent); border-radius: var(--radius); padding: 12px 14px 14px; box-shadow: 0 8px 28px rgba(16, 24, 40, .22); max-width: calc(100vw - 24px); }
+.tour-pop:focus { outline: none; }
+.tour-pop:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tour-pop h2 { margin: 4px 0 6px; }
+.tour-pop p { margin: 0 0 12px; }
+.tour-pop .tour-h { gap: 6px; }
+.tour-pop.docked { left: 12px; right: 12px; bottom: 12px; top: auto; width: auto; }
+@media (max-width: 640px) { .tour-keys { display: none; } }
+.funnel td.bar { width: 38%; min-width: 120px; }
+.funnel .meter { margin: 0; }
+.meter.acc > i { background: var(--accent); }
+.onb-filters { align-items: flex-end; }
+.grid.pair > .card + .card { margin-top: 0; }
