@@ -11,7 +11,8 @@ Roles (every organisation has the same four; the SAI organisation's admins are t
 Legacy role names are accepted and mapped: platform_admin / org_admin -> admin, member / lab -> engineer.
 
 Org tiers (commercial edition, M6): free (pool, fit check, estimates; no package download), standard, professional.
-Passwords: scrypt. Sessions: random 32-byte tokens, only their SHA-256 is stored. Enterprise access (docs/ENTERPRISE.md):
+Passwords: scrypt. Sessions: random 32-byte tokens, only their SHA-256 is stored; they end 7 days after sign-in and
+(round 20) after SAI_PLATFORM_SESSION_IDLE_MINUTES (default 12 h; an organisation may set less) without activity. Enterprise access (docs/ENTERPRISE.md):
 single sign-on per organisation (backend/sso.py) maps an ID token to a user and calls `new_session`; a TOTP second
 step (backend/mfa.py) sits between the password and the session; personal API tokens (backend/apitokens.py) are
 accepted as `Authorization: Bearer sai_pat_...` by `current`, limited to their scopes and to the user's role.
@@ -211,7 +212,7 @@ def verify_password(email: str, password: str, client: str | None = None) -> dic
     if throttled(key):
         raise Throttled("too many failed sign-ins; try again in 15 minutes", FAIL_WINDOW_S)
     ip_subject = _client_subject(client)
-    wait = ratelimit.retry_after("login_fail_ip", ip_subject)
+    wait, ticket = ratelimit.acquire("login_fail_ip", ip_subject)      # a failure slot, reserved atomically
     if wait is not None:
         raise Throttled(f"too many failed sign-ins from your network; try again in {wait} s", wait)
     with db.conn() as c:
@@ -219,8 +220,8 @@ def verify_password(email: str, password: str, client: str | None = None) -> dic
     ok = check_pw(password, r["pw_hash"] if r else _DUMMY_HASH)     # always one scrypt
     if not r or r["disabled"] or not ok:
         record_failure(key)
-        ratelimit.hit("login_fail_ip", ip_subject)
         raise PermissionError("wrong email or password")
+    ratelimit.release("login_fail_ip", ip_subject, ticket)            # not a failure: the slot goes back
     clear_failures(key)
     return r
 
@@ -231,24 +232,57 @@ def security(org_id: str | None) -> dict:
     r = None
     if org_id:
         with db.conn() as c:
-            r = db.row(c.execute("SELECT require_2fa, sso_required, sso_kind, sso_enabled, saml_enabled"
-                                 " FROM org_security WHERE org_id=?", (org_id,)).fetchone())
+            r = db.row(c.execute("SELECT require_2fa, sso_required, sso_kind, sso_enabled, saml_enabled,"
+                                 " session_idle_minutes FROM org_security WHERE org_id=?", (org_id,)).fetchone())
     r = r or {}
     oidc, saml = bool(r.get("sso_enabled")), bool(r.get("saml_enabled"))
     return {"require_2fa": bool(r.get("require_2fa")), "sso_required": bool(r.get("sso_required")),
-            "sso_kind": r.get("sso_kind"), "sso_enabled": oidc or saml, "oidc_enabled": oidc, "saml_enabled": saml}
+            "sso_kind": r.get("sso_kind"), "sso_enabled": oidc or saml, "oidc_enabled": oidc, "saml_enabled": saml,
+            "session_idle_minutes": r.get("session_idle_minutes") or None,
+            "platform_idle_minutes": int(config.SESSION_IDLE_MINUTES) or None,
+            "effective_idle_minutes": round(idle_seconds(r.get("session_idle_minutes")) / 60) or None}
 
 
-def set_policy(org_id: str, by: str, require_2fa: bool | None = None, sso_required: bool | None = None) -> dict:
+IDLE_MIN_MINUTES = 5
+
+
+def idle_seconds(org_minutes) -> float:
+    """The idle timeout of a session in seconds (0: none): the platform's, or the organisation's when stricter."""
+    vals = [float(v) * 60 for v in (config.SESSION_IDLE_MINUTES, org_minutes) if v]
+    return min(vals) if vals else 0.0
+
+
+def set_policy(org_id: str, by: str, require_2fa: bool | None = None, sso_required: bool | None = None,
+               session_idle_minutes: int | None = None) -> dict:
+    """`session_idle_minutes`: the organisation's idle timeout (5 minutes to 7 days; 0 clears it). It can only make
+    the platform's SAI_PLATFORM_SESSION_IDLE_MINUTES stricter, never longer."""
     cur = security(org_id)
     if sso_required and not cur["sso_enabled"]:
         raise ValueError("configure and enable single sign-on before requiring it")
+    if sso_required and not cur["sso_required"]:
+        from . import ssodomains
+        if not ssodomains.usable_domains(org_id):
+            raise ValueError("verify an email domain of your single sign-on (DNS TXT record) before requiring it")
+    idle = cur["session_idle_minutes"]
+    if session_idle_minutes is not None:
+        try:
+            idle = int(session_idle_minutes)
+        except (TypeError, ValueError):
+            raise ValueError("the idle timeout is a number of minutes") from None
+        if idle and not IDLE_MIN_MINUTES <= idle <= 7 * 24 * 60:
+            raise ValueError(f"the idle timeout must be {IDLE_MIN_MINUTES} minutes to 7 days (0: the platform's)")
+        if idle and config.SESSION_IDLE_MINUTES and idle > config.SESSION_IDLE_MINUTES:
+            raise ValueError("the idle timeout can only be stricter than the platform's "
+                             f"({int(config.SESSION_IDLE_MINUTES)} minutes)")
+        idle = idle or None
     with db.conn() as c:
-        c.execute("INSERT INTO org_security (org_id, require_2fa, sso_required, updated, updated_by) VALUES (?,?,?,?,?)"
+        c.execute("INSERT INTO org_security (org_id, require_2fa, sso_required, session_idle_minutes, updated,"
+                  " updated_by) VALUES (?,?,?,?,?,?)"
                   " ON CONFLICT(org_id) DO UPDATE SET require_2fa=excluded.require_2fa,"
-                  " sso_required=excluded.sso_required, updated=excluded.updated, updated_by=excluded.updated_by",
+                  " sso_required=excluded.sso_required, session_idle_minutes=excluded.session_idle_minutes,"
+                  " updated=excluded.updated, updated_by=excluded.updated_by",
                   (org_id, int(cur["require_2fa"] if require_2fa is None else bool(require_2fa)),
-                   int(cur["sso_required"] if sso_required is None else bool(sso_required)), db.now(), by))
+                   int(cur["sso_required"] if sso_required is None else bool(sso_required)), idle, db.now(), by))
     return security(org_id)
 
 
@@ -279,8 +313,10 @@ def login(email: str, password: str, client: str | None = None) -> dict:
 
 def new_session(uid: str) -> str:
     token = secrets.token_urlsafe(32)
+    now = db.now()
     with db.conn() as c:
-        c.execute("INSERT INTO sessions VALUES (?,?,?,?)", (_th(token), uid, db.now(), db.now() + SESSION_S))
+        c.execute("INSERT INTO sessions (token_hash, user_id, created, expires, last_seen) VALUES (?,?,?,?,?)",
+                  (_th(token), uid, now, now + SESSION_S, now))
     return token
 
 
@@ -294,6 +330,34 @@ def end_other_sessions(uid: str, keep_token: str | None) -> int:
     with db.conn() as c:
         return c.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?",
                          (uid, _th(keep_token or ""))).rowcount
+
+
+def revoke_api_tokens(uid: str) -> int:
+    """Revoke every active personal API token of the user (own password change)."""
+    with db.conn() as c:
+        return c.execute("UPDATE api_tokens SET revoked=? WHERE user_id=? AND revoked IS NULL AND expires>?",
+                         (db.now(), uid, db.now())).rowcount
+
+
+def cut_access(uid: str, disable: bool = False) -> dict:
+    """End every way in of a user at once: sessions, API tokens, pending second-step sign-ins (and, with `disable`,
+    the account itself). Disabling a user (admin console, SCIM de-provisioning) and an admin's password reset."""
+    now = db.now()
+    with db.conn() as c:
+        if disable:
+            c.execute("UPDATE users SET disabled=1 WHERE id=?", (uid,))
+        ended = c.execute("DELETE FROM sessions WHERE user_id=?", (uid,)).rowcount
+        revoked = c.execute("UPDATE api_tokens SET revoked=? WHERE user_id=? AND revoked IS NULL AND expires>?",
+                            (now, uid, now)).rowcount
+        c.execute("DELETE FROM mfa_challenges WHERE user_id=?", (uid,))
+    return {"sessions_ended": ended, "api_tokens_revoked": revoked}
+
+
+def set_password(uid: str, password: str):
+    if len(password or "") < 8:
+        raise ValueError("password must have at least 8 characters")
+    with db.conn() as c:
+        c.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_pw(password), uid))
 
 
 def bootstrap():
@@ -328,16 +392,20 @@ def current(request: Request, authorization: str | None = Header(None)) -> dict:
     if token.startswith("sai_pat_"):                 # a personal API token (CI): its scopes, never more than the role
         from . import apitokens
         return apitokens.authenticate(token, request)
+    th = _th(token)
     with db.conn() as c:                    # session, user, organisation and its IP allowlist in one query
-        r = c.execute("SELECT s.expires, u.id, u.org_id, u.email, u.name, u.role, u.created, u.disabled,"
-                      " o.id AS o_id, o.name AS o_name, o.tier AS o_tier, sec.ip_allowlist FROM sessions s"
-                      " LEFT JOIN users u ON u.id = s.user_id LEFT JOIN orgs o ON o.id = u.org_id"
+        r = c.execute("SELECT s.expires, s.last_seen, u.id, u.org_id, u.email, u.name, u.role, u.created, u.disabled,"
+                      " o.id AS o_id, o.name AS o_name, o.tier AS o_tier, sec.ip_allowlist, sec.session_idle_minutes"
+                      " FROM sessions s LEFT JOIN users u ON u.id = s.user_id LEFT JOIN orgs o ON o.id = u.org_id"
                       " LEFT JOIN org_security sec ON sec.org_id = u.org_id"
-                      " WHERE s.token_hash=?", (_th(token),)).fetchone()
-    if not r or r["expires"] < db.now():
-        raise HTTPException(401, "session expired; sign in again")
+                      " WHERE s.token_hash=?", (th,)).fetchone()
+    now = db.now()
+    if not r or r["expires"] < now:
+        raise HTTPException(401, "session expired; sign in again",
+                            headers={"X-SAI-Session-Ended": "expired"} if r else None)
     if r["id"] is None or r["disabled"]:
         raise HTTPException(401, "account disabled")
+    touch_session(th, r["last_seen"], r["session_idle_minutes"], request, now)
     u = {k: r[k] for k in ("id", "org_id", "email", "name", "role", "created", "disabled")}
     if r["ip_allowlist"]:
         from . import ipallow
@@ -346,6 +414,41 @@ def current(request: Request, authorization: str | None = Header(None)) -> dict:
         except PermissionError as e:
             raise HTTPException(403, str(e)) from None
     return context(u, token, {"id": r["o_id"], "name": r["o_name"], "tier": r["o_tier"]})
+
+
+REFRESH_MAX_S = 300           # last activity is written at most every 5 minutes per session (not on every request)
+
+
+def _client_idle(request: Request) -> float:
+    """Seconds since the user last used the web app, which it sends with every request (X-SAI-Idle), so that a tab
+    left open with its background polls does not keep the session alive. Clients without the header (scripts using a
+    session token) count every request as activity."""
+    try:
+        headers = getattr(request, "headers", None)       # internal callers may pass a request-like object
+        v = float((headers.get("x-sai-idle") if headers is not None else None) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return min(max(v, 0.0), 366 * 86400.0) if v == v else 0.0
+
+
+def touch_session(th: str, last_seen, org_idle_minutes, request: Request, now: float):
+    """The idle timeout: a session without activity for longer than the limit is refused (and deleted); otherwise its
+    last activity is recorded, at most every REFRESH_MAX_S (a quarter of the limit when that is shorter), so reads
+    do not turn into a database write per request. Sessions from before round 20 (no last_seen) start counting now."""
+    idle = idle_seconds(org_idle_minutes)
+    if idle and last_seen is not None and now - last_seen > idle:
+        with db.conn() as c:
+            c.execute("DELETE FROM sessions WHERE token_hash=?", (th,))
+        mins = round(idle / 60)
+        span = f"{mins // 60} h" if mins >= 60 and mins % 60 == 0 else f"{mins} minutes"
+        raise HTTPException(401, f"signed out after {span} without activity; sign in again",
+                            headers={"X-SAI-Session-Ended": "idle"})
+    active = now - _client_idle(request)
+    refresh = min(REFRESH_MAX_S, idle / 4) if idle else REFRESH_MAX_S
+    if last_seen is None or active - last_seen > refresh:
+        with db.conn() as c:
+            c.execute("UPDATE sessions SET last_seen=? WHERE token_hash=? AND (last_seen IS NULL OR last_seen<?)",
+                      (active if last_seen is not None else now, th, active))
 
 
 def context(u: dict, token: str, o: dict | None = None) -> dict:
@@ -386,15 +489,16 @@ def create_agent(name: str, partner: str | None = None) -> tuple[dict, str]:
     aid = "agt_" + uuid.uuid4().hex[:8]
     token = "sai_agent_" + secrets.token_urlsafe(32)
     with db.conn() as c:
-        c.execute("INSERT INTO agents (id, name, token_hash, created, last_seen, disabled, partner) VALUES (?,?,?,?,?,0,?)",
-                  (aid, name, _th(token), db.now(), None, partner))
+        c.execute("INSERT INTO agents (id, name, token_hash, created, last_seen, disabled, partner, expires)"
+                  " VALUES (?,?,?,?,?,0,?,?)", (aid, name, _th(token), db.now(), None, partner, machine_expiry()))
     return {"id": aid, "name": name, "partner": partner}, token
 
 
 def agents() -> list[dict]:
     with db.conn() as c:
-        return [db.row(r) for r in c.execute("SELECT id, name, created, last_seen, disabled, partner FROM agents"
-                                             " ORDER BY created")]
+        rows = [db.row(r) for r in c.execute("SELECT id, name, created, last_seen, disabled, partner, expires,"
+                                             " prev_expires, rotated FROM agents ORDER BY created")]
+    return [machine_status(r) for r in rows]
 
 
 def disable_agent(aid: str):
@@ -402,16 +506,103 @@ def disable_agent(aid: str):
         c.execute("UPDATE agents SET disabled=1 WHERE id=?", (aid,))
 
 
-def agent_from_token(authorization: str | None) -> str:
-    """Per-agent tokens; the shared dev token (SAI_PLATFORM_AGENT_TOKEN) is accepted only when explicitly enabled."""
-    token = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
+# ---- machine credentials: lab-agent and VPC-worker tokens (round 20) -----------------------------------------------
+# A token expires after config.MACHINE_TOKEN_DAYS. Rotating it (an admin, or the agent / worker itself while its
+# token is current) issues a new token and keeps the old one working for config.MACHINE_TOKEN_OVERLAP_HOURS, so a
+# running agent switches without downtime. Every authenticated machine request answers with X-SAI-Token-Expires
+# (epoch seconds) and, from config.MACHINE_TOKEN_WARN_DAYS before the end, X-SAI-Token-Rotate: due (the clients in
+# agent/ and tools/ rotate on their own when they keep their token in a file); a request made with the previous token
+# after a rotation gets X-SAI-Token-Rotate: replaced. Tokens from before round 20 get an expiry when first seen.
+MACHINE_TABLES = {"agents", "vpc_workers"}
+TOKEN_PREFIX = {"agents": "sai_agent_", "vpc_workers": "sai_vpc_"}
+
+
+def machine_expiry(now: float | None = None) -> float:
+    return (now or db.now()) + config.MACHINE_TOKEN_DAYS * 86400
+
+
+def machine_status(r: dict) -> dict:
+    """Expiry fields of an agents / vpc_workers row as the admin console shows them."""
+    now = db.now()
+    exp = r.get("expires")
+    r["expires_in_days"] = None if exp is None else round((exp - now) / 86400, 1)
+    r["expiring_soon"] = bool(exp is not None and exp - now < config.MACHINE_TOKEN_WARN_DAYS * 86400)
+    r["expired"] = bool(exp is not None and exp < now)
+    r["previous_token_until"] = r.get("prev_expires") if (r.get("prev_expires") or 0) > now else None
+    r.pop("prev_expires", None)
+    return r
+
+
+def machine_token(table: str, token: str) -> dict | None:
+    """The agents / vpc_workers row this token opens, with `which` = "current" or "previous", or None (unknown,
+    disabled or expired). Marks the row as seen and puts the expiry headers on the response."""
+    assert table in MACHINE_TABLES
+    if not token:
+        return None
+    th, now = _th(token), db.now()
     with db.conn() as c:
-        r = c.execute("SELECT id, disabled FROM agents WHERE token_hash=?", (_th(token),)).fetchone()
-        if r and not r["disabled"]:
-            c.execute("UPDATE agents SET last_seen=? WHERE id=?", (db.now(), r["id"]))
-            return r["id"]
+        r = db.row(c.execute(f"SELECT * FROM {table} WHERE token_hash=? OR prev_token_hash=?", (th, th)).fetchone())
+        if not r or r["disabled"]:
+            return None
+        which = "current" if hmac.compare_digest(r["token_hash"] or "", th) else "previous"
+        if which == "current":
+            if r["expires"] is None:                 # a token from before expiry existed: its lifetime starts now
+                r["expires"] = machine_expiry(now)
+                c.execute(f"UPDATE {table} SET expires=? WHERE id=? AND expires IS NULL", (r["expires"], r["id"]))
+            if r["expires"] < now:
+                return None
+        elif (r["prev_expires"] or 0) < now:
+            return None
+        c.execute(f"UPDATE {table} SET last_seen=? WHERE id=?", (now, r["id"]))
+    r["which"] = which
+    hdr = {"X-SAI-Token-Expires": str(int(r["expires"] if which == "current" else r["prev_expires"]))}
+    if which == "previous":
+        hdr["X-SAI-Token-Rotate"] = "replaced"
+    elif r["expires"] - now < config.MACHINE_TOKEN_WARN_DAYS * 86400:
+        hdr["X-SAI-Token-Rotate"] = "due"
+    from . import httpsec
+    httpsec.add_response_headers(hdr)
+    return r
+
+
+def rotate_machine_token(table: str, mid: str, overlap_hours: float | None = None) -> tuple[dict, str]:
+    """A new token for an agent / worker; the current one keeps working for the overlap (hours; 0: ends now).
+    Returns ({id, expires, previous_token_until}, new token)."""
+    assert table in MACHINE_TABLES
+    overlap = config.MACHINE_TOKEN_OVERLAP_HOURS if overlap_hours is None else float(overlap_hours)
+    if not 0 <= overlap <= 30 * 24:
+        raise ValueError("the overlap must be 0 to 720 hours")
+    token = TOKEN_PREFIX[table] + secrets.token_urlsafe(32)
+    now = db.now()
+    with db.conn() as c:
+        r = c.execute(f"SELECT token_hash, expires FROM {table} WHERE id=? AND disabled=0", (mid,)).fetchone()
+        if not r:
+            raise LookupError(mid)
+        prev_until = min(now + overlap * 3600, r["expires"] or now + overlap * 3600) if overlap else None
+        c.execute(f"UPDATE {table} SET token_hash=?, expires=?, prev_token_hash=?, prev_expires=?, rotated=?"
+                  " WHERE id=?", (_th(token), machine_expiry(now), r["token_hash"] if overlap else None, prev_until,
+                                 now, mid))
+    return {"id": mid, "expires": machine_expiry(now), "previous_token_until": prev_until}, token
+
+
+def backfill_machine_expiry() -> int:
+    """Start-up: tokens from before round 20 get an expiry from now (never instant breakage)."""
+    n = 0
+    with db.conn() as c:
+        for t in sorted(MACHINE_TABLES):
+            n += c.execute(f"UPDATE {t} SET expires=? WHERE expires IS NULL", (machine_expiry(),)).rowcount
+    return n
+
+
+def agent_from_token(authorization: str | None, full: bool = False):
+    """Per-agent tokens (current, or the previous one during a rotation's overlap); the shared dev token
+    (SAI_PLATFORM_AGENT_TOKEN) is accepted only when explicitly enabled. `full`: the agents row, not only its id."""
+    token = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
+    r = machine_token("agents", token)
+    if r:
+        return r if full else r["id"]
     if config.ALLOW_DEV_AGENT_TOKEN and token and hmac.compare_digest(token, config.AGENT_TOKEN):
-        return "dev-agent"
+        return {"id": "dev-agent", "which": "dev"} if full else "dev-agent"
     raise HTTPException(401, "bad agent token")
 
 

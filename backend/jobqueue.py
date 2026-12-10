@@ -446,6 +446,11 @@ def work_forever(name: str, kinds: list[str] | None = None, stop: threading.Even
                     metering.daily()
                 except Exception:                           # noqa: BLE001 - retried at the next reap
                     log.exception("metering: daily storage snapshot failed")
+                try:                                        # the mail outbox (welcome emails): due sends and retries
+                    from . import mail
+                    mail.flush()
+                except Exception:                           # noqa: BLE001 - retried at the next reap
+                    log.exception("mail: outbox flush failed")
             if paused():
                 stop.wait(1.0)
                 continue
@@ -490,10 +495,11 @@ AFTER_JOB: list = []        # callables(job_id, kind, status) run when a job end
 def _after(jid: str, kind: str):
     import logging
     from .automl_bridge import package_hook                    # AutoML ensembles -> multi-model package
+    from .onboarding_events import job_ended                   # onboarding funnel: the first model finished / failed
     st = (get(jid) or {}).get("status")
     from . import blobstore
     blobstore.sync_job(jid)                                    # object storage: the job's files for other machines
-    for fn in [package_hook] + AFTER_JOB:
+    for fn in [package_hook, job_ended] + AFTER_JOB:
         try:
             fn(jid, kind, st)
         except Exception as e:                                 # noqa: BLE001

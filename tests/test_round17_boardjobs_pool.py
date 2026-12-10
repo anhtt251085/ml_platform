@@ -78,6 +78,17 @@ def _prepared(rid: str, timeout: float = 60) -> dict:
             time.sleep(0.05)
     raise AssertionError(f"run {rid} still preparing after {timeout} s")
 
+def _job_ended(jid: str, timeout: float = 30.0) -> dict:
+    """The build job marks the run first and records its own end right after: on a loaded machine a test can look
+    in between, so wait until the job itself has ended."""
+    deadline = time.time() + timeout
+    job = pipeline.get(jid)
+    while job["status"] not in ("succeeded", "failed", "cancelled") and time.time() < deadline:
+        time.sleep(0.05)
+        job = pipeline.get(jid)
+    return job
+
+
 
 def _insert_job(status: str, error: str | None = None) -> str:
     """A boardprep job no worker will take (written directly in its final or running state)."""
@@ -139,11 +150,7 @@ def test_board_run_request_returns_at_once_and_the_run_becomes_queued(api, monke
     assert Path(done["request"]["build_dir"]).name.startswith("hil_build_md6605_")
     assert calls == [("md6605", "min-ram", "p1", "k1")]
     # the job queues the run and then finishes: wait for it to end (a loaded machine can be between the two)
-    deadline = time.time() + 30
-    prep = pipeline.get(run["request"]["prep_job"])
-    while prep["status"] not in ("succeeded", "failed", "cancelled") and time.time() < deadline:
-        time.sleep(0.05)
-        prep = pipeline.get(run["request"]["prep_job"])
+    prep = _job_ended(run["request"]["prep_job"])
     assert prep["kind"] == "boardprep" and prep["status"] == "succeeded" and prep["result"]["queued"] is True
     got = boards.claim(agent["id"])
     assert got["id"] == run["id"] and got["status"] == "running"
@@ -197,7 +204,7 @@ def test_a_failing_compile_fails_the_run_with_the_error(api, monkeypatch):
     done = _prepared(run["id"])
     assert done["status"] == "failed" and "operator Foo not supported" in done["result"]["error"]
     assert done["result"]["ok"] is False
-    assert pipeline.get(run["request"]["prep_job"])["status"] == "failed"
+    assert _job_ended(run["request"]["prep_job"])["status"] == "failed"     # the job fails the run, then ends
     assert not boards.open_runs(job_id=jid)                           # the project can request a new run
     monkeypatch.setattr(sai_engine, "compile_build", _fake_compile(calls))
     again = c.post("/api/boards/runs", json={"job_id": jid, "target": "md6605", "board_id": bid})

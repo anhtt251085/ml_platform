@@ -42,6 +42,9 @@ def _startup():
     db.init()
     with db.exclusive("bootstrap"):          # several API processes / machines start at once: one creates the defaults
         auth.bootstrap()
+        auth.backfill_machine_expiry()       # round 20: agent / VPC-worker tokens from before expiry get one from now
+        from . import ssodomains
+        ssodomains.backfill_legacy()         # round 20: SSO domains configured before DNS proof: a grace period
     if config.MODE == "single" and auth.org(SINGLE_ORG) is None:
         auth.create_org(config.SINGLE_ORG_NAME, "professional", SINGLE_ORG)
     if config.SIM_BOARDS and _started["sim"] is None:

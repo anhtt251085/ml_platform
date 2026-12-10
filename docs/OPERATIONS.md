@@ -130,9 +130,36 @@ the workers (priority above training), never in the API request; the run stays `
   `credential` 20/h per user (API, SCIM, VPC-worker and lab-agent tokens), `user_create` 100/h per user, `scim`
   600/min per client, `agent_register` 30/min per client, `vpc_profile` 120/min per VPC worker, `fetch` 30/min per
   user (URL imports, connector test/browse/import, SSO test, SAML metadata URL), `upload` 60/min per user, `export`
-  10/min per user. Override with `SAI_PLATFORM_RATE_LIMITS="login=40/60,scim=1200/60"` (count/seconds, up to an
-  hour); `SAI_PLATFORM_RATE_LIMITS=0` switches them off (when the gateway limits instead). Counting and inserting are
-  two statements: concurrent requests on several processes can overshoot a limit by the number in flight.
+  10/min per user (audit log and onboarding funnel exports), `client_event` 60/min per user (the browser-reported
+  onboarding step and in-app tour state). Override with `SAI_PLATFORM_RATE_LIMITS="login=40/60,scim=1200/60"` (count/seconds, up to an
+  hour); `SAI_PLATFORM_RATE_LIMITS=0` switches them off (when the gateway limits instead). Check and count are atomic
+  (one transaction under a per-key lock: PostgreSQL advisory lock, SQLite write lock), so concurrent processes and
+  machines never overshoot a limit.
+- **Sessions:** a browser session ends 7 days after sign-in and after `SAI_PLATFORM_SESSION_IDLE_MINUTES` (default
+  720 = 12 h; `0` turns the idle timeout off) without user activity. An organisation admin can set a shorter idle
+  timeout (Admin > Security & SSO > Policy; never longer than the platform's). Activity is written at most every
+  5 minutes per session. A password change signs the user out elsewhere and revokes their API tokens (unless they
+  untick it); an admin's password reset (Admin > Users > Reset password) and disabling a user end every session and
+  revoke every API token of that user.
+- **Lab-agent and VPC-worker tokens** expire after `SAI_PLATFORM_MACHINE_TOKEN_DAYS` (90). Rotate one under Admin >
+  Lab agents / VPC workers: the new token is shown once and the old one keeps working for
+  `SAI_PLATFORM_MACHINE_TOKEN_OVERLAP_HOURS` (168) so the machine can be switched. From
+  `SAI_PLATFORM_MACHINE_TOKEN_WARN_DAYS` (14) before expiry the admin console flags the token and the platform tells
+  the client (`X-SAI-Token-Rotate: due`); an agent or worker that keeps its token in a writable file
+  (`--token-file`, `SAI_AGENT_TOKEN_FILE` / `SAI_VPC_TOKEN_FILE`; `agent/install.sh` sets this up in
+  `/etc/sai-agent/token/agent.token`) rotates it by itself, one whose token comes from the environment logs a warning
+  every hour. Upgrade: tokens created before round 20 get their 90 days from the first start-up of the new version
+  (nothing breaks at once); move existing lab PCs to a token file (re-run `agent/install.sh`, or put the token in a
+  file owned by the service user and set `SAI_AGENT_TOKEN_FILE`) before the 90 days are over.
+- **Single sign-on domains** (`backend/ssodomains.py`, docs/ENTERPRISE.md "Verified domains"):
+  `SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS=deny` (default) uses a domain for sign-in discovery, new accounts at first
+  sign-in and "require SSO" only once its organisation has proven it with a DNS TXT record; `allow` restores the
+  round-19 behaviour (a single-customer install). Domains of SSO configurations enabled before the upgrade keep
+  working for `SAI_PLATFORM_SSO_LEGACY_DOMAIN_DAYS` (30) after the first start-up of the new version: tell those
+  customers to publish their records. The API machines need outbound DNS (UDP and TCP port 53) to their resolvers
+  (`/etc/resolv.conf`), or `SAI_PLATFORM_DNS_SERVERS="1.1.1.1,9.9.9.9"`; dnspython is used when installed (not
+  required). Platform admins can mark a domain verified for an organisation (Admin > Security & SSO), audit-logged
+  in that organisation's log.
 - **HTTP headers** (`backend/httpsec.py`): CSP (`script-src 'self'`, no framing), `X-Frame-Options`,
   `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, COOP/CORP on every response;
   `Strict-Transport-Security` on HTTPS (`SAI_PLATFORM_HSTS`, default `max-age=31536000; includeSubDomains`; `0`
@@ -155,6 +182,48 @@ the workers (priority above training), never in the API request; the run stays `
 - Monthly: close the previous month and export it - `python tools/billing_export.py --period YYYY-MM --out DIR
   --close` (Stripe-shaped meter events + statements, JSON and CSV; idempotent; never calls Stripe).
 - The storage snapshot runs once per UTC day in any running worker; Admin > Usage & billing shows the last one.
+
+## Email (`backend/mail.py`)
+
+The platform sends one kind of email today: a **welcome email** with next steps (Getting started, sample projects,
+the tours, the guide) to users an admin creates, to just-in-time single sign-on users when they are created, and to
+SCIM-provisioned users at their first single sign-on (not when the identity provider syncs them). It never contains
+a password, a token or a sign-in link; links point at `SAI_PLATFORM_PUBLIC_URL` (no links when it is unset).
+
+Email is **off by default**. To turn it on, set on every API and worker host:
+
+| Variable | Default | |
+|---|---|---|
+| `SAI_PLATFORM_SMTP_HOST` | (unset: off) | SMTP server |
+| `SAI_PLATFORM_SMTP_FROM` | (required) | sender, e.g. `SAI Platform <noreply@example.com>` |
+| `SAI_PLATFORM_SMTP_PORT` | 587 (465 with `ssl`) | |
+| `SAI_PLATFORM_SMTP_SECURITY` | `starttls` | `starttls`, `ssl` (implicit TLS) or `none` (a local relay only) |
+| `SAI_PLATFORM_SMTP_USER` / `_PASSWORD` | (none) | login; the password is never logged or stored |
+| `SAI_PLATFORM_SMTP_TIMEOUT` | 20 | seconds per connection |
+| `SAI_PLATFORM_MAIL_KEEP_DAYS` | 30 | sent / failed / skipped outbox rows are deleted after this |
+
+A request never talks to the SMTP server: it adds a row to the `mail_outbox` table (at most one welcome per user).
+The maintenance loop of every job worker sends what is due about once a minute; a failed send is retried after 1 min,
+5 min, 15 min, 1 h, 3 h, 6 h and 12 h, then marked failed (last error kept, password masked). A row being sent is
+leased for 5 minutes, so several workers and machines never send it twice. Users who turned email off (Security ›
+Email) or were disabled are skipped. Admin › Onboarding shows whether email is on and the outbox counts; with no
+job worker running (an API-only host) nothing is sent.
+
+## Onboarding analytics (`backend/onboarding_events.py`)
+
+The getting-started funnel is first-party: events are stored in the platform's own database (`onboarding_events`),
+no third-party tracker. Each user's first time at each step is one row (guide shown, opened, board chosen, data chosen
+with its kind, training started, first model trained or training failed, results viewed, finished, dismissed), with
+the board, data kind and sample id as detail. All steps but "results viewed" are derived from API actions; that one
+is reported by the browser, accepted only for the user's own finished first model and rate limited.
+
+- **Retention:** `SAI_PLATFORM_ONBOARDING_EVENTS_DAYS` (default 400); older rows are deleted by the hourly
+  retention sweep (also Admin › Health & queue › Clean up now).
+- **Admin › Onboarding:** platform admins see every organisation or one (funnel with conversion and drop-off,
+  median time to the first trained model, by board and by data, date range, CSV export of aggregates); organisation
+  admins see their own organisation and each of its users' progress (name and email, as on the Users tab).
+- **In-app tour state** (`ui_tours`: seen / completed / dismissed per user and tour) is a preference, not analytics,
+  and is kept.
 
 ## Load test (`tools/load_test.py`)
 

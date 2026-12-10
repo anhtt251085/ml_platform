@@ -7,8 +7,9 @@ HTTPS only, no inbound port) claims the task with its token, talks to the privat
 InfluxDB or PostgreSQL) with credentials from its own local secrets file, and sends back the listing or the
 imported file. The platform then ingests the file exactly like a direct import.
 
-Workers belong to one organisation and only see that organisation's tasks. Their tokens are stored hashed and can
-be disabled; tasks a worker does not finish within the lease go back to the queue."""
+Workers belong to one organisation and only see that organisation's tasks. Their tokens are stored hashed, can be
+disabled, expire (SAI_PLATFORM_MACHINE_TOKEN_DAYS) and rotate with an overlap (backend/auth.py "machine credentials");
+tasks a worker does not finish within the lease go back to the queue."""
 
 from __future__ import annotations
 
@@ -32,14 +33,18 @@ def _th(token: str) -> str:
 def create_worker(org_id: str, name: str) -> tuple[dict, str]:
     wid = "vpcw_" + uuid.uuid4().hex[:8]
     token = "sai_vpc_" + secrets.token_urlsafe(32)
+    from . import auth
     with db.conn() as c:
-        c.execute("INSERT INTO vpc_workers (id, org_id, name, token_hash, created, last_seen, disabled, info)"
-                  " VALUES (?,?,?,?,?,?,0,?)", (wid, org_id, (name or wid)[:80], _th(token), db.now(), None, "{}"))
+        c.execute("INSERT INTO vpc_workers (id, org_id, name, token_hash, created, last_seen, disabled, info, expires)"
+                  " VALUES (?,?,?,?,?,?,0,?,?)", (wid, org_id, (name or wid)[:80], _th(token), db.now(), None, "{}",
+                                                  auth.machine_expiry()))
     return {"id": wid, "name": name, "org_id": org_id}, token
 
 
 def workers(org_id: str | None) -> list[dict]:
-    q, a = "SELECT id, org_id, name, created, last_seen, disabled, info FROM vpc_workers", ()
+    from . import auth
+    q, a = ("SELECT id, org_id, name, created, last_seen, disabled, info, expires, prev_expires, rotated"
+            " FROM vpc_workers"), ()
     if org_id:
         q, a = q + " WHERE org_id=?", (org_id,)
     with db.conn() as c:
@@ -47,6 +52,7 @@ def workers(org_id: str | None) -> list[dict]:
     for r in rows:
         r["info"] = db.uj(r["info"], {})
         r["online"] = bool(r["last_seen"] and db.now() - r["last_seen"] < 90 and not r["disabled"])
+        auth.machine_status(r)
     return rows
 
 
@@ -56,12 +62,11 @@ def disable_worker(wid: str):
 
 
 def worker_from_token(token: str) -> dict | None:
-    with db.conn() as c:
-        r = c.execute("SELECT id, org_id, disabled FROM vpc_workers WHERE token_hash=?", (_th(token or ""),)).fetchone()
-        if not r or r["disabled"]:
-            return None
-        c.execute("UPDATE vpc_workers SET last_seen=? WHERE id=?", (db.now(), r["id"]))
-        return {"id": r["id"], "org_id": r["org_id"]}
+    """The worker of a token (current, or the previous one during a rotation's overlap); None: unknown, disabled or
+    expired."""
+    from . import auth
+    r = auth.machine_token("vpc_workers", token or "")
+    return {"id": r["id"], "org_id": r["org_id"], "which": r["which"]} if r else None
 
 
 def heartbeat(wid: str, info: dict):

@@ -28,6 +28,15 @@ from backend import apitokens, auth, connectors, db, mfa, sso  # noqa: E402
 db.init()
 
 
+@pytest.fixture(autouse=True)
+def _unverified_sso_domains(monkeypatch):
+    """These single sign-on tests use made-up email domains that no DNS can prove: they run with unverified domains
+    allowed (the pre-round-20 behaviour, SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS=allow). Domain proof itself:
+    tests/test_round20_security.py."""
+    from backend import config as _config
+    monkeypatch.setattr(_config, "SSO_UNVERIFIED_DOMAINS", "allow")
+
+
 def _client():
     from fastapi.testclient import TestClient
 

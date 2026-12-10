@@ -109,8 +109,9 @@ TRAIN_DEFAULTS = {
     "grad_clip": 2.0,             # gradient-norm clip; 0 = off
     "label_smoothing": 0.0,       # classification only
     "seed": 0,
-    "qat": "auto",                # auto (when INT8 loses > 1 point) | always | off
+    "qat": "auto",                # auto (INT8 loses > qat_min_drop on validation, or validation too small to tell) | always | off
     "qat_epochs": None,           # auto: max(5, epochs / 3)
+    "qat_min_drop": 0.01,         # auto: the INT8 loss worth fine-tuning for (metric units); sizes the hold-out check
 }
 OPTIMIZERS, SCHEDULES, QAT_MODES = ("adam", "adamw", "sgd"), ("cosine", "step", "constant"), ("auto", "always", "off")
 
@@ -150,6 +151,7 @@ def normalize_training(cfg: dict | None, epochs: int | None = None) -> dict:
     num("label_smoothing", float, 0.0, 0.5)
     num("seed", int, 0, 2 ** 31 - 1)
     num("qat_epochs", int, 1, 100, True)
+    num("qat_min_drop", float, 0.001, 1.0)
     out["extend_small_data"] = bool(out["extend_small_data"])
     return out
 

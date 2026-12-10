@@ -74,7 +74,15 @@ row until the lab resets it. Emulated and simulated results never calibrate late
 
 Installing an agent on a lab PC (`agent/install.sh`), writing `boards.json` (`board_agent.py init`), the
 `board_agent.py doctor` checklist and the first-board procedure: [LAB_SETUP.md](LAB_SETUP.md). The token can come
-from `$SAI_AGENT_TOKEN` instead of `--token`.
+from `$SAI_AGENT_TOKEN` instead of `--token`, or from a file (`--token-file`, `$SAI_AGENT_TOKEN_FILE`).
+
+Agent tokens expire (default 90 days). Every authenticated answer carries `X-SAI-Token-Expires` (epoch seconds);
+`X-SAI-Token-Rotate: due` means the token expires within the warning window, `replaced` that the agent used its
+previous token during a rotation overlap. An agent with a writable token file then calls
+`POST /api/agent/token/rotate` (no body; current token only, a replaced one answers 409; answers `{"id", "token",
+"expires", "previous_token_until"}`), writes the new token atomically and uses it; the old one keeps working for the
+overlap (default 168 h). Admins rotate with `POST /api/admin/agents/{id}/rotate {"overlap_hours"}` (Admin → Agents →
+Rotate).
 
 A `calibration` job (`POST /api/boards/{id}/calibrate`, farm admins) queues ordinary runs on one board, one per
 reference program (`backend/calibrate.py`). They carry `request.calibration = true`, `item`, `objective`, `macs`,

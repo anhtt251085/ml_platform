@@ -11,7 +11,9 @@
 
    It creates an organisation and an admin user in it, screenshots the empty states of the main pages, then walks
    the guide: lands on Getting started, picks a board with the keyboard, takes a sample, trains, waits for the
-   results (estimates when the server has no compiler) and finishes. Exit code 0 when every check passed. */
+   results (estimates when the server has no compiler) and finishes. Round 20: the in-app tours (first visit,
+   keyboard, Esc, Done, remembered on the server, replay from "Take the tour" at phone width; no horizontal scroll),
+   and the Onboarding tab of the Admin page with the funnel this run produced. Exit code 0 when every check passed. */
 const { chromium } = require("playwright");
 const fs = require("fs");
 const path = require("path");
@@ -56,6 +58,123 @@ async function noHorizontalScroll(page, what) {
   check(over <= 1, `${what}: no horizontal page scroll (overflow ${over}px)`);
 }
 
+// ---- round 20: in-app tours and the onboarding analytics view ----------------------------------------------------
+const TOUR_PAGES = [["#/boards", "boards"], ["#/automl", "automl"], ["#/studio", "studio"]];
+
+async function viewShot(page, name) {         // the tour card is fixed to the viewport: a viewport screenshot shows it
+  const f = path.join(OUT, `${name}.png`);
+  await page.screenshot({ path: f });
+  return f;
+}
+
+async function tourState(page) {
+  return (await (await page.request.get(`${BASE}/api/tours`)).json()).tours;
+}
+
+async function tourStep(page) {
+  return (await page.textContent(".tour-pop .tour-h")).replace(/\s+/g, " ").trim();
+}
+
+async function checkTourOpen(page, label, id) {
+  await page.waitForSelector(".tour-pop h2#tour-t", { timeout: 10000 });
+  check(await page.evaluate(() => !!(document.activeElement && document.activeElement.closest(".tour-pop"))), `${label} ${id} tour: focus moves into the tour card`);
+  check(await page.getAttribute(".tour-pop", "role") === "dialog" && !!(await page.getAttribute(".tour-pop", "aria-labelledby")), `${label} ${id} tour: a labelled dialog`);
+  // the page stays usable: the highlight ring takes no clicks
+  const free = await page.evaluate(() => {
+    const ring = document.querySelector(".tour-ring");
+    if (!ring || ring.hidden) return true;
+    const r = ring.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = Math.min(r.top + 12, window.innerHeight - 4);
+    const e = document.elementFromPoint(x, y);
+    return !!e && !e.closest(".tour-ring");
+  });
+  check(free, `${label} ${id} tour: the highlighted element can still be clicked`);
+  await noHorizontalScroll(page, `${label} ${id} tour`);
+}
+
+async function runToursFirstVisit(page, label) {
+  // a user's first visit starts the page's tour by itself; how it ends is remembered on the server
+  await page.goto(`${BASE}/#/boards`);
+  await checkTourOpen(page, label, "boards");
+  const first = await tourStep(page);
+  check(/1 of 4/.test(first), `boards tour skips the step whose button this role does not have (${first})`);
+  await viewShot(page, `${label}-tour-boards-1`);
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => /2 of/.test(document.querySelector(".tour-pop .tour-h").textContent));
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForFunction(() => /1 of/.test(document.querySelector(".tour-pop .tour-h").textContent));
+  check(true, "boards tour: arrow keys move next and back");
+  for (let i = 0; i < 8 && await page.locator(".tour-pop [data-tg='next']").count(); i++) await page.click(".tour-pop [data-tg='next']");
+  await viewShot(page, `${label}-tour-boards-last`);
+  await page.click(".tour-pop [data-tg='done']");
+  await page.waitForSelector(".tour-pop", { state: "detached" });
+  check((await tourState(page)).boards.status === "completed", "boards tour: Done is remembered as completed");
+
+  await page.goto(`${BASE}/#/automl`);
+  await checkTourOpen(page, label, "automl");
+  await viewShot(page, `${label}-tour-automl-1`);
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".tour-pop", { state: "detached" });
+  check((await tourState(page)).automl.status === "dismissed", "automl tour: Esc closes it and is remembered as dismissed");
+
+  await page.goto(`${BASE}/#/studio`);
+  await checkTourOpen(page, label, "studio");
+  await page.click(".tour-pop [data-tg='next']");
+  await viewShot(page, `${label}-tour-studio-2`);
+  await page.click(".tour-pop [data-tg='close']");
+  await page.waitForSelector(".tour-pop", { state: "detached" });
+
+  // seen once: not shown again on the next visit
+  await page.goto(`${BASE}/#/data`);
+  await page.goto(`${BASE}/#/boards`);
+  await page.waitForSelector("#farm-boards");
+  await page.waitForTimeout(1500);
+  check(await page.locator(".tour-pop").count() === 0, "a finished tour does not start again by itself");
+}
+
+async function runToursReplay(page, label) {
+  // "Take the tour" next to Help replays it (here at phone width: the card docks at the bottom)
+  for (const [hash, id] of TOUR_PAGES) {
+    await page.goto(`${BASE}/${hash}`);
+    await page.waitForSelector(`#main [data-tour='${id}']`);
+    await page.waitForTimeout(700);                      // past the first-visit check
+    if (await page.locator(".tour-pop").count() === 0) await page.click(`#main [data-tour='${id}']`);
+    await checkTourOpen(page, label, id);
+    await page.keyboard.press("ArrowRight");
+    await page.waitForTimeout(300);
+    await noHorizontalScroll(page, `${label} ${id} tour step 2`);
+    await viewShot(page, `${label}-tour-${id}`);
+    await page.keyboard.press("Escape");
+    await page.waitForSelector(".tour-pop", { state: "detached" });
+  }
+  // from Getting started: the link opens the page and starts its tour
+  await page.goto(`${BASE}/#/start`);
+  await page.click("#main .page-h [data-tour='automl']");
+  await page.waitForURL(/#\/automl$/);
+  await checkTourOpen(page, label, "automl (from Getting started)");
+  await page.keyboard.press("Escape");
+}
+
+async function checkAnalytics(page, label) {
+  // the organisation admin's Onboarding tab: the funnel this run walked through, and the user's own progress
+  const r = await (await page.request.get(`${BASE}/api/admin/onboarding`)).json();
+  const by = Object.fromEntries(r.steps.map((s) => [s.event, s.users]));
+  check(["shown", "started", "board", "data", "train_started", "train_finished", "results_viewed", "finished"].every((k) => by[k] === 1),
+    `funnel: every step reached once (${JSON.stringify(by)})`);
+  check(r.by_board.length === 1 && r.by_board[0].key === BOARD && r.by_data[0].key === `sample: ${SAMPLE}`, "funnel: by board and by sample");
+  check(r.users_progress && r.users_progress.some((u) => u.furthest === "finished" && u.trained), "funnel: the user's progress for their admin");
+  const csv = await page.request.get(`${BASE}/api/admin/onboarding/export`);
+  check(csv.ok() && csv.headers()["content-type"].startsWith("text/csv") && (await csv.text()).includes("funnel,train_finished,1"), "funnel CSV export");
+  await page.goto(`${BASE}/#/admin`);
+  await page.waitForSelector("button.tab[data-t='onboarding']");
+  await page.click("button.tab[data-t='onboarding']");
+  await page.waitForSelector("table.funnel tbody tr");
+  check(await page.locator("table.funnel tbody tr").count() === 8, "admin Onboarding tab shows the funnel");
+  await page.waitForTimeout(300);
+  await noHorizontalScroll(page, `${label} admin onboarding`);
+  await shot(page, `${label}-admin-onboarding`);
+}
+
 (async () => {
   const browser = await chromium.launch();
   const ctxApi = await browser.newContext();
@@ -83,6 +202,9 @@ async function noHorizontalScroll(page, what) {
         const es = await page.locator(".empty-state, .callout.info:has(a[href^='/docs/getting-started'])").count();
         check(help > 0, `${name}: links to the getting-started guide`);
         if (name !== "boards" || await page.locator(".empty-state").count()) check(es > 0, `${name}: empty state with help`);
+        if (["automl", "boards", "studio"].includes(name)) {    // the first visit starts the page's tour by itself
+          check(await page.waitForSelector(".tour-pop", { timeout: 8000 }).then(() => true).catch(() => false), `${name}: its tour starts on the first visit`);
+        }
         await shot(page, `${label}-empty-${name}`);
       }
       const doc = await ctx.request.get(`${BASE}/docs/getting-started`);
@@ -118,6 +240,9 @@ async function noHorizontalScroll(page, what) {
         "results: flash against the board budget (or why it is unknown)");
       check(await page.locator(".nexts .next").count() === 4, "results: next steps");
       await shot(page, `${label}-04-results`);
+      // tours: forget the starts of the empty-state visits above, then walk them as a first visit
+      for (const [, id] of TOUR_PAGES) await page.request.put(`${BASE}/api/tours`, { data: { tour: id, status: "new" } });
+      await runToursFirstVisit(page, label);
     } else {
       for (const [hash, name, wait] of [["#/start", "results", "h2:has-text('Your first model on')"], ["#/projects", "projects", "#samples"], ["#/", "dashboard", "h1"]]) {
         await page.goto(`${BASE}/${hash}`);
@@ -154,7 +279,18 @@ async function noHorizontalScroll(page, what) {
       await page.goto(`${BASE}/#/`);
       await page.waitForSelector("h1");
       check(await page.locator(".onb-banner").count() === 0, "no guide banner after finishing");
+      await runToursReplay(page, label);
+      await checkAnalytics(page, label);
     }
+    await ctx.close();
+  }
+  {                                                     // the Onboarding tab at desktop width
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 });
+    const page = await ctx.newPage();
+    page.on("pageerror", (e) => errors.push(`admin: ${e.message}`));
+    await signIn(page, who);
+    await page.waitForSelector("h1");
+    await checkAnalytics(page, "desktop");
     await ctx.close();
   }
   check(errors.length === 0, `no page errors${errors.length ? ": " + errors.join(" | ") : ""}`);

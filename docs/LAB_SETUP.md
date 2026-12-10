@@ -49,8 +49,10 @@ Without board flags (and without `--boards FILE`) the installer asks for each fi
 3. creates a venv with `numpy`, `pyserial`, `pyocd`;
 4. lists the cross toolchains and probe tools it finds;
 5. writes `/etc/sai-agent/boards.json` (`board_agent.py init`, validated against the harness ports);
-6. stores the server URL and token in `/etc/sai-agent/agent.env` (mode 600, root only; the token never appears on
-   a command line);
+6. stores the server URL in `/etc/sai-agent/agent.env` (mode 600, root only) and the token in
+   `/etc/sai-agent/token/agent.token` (mode 600, owned by the service user, `SAI_AGENT_TOKEN_FILE`), so the agent can
+   rotate its own token before it expires (90 days by default, see [OPERATIONS.md](OPERATIONS.md)); the token never
+   appears on a command line;
 7. registers the boards once (`board_agent.py register`) so a wrong URL or token fails now, not later;
 8. installs and starts the `sai-agent` systemd service (user = the sudo caller, added to `dialout`);
 9. runs `board_agent.py doctor` and stops with a list of fixes if anything fails.

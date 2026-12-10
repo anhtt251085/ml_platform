@@ -268,6 +268,53 @@ MIGRATIONS.append("""
     CREATE INDEX onboarding_org_i ON onboarding(org_id);
     """)
 
+# onboarding analytics, tours and welcome email (round 20): first-party funnel events (the first time each user reached
+# each step: one row per (user, event), detail JSON with the board / data kind / sample; swept after
+# SAI_PLATFORM_ONBOARDING_EVENTS_DAYS), per-user in-app tour state (seen / completed / dismissed), the mail outbox
+# (sent by the maintenance loop with retries; `dedupe` makes a second welcome for the same user insert nothing) and
+# per-user mail preferences (opt-out)
+MIGRATIONS.append("""
+    CREATE TABLE onboarding_events (user_id TEXT, org_id TEXT, event TEXT, detail TEXT, ref TEXT, ts REAL);
+    CREATE UNIQUE INDEX onboarding_events_u ON onboarding_events(user_id, event);
+    CREATE INDEX onboarding_events_org_i ON onboarding_events(org_id, ts);
+    CREATE INDEX onboarding_events_ts_i ON onboarding_events(ts);
+    CREATE TABLE ui_tours (user_id TEXT, tour TEXT, status TEXT, updated REAL, PRIMARY KEY (user_id, tour));
+    CREATE TABLE mail_outbox (id TEXT PRIMARY KEY, dedupe TEXT, user_id TEXT, org_id TEXT, kind TEXT, subject TEXT,
+                              body_text TEXT, body_html TEXT, status TEXT, attempts INTEGER DEFAULT 0, next_try REAL,
+                              last_error TEXT, created REAL, sent REAL);
+    CREATE UNIQUE INDEX mail_outbox_dedupe_u ON mail_outbox(dedupe);
+    CREATE INDEX mail_outbox_due_i ON mail_outbox(status, next_try);
+    CREATE TABLE user_prefs (user_id TEXT PRIMARY KEY, mail_opt_out INTEGER DEFAULT 0, updated REAL);
+    """)
+
+
+# security review 2 (round 20, docs/THREAT_MODEL.md): idle timeout of browser sessions (last activity, refreshed at
+# most every few minutes; a stricter per-organisation limit), expiring and rotating lab-agent / VPC-worker tokens
+# (the previous token keeps working until prev_expires: running agents switch over), and single sign-on email domains
+# proven by a DNS TXT record (one organisation per verified domain)
+MIGRATIONS.append("""
+    ALTER TABLE sessions ADD COLUMN last_seen REAL;
+    CREATE INDEX sessions_user_i ON sessions(user_id);
+    ALTER TABLE org_security ADD COLUMN session_idle_minutes INTEGER;
+    ALTER TABLE agents ADD COLUMN expires REAL;
+    ALTER TABLE agents ADD COLUMN prev_token_hash TEXT;
+    ALTER TABLE agents ADD COLUMN prev_expires REAL;
+    ALTER TABLE agents ADD COLUMN rotated REAL;
+    CREATE INDEX agents_token_i ON agents(token_hash);
+    CREATE INDEX agents_prev_token_i ON agents(prev_token_hash);
+    ALTER TABLE vpc_workers ADD COLUMN expires REAL;
+    ALTER TABLE vpc_workers ADD COLUMN prev_token_hash TEXT;
+    ALTER TABLE vpc_workers ADD COLUMN prev_expires REAL;
+    ALTER TABLE vpc_workers ADD COLUMN rotated REAL;
+    CREATE INDEX vpc_workers_token_i ON vpc_workers(token_hash);
+    CREATE INDEX vpc_workers_prev_token_i ON vpc_workers(prev_token_hash);
+    CREATE TABLE sso_domains (org_id TEXT, domain TEXT, token TEXT, status TEXT, created REAL, created_by TEXT,
+                              verified REAL, verified_by TEXT, method TEXT, legacy_until REAL, checked REAL,
+                              last_error TEXT, PRIMARY KEY (org_id, domain));
+    CREATE INDEX sso_domains_domain_i ON sso_domains(domain);
+    CREATE UNIQUE INDEX sso_domains_verified_u ON sso_domains(domain) WHERE status='verified';
+    """)
+
 
 def postgres() -> bool:
     return bool(config.DB_URL)

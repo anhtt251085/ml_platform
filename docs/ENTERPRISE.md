@@ -43,9 +43,34 @@ SAML needs no secret (the IdP certificates are public).
    organisation, its admins included. **Platform admins (admins of the SAI organisation) are excepted**: the
    break-glass path when an identity provider is down. Turning SSO off (`enabled: false`) lifts the requirement.
 
-An email domain belongs to one organisation: enabling OIDC or SAML with a domain another organisation already uses
-for enabled single sign-on is refused (409); a platform admin moves a domain by disabling the other organisation's
-configuration. Ownership of a domain is not proven (no DNS record): platform admins check new SSO domains.
+### Verified domains (round 20)
+
+An organisation must **prove it owns an email domain** before single sign-on uses it. Every domain listed in the
+OIDC or SAML configuration (or added with `POST /api/org/sso/domains {"domain"}`) gets a random token; Admin →
+Security & SSO → *Verified domains* shows the record to publish:
+
+    _sai-verify.example.com.  TXT  "sai-domain-verification=<token>"
+
+*Verify* (`POST /api/org/sso/domains/verify {"domain"}`, rate-limited like other outbound fetches) looks the record
+up in DNS (stdlib resolver over UDP with TCP fallback, or `dnspython` when installed; servers from
+`/etc/resolv.conf` or `SAI_PLATFORM_DNS_SERVERS`). Audit: `sso_domain_verified`, `sso_domain_verify_failed`.
+
+- Only a verified domain is used for SSO discovery on the sign-in page, for just-in-time creation of new members
+  (an unverified domain answers 403 "is not a verified domain of this organisation"; existing members already
+  linked or matched by email can still sign in) and for *Require single sign-on* (it needs at least one usable
+  domain).
+- A domain is verified by **one organisation at most** (unique in the database). Configuring a domain another
+  organisation has verified is refused (409); unproven claims by several organisations can coexist and route
+  nobody.
+- Platform admins can mark a domain verified by hand (`POST /api/admin/sso-domains/verify {"org_id", "domain",
+  "move", "note"}`, session only); moving a domain verified by another organisation needs `"move": true`. Audited
+  as `sso_domain_verified` (`by_platform_admin`) in the target organisation and `sso_domain_moved` in the previous
+  owner's log.
+- **Migration**: domains of SSO configurations that were enabled before the upgrade are kept as *legacy* and keep
+  working for `SAI_PLATFORM_SSO_LEGACY_DOMAIN_DAYS` (default 30) days, so admins can publish the record; after that
+  they stop routing until verified. `SAI_PLATFORM_SSO_UNVERIFIED_DOMAINS=allow` restores the old behaviour (an
+  unverified domain works if no other organisation verified it); the default is `deny`.
+- A verified domain is not re-checked later: removing the TXT record does not un-verify it.
 
 `PUT /api/org/sso` `{issuer, client_id, client_secret, domains: ["example.com"], default_role, enabled}`;
 `GET /api/org/security` (config without the secret, policy, redirect URI); `PUT /api/org/security`
@@ -294,6 +319,14 @@ Create on the Security page or `POST /api/me/tokens {"name": "nightly CI", "scop
   token of the organisation (`GET /api/admin/tokens`, `POST /api/admin/tokens/{id}/revoke`).
 - Audit: `api_token_created`, `api_token_revoked`, and `api_token_used` (method, path, scope, token name, client
   address) for **every request with a token that changes something** (any method but GET / HEAD / OPTIONS).
+- Round 20: **changing your password** ends your other sessions and, by default, revokes all your API tokens
+  (`POST /api/me/password {"old", "new", "revoke_tokens": true}`; untick *Also revoke my API tokens* to keep them).
+  An organisation admin's **password reset** (`POST /api/admin/users/{uid}/password {"password"}`, audited
+  `password_reset_by_admin`), **disabling a user** and **SCIM de-provisioning** always end every session and revoke
+  every API token of the user.
+- Sessions end after `SAI_PLATFORM_SESSION_IDLE_MINUTES` (default 720 = 12 h) without activity, and after 7 days in
+  any case; an organisation can set a stricter idle limit in Admin → Security & SSO (`session_idle_minutes`, 5 min
+  to the platform value). The web app returns to the sign-in page with the reason.
 
 Example (CI):
 
@@ -352,3 +385,10 @@ deletes, mapping changes, the last-admin guard), and a de-provisioned user refus
 client address with and without trusted proxies (forged X-Forwarded-For, IPv6, ports, mapped IPv4), normalisation,
 enforcement for sessions, API tokens and password / SAML sign-in, the lock-out confirmation, platform-admin clearing
 and the break-glass switch.
+
+`tests/test_round20_security.py`: idle session timeout (idle / expired 401 headers, the last-seen refresh
+throttle, the client idle hint, stricter organisation limits), password change and admin reset revoking API tokens,
+disabling and SCIM de-provisioning cutting tokens, lab-agent and VPC-worker token expiry, warnings, migration and
+rotation with an overlap window (including a real agent rotating itself over HTTP), the atomic rate-limit counter
+under threads and processes, and SSO domain verification with a fake DNS resolver and a fake DNS server (UDP, TCP
+fallback, CNAME), verified-domain exclusivity, manual verification and the legacy-domain migration.

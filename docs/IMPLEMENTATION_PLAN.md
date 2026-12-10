@@ -39,7 +39,7 @@ Rules that already hold in v0.1 and must stay:
 |---|---|
 | Model pool | 11 built-in model types in 7 domains, three sizes each, all SAI-legal; researcher templates (draft/published) |
 | Data | CSV windowing per recording, NPZ, HTTPS fetch, synthetic demo data per type, data summary + warnings |
-| Training | Classification, regression, anomaly autoencoder; BatchNorm folded at export; QAT when INT8 loses more than 1 % (chosen on validation) |
+| Training | Classification, regression, anomaly autoencoder; BatchNorm folded at export; QAT when INT8 loses more than 1 point on validation or validation is too small to tell (< 299 windows), kept only when its INT8 is better there or tied with a lower cross-entropy (round 20, `backend/qat_rule.py`) |
 | Quantization | Calibrated per-tensor activations, per-channel weights, QDQ ONNX that SAI imports (1-D and 2-D, residual Add) |
 | SAI | Plan search over objectives × boards + explore space; board budgets from SAI profiles; goal-based selection; compile + verify; host build for exact accuracy |
 | Package | SAI build + `sai_app.h` (integer-only Q16 input quantization, decode) + example main + model card + report |

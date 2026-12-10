@@ -15,6 +15,16 @@ import numpy as np
 from .base import Unsupported, file_hash, read_meta, write_meta
 
 
+def _elasticnet_penalty() -> dict:
+    """scikit-learn 1.8 made l1_ratio alone select the elastic-net penalty and deprecated `penalty` (removed in
+    1.10); older versions ignore l1_ratio unless penalty="elasticnet" is given."""
+    import re
+
+    import sklearn
+    m = re.match(r"(\d+)\.(\d+)", sklearn.__version__)
+    return {} if m and (int(m[1]), int(m[2])) >= (1, 8) else {"penalty": "elasticnet"}
+
+
 def _make(family: str, classification: bool, cfg: dict, seed: int, threads: int):
     if family == "dummy":
         from sklearn.dummy import DummyClassifier, DummyRegressor
@@ -26,8 +36,8 @@ def _make(family: str, classification: bool, cfg: dict, seed: int, threads: int)
     if family == "elastic_net":
         from sklearn.linear_model import ElasticNet, LogisticRegression
         if classification:
-            return LogisticRegression(penalty="elasticnet", solver="saga", C=cfg.get("C", 1.0),
-                                      l1_ratio=cfg.get("l1_ratio", 0.5), max_iter=3000, random_state=seed)
+            return LogisticRegression(solver="saga", C=cfg.get("C", 1.0), l1_ratio=cfg.get("l1_ratio", 0.5),
+                                      max_iter=3000, random_state=seed, **_elasticnet_penalty())
         return ElasticNet(alpha=cfg.get("alpha", 0.01), l1_ratio=cfg.get("l1_ratio", 0.5), max_iter=5000)
     if family in ("random_forest", "extra_trees"):
         from sklearn import ensemble as E
