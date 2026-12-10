@@ -505,6 +505,8 @@ def test_sso_users_are_welcomed_at_their_first_sign_in(monkeypatch):
     org, _, _ = _org(c)
     dom = f"sso-{uuid.uuid4().hex[:6]}.test"
     cfg = {"domains": [dom], "default_role": "engineer"}
+    from backend import ssodomains            # new accounts at sign-in need a verified domain (round 20 security)
+    ssodomains.mark_verified(org["id"], dom, "test")
     u = sso.provision(org["id"], cfg, "https://idp.test", {"sub": "s1", "email": f"jit@{dom}", "name": "Jit"})
     assert [r["kind"] for r in _outbox(u["id"])] == ["welcome"] and "first signed in" in _outbox(u["id"])[0]["body_text"]
     sso.provision(org["id"], cfg, "https://idp.test", {"sub": "s1", "email": f"jit@{dom}"})
