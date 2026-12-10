@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 import zipfile
 from pathlib import Path
 
@@ -69,8 +70,14 @@ def workload(name: str, models: list[dict], target: str, budgets: dict) -> str:
 
 
 def run(cmd: list[str], cwd: Path, timeout: int = 1800) -> subprocess.CompletedProcess:
-    return subprocess.run([LAUNCHER, *cmd], capture_output=True, text=True, timeout=timeout, cwd=cwd,
-                          env=sai_engine._env())
+    t0 = time.monotonic()
+    try:
+        return subprocess.run([LAUNCHER, *cmd], capture_output=True, text=True, timeout=timeout, cwd=cwd,
+                              env=sai_engine._env())
+    finally:
+        if cmd and cmd[0] in ("eval-bundle", "compile"):     # usage meter: a SAI build of the running job
+            from . import metering
+            metering.note_compile(time.monotonic() - t0)
 
 
 def summarize(bundle: dict, models: list[dict], target: str, budgets: dict) -> dict:

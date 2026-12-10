@@ -11,7 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from xml.etree.ElementTree import ParseError as ET_ERRORS
-from .. import auth, config, connectors, data, pipeline, recordings, store, vpc
+from .. import auth, config, connectors, data, pipeline, ratelimit, recordings, store, vpc
 from ..web import _bad, _own, app
 from .datasets import _tpl
 
@@ -72,7 +72,7 @@ def connector_delete(cid: str, u: dict = Depends(auth.current)):
     return {"ok": True}
 
 
-@app.post("/api/connectors/{cid}/test")
+@app.post("/api/connectors/{cid}/test", dependencies=[Depends(ratelimit.per_user("fetch"))])
 async def connector_test(cid: str, u: dict = Depends(auth.current)):
     c = await run_in_threadpool(_con, cid, u)
     if c["config"].get("via_worker"):
@@ -83,7 +83,7 @@ async def connector_test(cid: str, u: dict = Depends(auth.current)):
         return {"ok": False, "detail": str(e)}
 
 
-@app.get("/api/connectors/{cid}/browse")
+@app.get("/api/connectors/{cid}/browse", dependencies=[Depends(ratelimit.per_user("fetch"))])
 async def connector_browse(cid: str, prefix: str = "", u: dict = Depends(auth.current)):
     c = await run_in_threadpool(_con, cid, u)
     if c["config"].get("via_worker"):
@@ -218,7 +218,7 @@ def _import_direct(c: dict, b: "ConnImportIn", u: dict):
     return _ingest_connector(c, b, raw, fname, u)
 
 
-@app.post("/api/connectors/{cid}/import")
+@app.post("/api/connectors/{cid}/import", dependencies=[Depends(ratelimit.per_user("fetch"))])
 async def connector_import(cid: str, body: dict, u: dict = Depends(auth.current)):
     c = await run_in_threadpool(_con, cid, u)
     b = ConnImportIn(**{("as_" if k == "as" else k): v for k, v in body.items()})

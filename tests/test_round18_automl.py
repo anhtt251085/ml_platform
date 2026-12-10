@@ -35,7 +35,7 @@ from .test_automl_now import _rul_csv, _seq_cfg  # noqa: E402  (also registers t
 
 
 def test_engine_version():
-    assert __version__ == "0.19.0"
+    assert tuple(int(x) for x in __version__.split(".")) >= (0, 19, 0)
 
 
 # ---- the QAT keep rule ---------------------------------------------------------------------------------------------
@@ -109,8 +109,9 @@ def test_qat_kept_only_when_its_int8_is_better():
 def test_qat_auto_off_always():
     y = np.array([0, 1] * 10)
     good, half = _onehot(y), _onehot(np.array([0, 0] * 10))
-    ad = _FakeAd(good, good, good)                          # INT8 loses nothing: auto does not fine-tune
-    rec, kept = _step(ad, y)
+    y4 = np.array([0, 1] * 200)                             # INT8 loses nothing on a hold-out large enough to tell
+    ad = _FakeAd(_onehot(y4), _onehot(y4), _onehot(y4))     # (round 19: smaller hold-outs fine-tune and compare)
+    rec, kept = _step(ad, y4)
     assert not rec["ran"] and kept is None and "not needed" in rec["reason"] and ad.calls == 0
     ad = _FakeAd(good, half, good)
     rec, kept = _step(ad, y, q={"qat": "off"})
@@ -164,8 +165,9 @@ def test_qat_never_makes_the_decision_int8_worse():
     for _ in range(60):
         outs = [rng.dirichlet(np.ones(3), 40) for _ in range(3)]
         rec, kept = _step(_FakeAd(*outs), y, q={"qat": "always", "qat_epochs": 1}, k=3)
-        if kept is not None:
-            assert rec["decide_qat"] > rec["decide_ptq"]
+        if kept is not None:                                # round 19: a tie is kept only with a lower cross-entropy
+            assert rec["decide_qat"] > rec["decide_ptq"] or (rec["decide_qat"] == rec["decide_ptq"]
+                                                             and rec["decide_nll_qat"] < rec["decide_nll_ptq"])
         else:
             assert not rec.get("kept")
 

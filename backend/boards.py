@@ -291,8 +291,8 @@ def claim(agent_id: str) -> dict | None:
                 if allowed and kind not in allowed:
                     continue
                 now = db.now()
-                cur = c.execute("UPDATE hil_runs SET status='running', board_id=?, updated=? WHERE id=? AND"
-                                " status='queued'", (b["id"], now, cand["id"]))
+                cur = c.execute("UPDATE hil_runs SET status='running', board_id=?, updated=?, started=? WHERE id=?"
+                                " AND status='queued'", (b["id"], now, now, cand["id"]))
                 if cur.rowcount != 1:            # taken by another agent meanwhile
                     continue
                 bc = c.execute("UPDATE boards SET status='busy' WHERE id=? AND status='idle'", (b["id"],))
@@ -301,7 +301,7 @@ def claim(agent_id: str) -> dict | None:
                               (cand["board_id"], now, cand["id"]))
                     break
                 run = db.row(cand)
-                run["board_id"], run["status"], run["updated"] = b["id"], "running", now
+                run["board_id"], run["status"], run["updated"], run["started"] = b["id"], "running", now, now
                 run["request"] = db.uj(run["request"], {})
                 return run
     return None
@@ -361,8 +361,9 @@ def complete(rid: str, result: dict, agent_id: str | None = None):
         except (TypeError, ValueError):
             result["outputs_match"] = False
     status = "succeeded" if result.get("ok", True) and result.get("outputs_match", expected is None) else "failed"
+    ended = db.now()
     with db.conn() as c:
-        c.execute("UPDATE hil_runs SET status=?, result=?, updated=? WHERE id=?", (status, db.j(result), db.now(), rid))
+        c.execute("UPDATE hil_runs SET status=?, result=?, updated=? WHERE id=?", (status, db.j(result), ended, rid))
         if status == "succeeded":
             c.execute("UPDATE boards SET status='idle', fail_count=0 WHERE id=?", (run["board_id"],))
         else:   # a board that fails QUARANTINE_AFTER runs in a row leaves service until the lab resets it
@@ -388,6 +389,9 @@ def complete(rid: str, result: dict, agent_id: str | None = None):
             c.execute("INSERT INTO measurements VALUES (?,?,?,?,?,?,?)",
                       (run["target"], req["plan_digest"], int(result["cycles"]), result.get("stack_painted"),
                        run["board_id"], rid, db.now()))
+    if run["status"] == "running":          # usage meter: board time from the claim to this result (once per run)
+        from . import metering
+        metering.board_run_ended(run, kind, ended)
     return get_run(rid)
 
 

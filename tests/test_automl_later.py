@@ -39,7 +39,9 @@ def nas_study(tmp_path_factory):
     aml = AutoML("sequence_classification", study="nas", root=str(tmp_path_factory.mktemp("nas")), models=["nas1d"],
                  search={"max_trials": 12, "sampler": "evolution", "startup_random_trials": 5,
                          "evolution": {"population": 6, "tournament": 3, "fidelity": 0.5}},
-                 quantization={"mode": "ptq", "research_bits": [4]}, execution={"backend": "inline"})
+                 # qat off: these tests are about search, label review and robustness; with QAT (round 19's auto
+                 # fine-tunes on small hold-outs) the INT8 ranking, so the shortlisted configs, change with it
+                 quantization={"mode": "ptq", "research_bits": [4], "qat": "off"}, execution={"backend": "inline"})
     aml.fit(h["X"], y, classes=h["classes"], groups=h["groups"])
     return aml, h, y, flip
 

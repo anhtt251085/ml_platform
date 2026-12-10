@@ -59,6 +59,54 @@ def test_seed_changes_training_and_is_reproducible():
     assert run(1) == run(1) and run(1) != run(2)
 
 
+def test_seed_reproduces_while_another_thread_uses_torch_rng():
+    """Jobs train in threads of one worker process: a seeded run must not depend on torch's process-wide RNG, which
+    other jobs draw from (and reseed) concurrently - initial weights, augmentation noise and dropout masks."""
+    import threading
+
+    import torch
+    X, y, idx, spec = _toy()
+    spec = trainer.build_spec([{"op": "conv", "out": 4, "k": 3}, {"op": "gap"}, {"op": "dropout", "p": 0.3}],
+                              X, "classification", 2)
+    run = lambda seed: trainer.train(spec, X, y, idx, "classification",  # noqa: E731
+                                     cfg=trainer.normalize_training({"seed": seed, "extend_small_data": False}, 3))[1]
+    ref, stop = run(1), threading.Event()
+
+    def other_job():
+        while not stop.is_set():
+            torch.randn(512)
+            torch.manual_seed(123)
+    t = threading.Thread(target=other_job)
+    t.start()
+    try:
+        runs = [run(1) for _ in range(3)]
+    finally:
+        stop.set()
+        t.join()
+    assert all(r == ref for r in runs)
+
+
+@pytest.mark.parametrize("layers", [
+    [{"op": "conv", "out": 4, "k": 3}, {"op": "residual", "k": 3}, {"op": "gap"}, {"op": "fc", "out": 8}],
+    [{"op": "lstm", "units": 8}, {"op": "fc", "out": 6}],
+    [{"op": "gru", "units": 8, "sequences": True}, {"op": "attention", "heads": 2}, {"op": "layernorm"}, {"op": "gap"}],
+])
+def test_seeded_init_covers_every_random_parameter(layers):
+    """seeded_init redraws every randomly initialised parameter: the global RNG state does not leak into a net."""
+    import torch
+
+    from backend import archspec
+    X, _, _, _ = _toy()
+    spec = trainer.build_spec(layers, X, "classification", 3)
+    nets = []
+    for global_seed in (1, 2):
+        torch.manual_seed(global_seed)
+        nets.append(archspec.seeded_init(archspec.SpecNet(spec), torch.Generator().manual_seed(7)).state_dict())
+    assert nets[0].keys() == nets[1].keys()
+    assert all(torch.equal(nets[0][k], nets[1][k]) for k in nets[0]), [k for k in nets[0]
+                                                                         if not torch.equal(nets[0][k], nets[1][k])]
+
+
 def test_small_data_extension_can_be_turned_off():
     X, y, idx, spec = _toy()
     _, auto = trainer.train(spec, X, y, idx, "classification", cfg=trainer.normalize_training({"patience": 0}, 3))

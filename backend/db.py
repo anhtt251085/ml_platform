@@ -236,6 +236,38 @@ MIGRATIONS.append("""
     ALTER TABLE jobs ADD COLUMN request_id TEXT;
     """)
 
+# security review (round 19): request rate limits shared by every API process and machine (backend/ratelimit.py):
+# one row per counted request, sliding window per key
+MIGRATIONS.append("""
+    CREATE TABLE rate_hits (key TEXT, ts REAL);
+    CREATE INDEX rate_hits_i ON rate_hits(key, ts);
+    CREATE INDEX rate_hits_ts_i ON rate_hits(ts);
+    """)
+
+
+# usage metering and billing (round 19, docs/BILLING.md): append-only usage events, one per (meter, source event) -
+# a retry, a second worker or a second machine recording the same thing inserts nothing; the billing period (UTC
+# month) is stored with the event (an event for a period already closed is booked into the next open one); closed
+# periods keep their frozen statement; board runs keep the time a board claimed them (board minutes)
+MIGRATIONS.append("""
+    CREATE TABLE usage_events (id INTEGER PRIMARY KEY AUTOINCREMENT, org_id TEXT, meter TEXT, dim TEXT, value REAL,
+                               ts REAL, day TEXT, period TEXT, source_id TEXT, project_id TEXT, job_id TEXT,
+                               detail TEXT, created REAL);
+    CREATE UNIQUE INDEX usage_events_u ON usage_events(meter, source_id);
+    CREATE INDEX usage_events_org_i ON usage_events(org_id, period, meter);
+    CREATE TABLE billing_periods (org_id TEXT, period TEXT, closed REAL, closed_by TEXT, statement TEXT,
+                                  PRIMARY KEY (org_id, period));
+    ALTER TABLE hil_runs ADD COLUMN started REAL;
+    """)
+
+
+# customer onboarding (round 19): the guided first-run flow's state, one row per user (board, data, first project,
+# dismissed / completed); JSON in `state` so later steps need no migration
+MIGRATIONS.append("""
+    CREATE TABLE onboarding (user_id TEXT PRIMARY KEY, org_id TEXT, state TEXT, created REAL, updated REAL);
+    CREATE INDEX onboarding_org_i ON onboarding(org_id);
+    """)
+
 
 def postgres() -> bool:
     return bool(config.DB_URL)

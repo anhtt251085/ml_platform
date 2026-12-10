@@ -94,6 +94,21 @@ def _clean_domains(v) -> list[str]:
     return sorted(set(out))
 
 
+def check_domains_free(org_id: str, domains: list[str]):
+    """An email domain routes sign-in (`for_email`) to one organisation's identity provider: refuse a domain that
+    another organisation already uses for enabled single sign-on (OIDC or SAML). Without this, a second organisation
+    could list a victim organisation's domain and the sign-in page could send its members to an attacker's IdP."""
+    with db.conn() as c:
+        rows = [db.row(r) for r in c.execute("SELECT org_id, sso_enabled, sso_config, saml_enabled, saml_config"
+                                             " FROM org_security WHERE org_id<>? AND (sso_enabled=1 OR saml_enabled=1)",
+                                             (org_id,))]
+    taken = sorted({d for r in rows for en, col in (("sso_enabled", "sso_config"), ("saml_enabled", "saml_config"))
+                    if r[en] for d in (db.uj(r[col], {}) or {}).get("domains", []) if d in domains})
+    if taken:
+        raise SSOError(f"{', '.join(taken)} already used for single sign-on by another organisation; ask SAI "
+                       "support to move the domain", 409)
+
+
 def set_config(org_id: str, by: str, body: dict) -> dict:
     """Save the OIDC configuration. A new client secret is needed when the issuer changes."""
     issuer = str(body.get("issuer") or "").strip()
@@ -110,6 +125,8 @@ def set_config(org_id: str, by: str, body: dict) -> dict:
     if role not in JIT_ROLES:
         raise SSOError(f"the default role must be one of {', '.join(JIT_ROLES)}")
     enabled = bool(body.get("enabled", True))
+    if enabled:
+        check_domains_free(org_id, domains)
     old = config(org_id)
     from .connectors import _fernet
     blob = _row(org_id).get("sso_secret")

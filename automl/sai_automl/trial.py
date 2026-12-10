@@ -12,6 +12,7 @@ Run in a subprocess by the local executor (`python -m sai_automl.worker spec.jso
 from __future__ import annotations
 
 import json
+import math
 import os
 import resource
 import time
@@ -211,6 +212,69 @@ def weight_note(cand, ad, weight) -> str | None:
 
 
 QAT_MIN_DROP = 0.01          # auto: fine-tune when INT8 loses more than this (metric units; relative for errors)
+QAT_CONFIDENCE = 0.95        # round 19: how sure auto must be that INT8 loses at most qat_min_drop before it skips
+
+
+def qat_min_windows(threshold: float, confidence: float = QAT_CONFIDENCE) -> int:
+    """Fewest held-out windows on which "no INT8 loss seen" bounds the true loss by `threshold` at `confidence`:
+    with n windows and no loss seen, the loss can still be up to 1 - (1 - c)^(1/n) (~3/n). Below this size the
+    decision part cannot resolve the threshold (0.01 -> 299 windows)."""
+    if threshold <= 0:
+        return 1 << 62
+    if threshold >= 1:
+        return 1
+    return int(math.ceil(math.log(1.0 - confidence) / math.log1p(-threshold)))
+
+
+def qat_trigger(mode: str, drop_d, n_decide: int, threshold: float) -> tuple:
+    """Round 19: whether to fine-tune; (run, reason). auto fine-tunes when INT8 loses more than `threshold` on the
+    decision part (the held-out early-stopping part), and also when that part has fewer than
+    qat_min_windows(threshold) windows: too few to see such a loss (round 18 skipped there and missed most of the
+    cases where QAT helps on small data). It skips only when a large enough decision part shows a loss within the
+    threshold. (INT8-vs-float agreement on the fit part is no substitute: the network fits those windows confidently,
+    so it overstates the agreement on unseen data.)"""
+    if mode == "off":
+        return False, "off"
+    if mode == "always":
+        return True, "always"
+    if drop_d is None:
+        return False, "INT8 metric undefined on the decision part"
+    if drop_d > threshold:
+        return True, f"PTQ loses {drop_d:.4g} > {threshold:g} on the decision part"
+    need = qat_min_windows(threshold)
+    if n_decide < need:
+        return True, (f"PTQ loses {drop_d:.4g} on {n_decide} held-out windows, too few to resolve {threshold:g} "
+                      f"(needs {need}): fine-tune and compare")
+    return False, f"PTQ loses {drop_d:.4g} <= {threshold:g} on {n_decide} windows: not needed"
+
+
+def qat_keep(q_d, p_d, lower: bool, tie_break: bool | None = None) -> bool:
+    """Round 19: keep the fine-tuned copy when its INT8 twin scores better than PTQ on the decision part, or equal
+    there and `tie_break` (classification: a lower cross-entropy of the true class on that part; None: no such
+    evidence, PTQ stays). On a few dozen windows ties are the common case, and round 18's strict rule threw those
+    fine-tunes away. Never keeps a copy that scores worse than PTQ on the decision part."""
+    if q_d is None:
+        return False
+    if p_d is None:
+        return True
+    if q_d != p_d:
+        return (q_d < p_d) if lower else (q_d > p_d)
+    return bool(tie_break)
+
+
+def class_nll(probs, y, n_classes):
+    """Mean cross-entropy of the true class (None when the outputs are not class probabilities)."""
+    p = np.asarray(probs, np.float64)
+    if not n_classes or p.ndim != 2 or p.shape[1] < 2 or len(p) != len(y):
+        return None
+    try:
+        yi = np.asarray(y).astype(np.int64)
+    except (TypeError, ValueError):
+        return None
+    if len(yi) == 0 or yi.min() < 0 or yi.max() >= p.shape[1] or np.any(p < -1e-6) or \
+            not np.allclose(p.sum(1), 1.0, atol=1e-3):
+        return None
+    return float(-np.mean(np.log(np.clip(p[np.arange(len(yi)), yi], 1e-12, 1.0))))
 
 
 def qat_mode(q: dict) -> str:
@@ -222,14 +286,12 @@ def qat_mode(q: dict) -> str:
 
 
 def qat_step(ad, qa, train, decide, Xva, config, budget, q, task, n_classes, rul, primary, lower, fold_t0):
-    """Round 18: quantization-aware fine-tuning of one fold's fitted model, kept only when it helps.
+    """Quantization-aware fine-tuning of one fold's fitted model, kept only when it does not hurt (rounds 18, 19).
 
     The trigger and the keep decision are measured on the fold's early-stopping part (`decide`, held out of the
-    fit, never the scored validation fold): auto fine-tunes when the INT8 twin loses more than
-    quantization.qat_min_drop against float there; the fine-tuned copy replaces the model only when its own INT8
-    twin scores strictly better than the PTQ twin there. The fine-tune runs on a copy, within what is left of the
-    fold's time share (the study's deadline included), so a study's budget is never exceeded for it.
-    Returns (record, (adapter, twin) to keep or None)."""
+    fit, never the scored validation fold), taking its size into account: see qat_trigger and qat_keep. The fine-tune runs on a copy,
+    within what is left of the fold's time share (the study's deadline included), so a study's budget is never
+    exceeded for it. Returns (record, (adapter, twin) to keep or None)."""
     import copy
 
     from .adapters.quant import drop, int8_twin
@@ -246,14 +308,16 @@ def qat_step(ad, qa, train, decide, Xva, config, budget, q, task, n_classes, rul
         return rec, None
     Xd, yd = decide
     val = lambda p_: M.value(M.compute(task, yd, p_, n_classes, rul), primary)      # noqa: E731
-    f_d, p_d = val(ad.predict(Xd, output_kind="auto")), val(qa.predict(Xd, output_kind="auto"))
+    fo_d, po_d = ad.predict(Xd, output_kind="auto"), qa.predict(Xd, output_kind="auto")
+    f_d, p_d = val(fo_d), val(po_d)
     thr = float(q.get("qat_min_drop", QAT_MIN_DROP))
     d = drop(f_d, p_d, lower, relative=lower)
-    rec.update(decide_float=f_d, decide_ptq=p_d, decide_drop=d, threshold=thr)
-    if mode == "auto" and (d is None or d <= thr):
-        rec["reason"] = ("INT8 metric undefined on the decision part" if d is None else
-                         f"PTQ loses {d:.4g} <= {thr:g}: not needed")
+    rec.update(decide_float=f_d, decide_ptq=p_d, decide_drop=d, threshold=thr, decide_windows=int(len(Xd)))
+    run, why = qat_trigger(mode, d, len(Xd), thr)
+    if not run:
+        rec["reason"] = why
         return rec, None
+    rec["trigger"] = why
     deadline = min(fold_t0 + float(budget.get("max_seconds", 1e9)), float(budget.get("deadline") or 1e18))
     if time.time() >= deadline:
         rec["reason"] = "no time left in this trial's budget"
@@ -267,12 +331,21 @@ def qat_step(ad, qa, train, decide, Xva, config, budget, q, task, n_classes, rul
         rec["reason"] = "no time left in this trial's budget"
         return rec, None
     qqa, _ = int8_twin(qad, train[0], int(q.get("calibration_examples", 256)))
-    q_d = val(qqa.predict(Xd, output_kind="auto"))
-    better = q_d is not None and (p_d is None or ((q_d < p_d) if lower else (q_d > p_d)))
+    qo_d = qqa.predict(Xd, output_kind="auto")
+    q_d = val(qo_d)
+    tie = None
+    if q_d is not None and q_d == p_d:
+        nq, np_ = class_nll(qo_d, yd, n_classes), class_nll(po_d, yd, n_classes)
+        if nq is not None and np_ is not None:
+            tie = nq < np_
+            rec.update(decide_nll_ptq=np_, decide_nll_qat=nq)
+    better = qat_keep(q_d, p_d, lower, tie)
     rec.update(ran=True, kept=bool(better), decide_qat=q_d, epochs=info["epochs"], seconds=info["seconds"],
                stopped=info.get("stopped"), pred_qat=qqa.predict(Xva, output_kind="auto"),
-               reason="QAT INT8 better on the decision part" if better else
-               "QAT INT8 not better on the decision part: PTQ model kept")
+               reason=("QAT INT8 better on the decision part" if better and q_d != p_d else
+                       "QAT INT8 as good on the decision part, lower cross-entropy: kept" if better else
+                       "QAT INT8 worse on the decision part: PTQ model kept" if q_d != p_d else
+                       "QAT INT8 as good on the decision part, no lower cross-entropy: PTQ model kept"))
     return rec, ((qad, qqa) if better else None)
 
 

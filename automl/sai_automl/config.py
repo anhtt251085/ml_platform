@@ -272,14 +272,15 @@ def validate(raw: dict) -> dict:
     q.setdefault("calibration_examples", 256)
     q.setdefault("qat_epochs", 3)
     q.setdefault("research_bits", [])
-    q.setdefault("qat", "always" if q.get("mode") == "qat" else "auto")   # round 18: auto | always | off
+    q.setdefault("qat", "always" if q.get("mode") == "qat" else "auto")   # rounds 18 / 19: auto | always | off
     q.setdefault("qat_min_drop", 0.01)
     q.setdefault("qat_min_steps", 200)            # small data: at least this many QAT optimiser steps
     if not isinstance(q["qat_min_steps"], int) or isinstance(q["qat_min_steps"], bool) or \
             not 0 <= q["qat_min_steps"] <= 100000:
         p.append("quantization.qat_min_steps: an integer in [0, 100000]")
     if q["qat"] not in ("auto", "always", "off"):
-        p.append("quantization.qat: auto (fine-tune when INT8 loses more than qat_min_drop), always or off")
+        p.append("quantization.qat: auto (fine-tune when INT8 loses more than qat_min_drop, or when the held-out part "
+                 "is too small to tell), always or off")
     if not isinstance(q["qat_min_drop"], (int, float)) or isinstance(q["qat_min_drop"], bool) or \
             not 0 <= q["qat_min_drop"] <= 1:
         p.append("quantization.qat_min_drop: a number in [0, 1] (metric units; relative for error metrics)")

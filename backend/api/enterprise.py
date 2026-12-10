@@ -9,10 +9,10 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
-from .. import auth, config, ipallow, saml, scim, sso
+from .. import auth, config, ipallow, ratelimit, saml, scim, sso
 from ..web import _bad, app
 from .accounts import set_session_cookie
-from .security import _sso_call, _sso_fail, _target_org, org_admin_session
+from .security import _SSO_LIMIT, _sso_call, _sso_fail, _target_org, org_admin_session
 
 
 def base_url(request: Request) -> str:
@@ -30,6 +30,8 @@ def org_saml(request: Request, org_id: str | None = None, u: dict = Depends(org_
 @app.put("/api/org/saml")
 def org_saml_set(body: dict, request: Request, org_id: str | None = None, u: dict = Depends(org_admin_session)):
     oid = _target_org(u, org_id)
+    if body.get("metadata_url"):                       # an outbound fetch
+        ratelimit.enforce("fetch", u["id"], "outbound requests")
     cfg = _sso_call(saml.set_config, oid, u["id"], body)
     auth.audit(u, "saml_configured", oid, {"idp_entity_id": cfg["idp_entity_id"], "idp_sso_url": cfg["idp_sso_url"],
                                            "certs": [c["sha256"] for c in cfg["certs"]], "domains": cfg["domains"],
@@ -44,7 +46,7 @@ def _org_or_404(org_id: str):
         raise HTTPException(404, "unknown organisation")
 
 
-@app.get("/api/auth/saml/{org_id}/metadata")
+@app.get("/api/auth/saml/{org_id}/metadata", dependencies=_SSO_LIMIT)
 def saml_sp_metadata(org_id: str, request: Request):
     """The service-provider metadata to give the identity provider."""
     _org_or_404(org_id)
@@ -52,7 +54,7 @@ def saml_sp_metadata(org_id: str, request: Request):
                     headers={"Content-Disposition": f'inline; filename="sai-platform-{org_id}-sp.xml"'})
 
 
-@app.get("/api/auth/saml/{org_id}/start")
+@app.get("/api/auth/saml/{org_id}/start", dependencies=_SSO_LIMIT)
 def saml_start(org_id: str, request: Request, next: str = "/"):
     _org_or_404(org_id)
     url, relay = _sso_call(saml.start, org_id, base_url(request), next)
@@ -63,7 +65,7 @@ def saml_start(org_id: str, request: Request, next: str = "/"):
     return r
 
 
-@app.post("/api/auth/saml/{org_id}/acs")
+@app.post("/api/auth/saml/{org_id}/acs", dependencies=_SSO_LIMIT)
 def saml_acs(org_id: str, request: Request, SAMLResponse: str = Form(""), RelayState: str = Form("")):  # noqa: N803
     try:
         token, u, nxt = saml.finish(org_id, SAMLResponse, RelayState, request.cookies.get(saml.COOKIE),
@@ -131,6 +133,7 @@ class ScimTokenIn(BaseModel):
 
 
 def _new_scim_token(u: dict, oid: str, name: str, action: str, extra: dict | None = None) -> dict:
+    ratelimit.enforce("credential", u["id"], "new credentials")
     try:
         t, tok = scim.create_token(oid, u["id"], name)
     except ValueError as e:
@@ -192,7 +195,8 @@ SCIM_TYPE = "application/scim+json"
 
 @app.exception_handler(scim.ScimError)
 async def _scim_error(request, exc: scim.ScimError):
-    return JSONResponse(exc.body(), status_code=exc.status, media_type=SCIM_TYPE)
+    return JSONResponse(exc.body(), status_code=exc.status, media_type=SCIM_TYPE,
+                        headers={"Retry-After": str(exc.retry_after)} if getattr(exc, "retry_after", None) else None)
 
 
 def _sj(body: dict, status: int = 200, location: str | None = None) -> JSONResponse:
@@ -201,6 +205,11 @@ def _sj(body: dict, status: int = 200, location: str | None = None) -> JSONRespo
 
 
 def scim_ctx(request: Request, authorization: str | None = Header(None)) -> dict:
+    wait = ratelimit.hit("scim", ratelimit.client_key(request))     # before the token is looked at
+    if wait is not None:
+        e = scim.ScimError(429, f"too many requests; try again in {wait} s")
+        e.retry_after = wait
+        raise e
     return scim.authenticate(authorization, ipallow.client_str(request))
 
 

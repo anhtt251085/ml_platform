@@ -441,6 +441,11 @@ def work_forever(name: str, kinds: list[str] | None = None, stop: threading.Even
                 if time.time() - float((db.get_setting("retention_last") or {}).get("at", 0)) > 3600:
                     from . import retention
                     retention.sweep()
+                try:                                        # usage meter: the storage snapshot once per UTC day
+                    from . import metering
+                    metering.daily()
+                except Exception:                           # noqa: BLE001 - retried at the next reap
+                    log.exception("metering: daily storage snapshot failed")
             if paused():
                 stop.wait(1.0)
                 continue
@@ -513,10 +518,11 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
     with db.conn() as c:
         org, rid, attempt = c.execute("SELECT org_id, request_id, attempts FROM jobs WHERE id=?",
                                       (jid,)).fetchone() or (None, None, None)
-    opgaps.JOB.set((jid, kind, org))
+    job_token = opgaps.JOB.set((jid, kind, org))
     bound = observability.bind_job(jid, rid)               # worker log lines carry the job and its request id
     log.info("job started kind=%s attempt=%s", kind, attempt, extra={"kind": kind, "attempt": attempt})
     ctx.request_id = rid                                   # written under the first stage heading (Ctx.stage)
+    final = False                                          # this attempt wrote the final status (it is billed)
     try:
         from . import pipeline                                  # the job runners (pipeline imports this module)
         RUNNERS = {"train": "run_train", "fitcheck": "run_fitcheck", "analyze": "run_analyze", "rebuild": "run_rebuild",
@@ -526,6 +532,7 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
                    "calibration": "run_calibration", "boardprep": "run_boardprep"}
         getattr(pipeline, RUNNERS[kind])(ctx, params)
         if ctx.finish(status="succeeded", progress=1.0):
+            final = True
             ctx.log("job finished")
         else:
             ctx.log("job finished here, but it was taken over by another worker: status not overwritten")
@@ -535,12 +542,14 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
                 s["status"] = "cancelled"
                 s["finished"] = db.now()
         if ctx.finish(status="cancelled", error="cancelled by user", stages=db.j(ctx.stages)):
+            final = True
             ctx.log("job cancelled")
     except Exception as e:                                     # noqa: BLE001 - every failure is reported to the UI
         for s in ctx.stages:
             if s["status"] == "running":
                 s["status"] = "failed"
         if ctx.finish(status="failed", error=f"{type(e).__name__}: {e}", stages=db.j(ctx.stages)):
+            final = True
             ctx.log("ERROR " + "".join(traceback.format_exception_only(type(e), e)).strip())
             ctx.log(traceback.format_exc()[-2000:])
         else:
@@ -557,6 +566,9 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
                  extra={"kind": kind, "outcome": outcome, "duration_s": round(dt, 3)})
         try:
             auth.meter(r[0] if r else None, f"job_seconds:{kind}", dt, jid)
+            from . import metering                             # usage meter: once per job, by the attempt that ended it
+            metering.job_ended(jid, kind, dt, final)
             _after(jid, kind)
         finally:
             observability.unbind_job(bound)
+            opgaps.JOB.reset(job_token)                    # compiles after this are no longer this job's

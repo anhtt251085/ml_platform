@@ -268,6 +268,8 @@ def set_config(org_id: str, by: str, body: dict) -> dict:
     enabled = bool(body.get("enabled", True))
     if enabled and not certs:
         raise SSOError("the IdP signing certificate is required")
+    if enabled:
+        sso.check_domains_free(org_id, domains)
     cfg = {"idp_entity_id": entity, "idp_sso_url": sso_url, "certs": certs, "domains": domains,
            "default_role": role, "metadata_url": murl or (old.get("metadata_url", "") if not mxml else "")}
     with db.conn() as c:

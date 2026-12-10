@@ -27,7 +27,8 @@ from xml.etree.ElementTree import ParseError as ET_ERRORS
 from . import (approvals, archlib, archspec, auth, baselines, boards, commercial, config, connectors, data, db,
                devboard, features, insight, mlperf, opgaps, physics, pipeline, recordings, sai_engine, store, vpc)
 
-app = FastAPI(title=config.BRAND_NAME, version=config.PLATFORM_VERSION)
+app = FastAPI(title=config.BRAND_NAME, version=config.PLATFORM_VERSION,       # schema and docs pages: opt-in
+              **({} if config.API_DOCS else {"openapi_url": None, "docs_url": None, "redoc_url": None}))
 FRONT = config.ROOT / "frontend"
 _started = {"sim": None, "workers": []}
 SINGLE_ORG = "org_customer"

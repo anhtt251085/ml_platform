@@ -581,6 +581,7 @@ def job_rebuild(jid: str, u: dict = Depends(auth.current)):
     src = _job(jid, u)
     if src["kind"] != "train" or src["status"] != "succeeded":
         raise HTTPException(400, "only a finished project can be rebuilt")
+    commercial.check_compute(u)                   # metered monthly allowances (compute, SAI compiles)
     with _one_start():
         _busy(pipeline.active_jobs("rebuild", lambda p: p.get("job_id") == jid), "a rebuild of this project")
         j = pipeline.create("rebuild", {"job_id": jid}, org_id=u["org_id"], user_id=u["id"], priority=1)

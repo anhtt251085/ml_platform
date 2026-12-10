@@ -6,7 +6,7 @@ from __future__ import annotations
 from fastapi import Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
-from .. import auth, data, recordings, store
+from .. import auth, data, ratelimit, recordings, store
 from ..web import _bad, _job, _own, app
 from .datasets import _tpl
 
@@ -24,7 +24,7 @@ def recording_list(u: dict = Depends(auth.current)):
     return recordings.list_(auth.scope(u))
 
 
-@app.post("/api/recordings/upload")
+@app.post("/api/recordings/upload", dependencies=[Depends(ratelimit.per_user("upload"))])
 async def recording_upload(file: UploadFile = File(...), name: str | None = Form(None),
                            sample_rate: float | None = Form(None), licence: str = Form("unknown"),
                            template_id: str | None = Form(None), u: dict = Depends(auth.current)):
@@ -158,9 +158,13 @@ async def capture_push(rid: str, request: Request, x_capture_token: str = Header
         raise HTTPException(401, "bad capture token") from None
     except data.DataError as e:
         _bad(e, 409)
-    body = await request.body()
-    if len(body) > 16 * 1024 * 1024:
-        raise HTTPException(413, "at most 16 MB per request")
+    chunks, total = [], 0
+    async for chunk in request.stream():       # read up to the limit, never the whole of an oversized body
+        total += len(chunk)
+        if total > 16 * 1024 * 1024:
+            raise HTTPException(413, "at most 16 MB per request")
+        chunks.append(chunk)
+    body = b"".join(chunks)
     try:
         arr = recordings.parse_push(body, request.headers.get("content-type", ""), len(r["channels"]))
         seq = request.headers.get("x-capture-seq")

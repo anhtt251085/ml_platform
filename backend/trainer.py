@@ -165,7 +165,15 @@ def train(spec, Xn, y, idx, task, epochs=30, lr=5e-3, batch=None, min_steps=1500
     lr = cfg["lr"] or lr
     seed = int(cfg["seed"])
     torch.manual_seed(seed)
-    net = (net if net is not None else archspec.SpecNet(spec)).to(DEVICE)
+    if net is None:                 # initial weights from this run's own generator, not torch's process-wide RNG
+        net = archspec.seeded_init(archspec.SpecNet(spec), torch.Generator().manual_seed(seed))
+    net = net.to(DEVICE)
+    # random draws during training (augmentation noise, dropout masks) use this run's own generator, so a seed
+    # reproduces the run even while other jobs train in threads of the same worker process
+    gen = torch.Generator().manual_seed(seed)
+    for m in net.modules():
+        if isinstance(m, archspec.SeededDropout):
+            m.generator = gen
     n_train = len(idx["train"])
     batch = cfg["batch_size"] or batch or int(min(64, max(16, n_train // 25)))
     epochs = int(cfg["epochs"])
@@ -231,9 +239,9 @@ def train(spec, Xn, y, idx, task, epochs=30, lr=5e-3, batch=None, min_steps=1500
             if task != "anomaly":            # augmentation (training only): gain jitter, noise, time shift
                 aug = augment if augment is not None else {"gain": 0.05, "noise": 0.0, "shift": 0}
                 if aug.get("gain"):
-                    xb = xb * (1 + aug["gain"] * torch.randn(len(b), *([1] * (xb.dim() - 1)), device=DEVICE))
+                    xb = xb * (1 + aug["gain"] * torch.randn(len(b), *([1] * (xb.dim() - 1)), generator=gen).to(DEVICE))
                 if aug.get("noise"):
-                    xb = xb + aug["noise"] * torch.randn_like(xb)
+                    xb = xb + aug["noise"] * torch.randn(xb.shape, generator=gen).to(DEVICE)
                 if aug.get("shift"):
                     xb = torch.roll(xb, int(np.random.default_rng(ep * 100003 + s).integers(-aug["shift"], aug["shift"] + 1)),
                                     dims=1 if xb.dim() == 3 else 3)      # time axis: [N, T, F] or [N, C, H, T]

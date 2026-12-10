@@ -43,6 +43,10 @@ SAML needs no secret (the IdP certificates are public).
    organisation, its admins included. **Platform admins (admins of the SAI organisation) are excepted**: the
    break-glass path when an identity provider is down. Turning SSO off (`enabled: false`) lifts the requirement.
 
+An email domain belongs to one organisation: enabling OIDC or SAML with a domain another organisation already uses
+for enabled single sign-on is refused (409); a platform admin moves a domain by disabling the other organisation's
+configuration. Ownership of a domain is not proven (no DNS record): platform admins check new SSO domains.
+
 `PUT /api/org/sso` `{issuer, client_id, client_secret, domains: ["example.com"], default_role, enabled}`;
 `GET /api/org/security` (config without the secret, policy, redirect URI); `PUT /api/org/security`
 `{require_2fa, sso_required}`; `POST /api/org/sso/test`. Platform admins manage any organisation with `?org_id=`.

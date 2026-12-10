@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel
-from .. import auth, config, pipeline, sai_engine
+from .. import auth, commercial, config, pipeline, sai_engine
 from ..web import _busy, _one_start, _job, app
 
 # ---- several models on one board (SAI multi-model plugin) ----------------------------------------------------------
@@ -36,6 +36,7 @@ def multimodel_start(body: MultiIn, u: dict = Depends(auth.current)):
                                      "supported by the multi-model plugin yet; choose SAI Core projects")
         if not (config.DATA_DIR / "jobs" / jid / "model.onnx").exists():
             raise HTTPException(400, f"{jid} has no model file")
+    commercial.check_compute(u)                   # metered monthly allowances (compute, SAI compiles)
     with _one_start():
         _busy(pipeline.active_jobs("multimodel", lambda p: sorted(p.get("job_ids") or []) == sorted(ids)
                                    and p.get("target") == body.target, u["org_id"]),

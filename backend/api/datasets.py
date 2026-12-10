@@ -10,7 +10,7 @@ from fastapi import Depends, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from .. import auth, config, data, pipeline, store
+from .. import auth, config, data, pipeline, ratelimit, store
 from ..web import _bad, _own, app
 
 # ---- datasets ----------------------------------------------------------------------------------------------------
@@ -55,7 +55,7 @@ def _ds(did: str, u: dict) -> dict:
     return d
 
 
-@app.post("/api/datasets/preview")
+@app.post("/api/datasets/preview", dependencies=[Depends(ratelimit.per_user("upload"))])
 async def dataset_preview(file: UploadFile = File(...), u: dict = Depends(auth.current)):
     """CSV header, first rows and a guessed column mapping for the mapping step."""
     raw = await file.read(2_000_000)
@@ -65,7 +65,7 @@ async def dataset_preview(file: UploadFile = File(...), u: dict = Depends(auth.c
         _bad(e)
 
 
-@app.post("/api/datasets/upload")
+@app.post("/api/datasets/upload", dependencies=[Depends(ratelimit.per_user("upload"))])
 async def dataset_upload(template_id: str = Form(...), file: UploadFile = File(...), window: int | None = Form(None),
                          hop: int | None = Form(None), mapping: str | None = Form(None),
                          licence: str | None = Form(None), u: dict = Depends(auth.current)):
@@ -99,7 +99,7 @@ async def dataset_upload(template_id: str = Form(...), file: UploadFile = File(.
     return meta
 
 
-@app.post("/api/datasets/series")
+@app.post("/api/datasets/series", dependencies=[Depends(ratelimit.per_user("upload"))])
 async def dataset_series_upload(file: UploadFile = File(...), series_col: str | None = Form(None),
                                 time_col: str | None = Form(None), value_col: str | None = Form(None),
                                 licence: str | None = Form(None), u: dict = Depends(auth.current)):
@@ -138,7 +138,7 @@ class UrlIn(BaseModel):
     licence: str = "unknown"
 
 
-@app.post("/api/datasets/url")
+@app.post("/api/datasets/url", dependencies=[Depends(ratelimit.per_user("fetch"))])
 def dataset_url(body: UrlIn, u: dict = Depends(auth.current)):
     tpl = _tpl(body.template_id, u)
     staged = None
