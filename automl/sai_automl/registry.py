@@ -231,11 +231,12 @@ CANDIDATES += [
                                                       "(not pretrained CNN features); score = worst patch Mahalanobis"),
     Candidate("patchcore", "patchcore", ANO, "image_raw", "pretrained_anomaly",
               Space([F("coreset", 0.02, 0.3, log=True, default=0.1)]), ("torch",), foundation=True, deploy=NO_SAI,
+              check=lambda: _pretrained_check(),
               license_status="ResNet-18 ImageNet weights (torchvision; BSD-3-Clause code, ImageNet terms)",
               notes="PatchCore on pretrained ResNet-18 features (research baseline; weights downloaded once)"),
     Candidate("padim", "padim", ANO, "image_raw", "pretrained_anomaly",
               Space([C("dims", [32, 64, 100], default=64), F("shrinkage", 1e-3, 0.3, log=True, default=0.01)]),
-              ("torch",), foundation=True, deploy=NO_SAI,
+              ("torch",), foundation=True, deploy=NO_SAI, check=lambda: _pretrained_check(),
               license_status="ResNet-18 ImageNet weights (torchvision; BSD-3-Clause code, ImageNet terms)",
               notes="PaDiM on pretrained ResNet-18 features (research baseline; weights downloaded once)"),
     Candidate("one_class_svm", "one_class_svm", ANO, "tabular", "anomaly",
@@ -310,6 +311,18 @@ def _tabpfn_check():
     return tabpfn_licence()
 
 
+def _pretrained_check():
+    """patchcore / padim: SKIPPED with the reason (offline without cached weights, no torch) instead of failing
+    every trial."""
+    from .adapters.pretrained_anomaly import available
+    return available()
+
+
+def _chronos_check():
+    from .adapters.foundation import chronos_available
+    return chronos_available()
+
+
 CANDIDATES += [
     # ---- foundation-model baselines (never "auto": opt in by id; not deployable on MCUs) ----------------------------
     Candidate("tabpfn", "tabpfn", TAB, "tabular", "foundation", Space([I("n_estimators", 1, 8, default=4)]),
@@ -319,7 +332,7 @@ CANDIDATES += [
               license_status="BSD-3-Clause (TabICL)", foundation=True, deploy=NO_SAI, notes="in-context, zero-shot"),
     Candidate("chronos_bolt", "chronos_bolt", ("forecasting",), "series", "foundation", Space([]), ("chronos",),
               license_status="Apache-2.0 (Chronos-Bolt weights)", foundation=True, prediction_type="quantiles",
-              deploy=NO_SAI, notes="zero-shot quantile forecasts; covariates not used; pretraining overlap unknown"),
+              deploy=NO_SAI, check=_chronos_check, notes="zero-shot quantile forecasts; covariates not used; pretraining overlap unknown"),
 ]
 
 # aliases used in study files (spec section 11 example)

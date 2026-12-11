@@ -70,6 +70,11 @@ def classification(y: np.ndarray, proba: np.ndarray, n_classes: int) -> dict:
     else:
         aucs = [_auc(y == c, proba[:, c]) for c in range(k) if 0 < support[c] < len(y)]
         out["auroc"] = float(np.mean(aucs)) if aucs else _undef("no class with both positives and negatives")
+    if repaired > max(1, 0.01 * len(y)):      # a model that is broken on more than 1 % of the rows: no score at all
+        why = f"{repaired} of {len(y)} predictions are not finite"
+        for k_ in ("accuracy", "balanced_accuracy", "macro_f1", "log_loss", "brier", "auroc"):
+            if k_ in out:
+                out[k_] = _undef(why)
     return out
 
 

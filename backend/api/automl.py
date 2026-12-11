@@ -194,7 +194,10 @@ def automl_get(jid: str, u: dict = Depends(auth.require("research"))):
                dataset=_json.loads((st.dir / "dataset_manifest.json").read_text()),
                environment=_json.loads((st.dir / "environment.json").read_text()))
     out["packages"] = automl_bridge.packages(jid)
-    out["ended_reason"] = st.store.get("ended_reason")      # FAILED / CANCELLED: why (round 21)
+    # FAILED / CANCELLED / PAUSED: why (round 21), without server paths
+    if out["status"].get("state_reason"):
+        out["status"]["state_reason"] = automl_bridge.scrub(out["status"]["state_reason"])
+    out["ended_reason"] = st.store.get("ended_reason") or out["status"].get("state_reason")
     # display names of the study's custom architectures (library / pool / custom specs)
     out["candidate_names"] = {m["id"]: (m.get("options") or {}).get("name") for m in st.cfg.get("models") or []
                               if isinstance(m, dict) and (m.get("options") or {}).get("name")}

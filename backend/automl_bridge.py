@@ -276,13 +276,18 @@ class CancellableExecutor:
     """The study's executor with cancellation: once `stop` is set, no trial starts and the running one reports
     CANCELLED (run_job's watcher kills its process group, so a cancel never waits for a trial to finish)."""
 
+    accepts_stop = True                            # the engine passes its stop signal; the local executor polls it
+
     def __init__(self, inner, stop: threading.Event):
         self.inner, self.stop, self.name = inner, stop, getattr(inner, "name", "local")
 
-    def run(self, spec: dict) -> dict:
+    def run(self, spec: dict, stop=None) -> dict:
         if self.stop.is_set():
             return {"status": "CANCELLED", "reason": "cancelled by the user before it started"}
-        res = self.inner.run(spec)
+        if getattr(self.inner, "accepts_stop", False):   # the engine kills the trial's group itself within a poll
+            res = self.inner.run(spec, stop=stop if stop is not None else self.stop)
+        else:
+            res = self.inner.run(spec)
         if self.stop.is_set() and res.get("status") != "COMPLETED":
             return {"status": "CANCELLED", "reason": "cancelled by the user (the running trial was stopped)"}
         return res
@@ -517,7 +522,7 @@ def study_config(job_id: str, p: dict, task: str) -> dict:
                       if p.get("targets") else ["primary"],
                       "front_end": {k: v for k, v in (p.get("front_end") or {}).items() if v},
                       "pin": p.get("pin") or {}},
-           "execution": {"backend": "local", "cpu_threads_per_trial": int(p.get("threads", 2))},
+           "execution": {"backend": "local", "cpu_threads_per_trial": max(1, min(int(p.get("threads") or 2), 8))},
            "selection": {"shortlist": int(p.get("shortlist", 3)), "refit": True, "pick": p.get("pick") or "primary",
                          "ensemble": bool(p.get("ensemble")) and task not in ("anomaly_detection", "forecasting"),
                          "distill": bool(p.get("distill")) and task not in ("anomaly_detection", "forecasting")},
@@ -687,7 +692,10 @@ CANCEL_POLL_S = 2.0
 def _mark(st, state: str, reason: str):
     """The study's terminal state and why (the study page shows it next to the job's)."""
     try:
-        st.store.set("state", state)
+        if hasattr(st, "set_state"):               # the engine's own record (status()["state_reason"])
+            st.set_state(state, reason[:500])
+        else:
+            st.store.set("state", state)
         st.store.set("ended_reason", reason[:500])
     except Exception:                              # noqa: BLE001 - never hide the original failure
         log.exception("could not record the study state")

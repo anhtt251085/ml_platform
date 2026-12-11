@@ -351,7 +351,13 @@ def test_classification_metrics_never_nan_or_crash():
     y = np.array([0, 1, 0, 1])
     m = M.classification(y, np.full((4, 2), np.nan), 2)
     _finite(m)
-    assert m["non_finite_predictions"] == 4 and m["log_loss"] == pytest.approx(math.log(2))
+    # a model broken on more than 1 % of the rows gets no score (as regression): never a finite accuracy from NaN
+    assert m["non_finite_predictions"] == 4 and m["accuracy"]["value"] is None and "not finite" in m["log_loss"]["reason"]
+    yy = np.arange(200) % 2
+    pp = np.eye(2)[yy].astype(float)
+    pp[1] = np.nan                                     # one bad row (true class 1) in 200: still scored, as a miss
+    m = M.classification(yy, pp, 2)
+    assert m["non_finite_predictions"] == 1 and m["accuracy"] == pytest.approx(0.995)
     _finite(M.classification(y, np.tile([1.0, 0.0], (4, 1)), 2))            # one predicted class
     _finite(M.classification(np.array([0, 1, 2, 1]), np.tile([0.5, 0.5], (4, 1)), 3))   # a class the model never saw
     m = M.classification(y, np.array([0.2, 0.8, 0.1, 0.9]), 2)                 # a binary score vector

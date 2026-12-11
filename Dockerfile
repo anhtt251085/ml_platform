@@ -44,7 +44,8 @@ USER sai
 ENV SAI_PLATFORM_DATA=/data \
     SAI_MD6605_GCC=/opt/xpack/riscv/bin/riscv-none-elf-gcc \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
-    SAI_AUTOML_ALLOWED_IMPORTS=backend,sai_automl SAI_AUTOML_DATA_ROOT=/data
+    SAI_AUTOML_ALLOWED_IMPORTS=backend,sai_automl SAI_AUTOML_DATA_ROOT=/data \
+    SAI_AUTOML_TRIAL_MEMORY_MB=16384 SAI_AUTOML_TRIAL_FILE_MB=8192
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"
 # --proxy-headers: behind a TLS-terminating proxy the request scheme is https, so session cookies get Secure.

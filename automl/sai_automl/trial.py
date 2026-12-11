@@ -328,7 +328,7 @@ def qat_step(ad, qa, train, decide, Xva, config, budget, q, task, n_classes, rul
                                            "seed": budget.get("seed", 0),
                                            "calibration_examples": int(q.get("calibration_examples", 256))})
     if not info.get("epochs"):
-        rec["reason"] = "no time left in this trial's budget"
+        rec["reason"] = info.get("stopped") or "no time left in this trial's budget"   # e.g. diverged: float kept
         return rec, None
     qqa, _ = int8_twin(qad, train[0], int(q.get("calibration_examples", 256)))
     qo_d = qqa.predict(Xd, output_kind="auto")
@@ -625,6 +625,9 @@ def run_trial(spec: dict) -> dict:
                 "first_fold": fold_rows[0][primary], "metrics": agg, "per_group": pg,
                 "worst_group": M.worst_group(pg, primary, lower) if pg else None, "folds": len(folds),
                 "seeds": spec["seeds"], "n_examples": len(oof["id"]), "fit": info, "rungs": rung_values,
+                # what an adapter changed on any fold (single-class fallback, early stopping off, dropped keywords)
+                "fit_notes": sorted({str(n) for r in fold_rows for n in ((r.get("fit") or {}).get("notes") or [])})
+                or None,
                 "best_epoch": int(np.median(best_epochs)) if best_epochs else None,
                 "front_end": fe, "cost": _cost(t0, cpu0, info), "curve": (fold_rows[0]["fit"] or {}).get("curve"),
                 "sample_weight": weight_info,

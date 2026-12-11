@@ -58,7 +58,7 @@ SECTION_KEYS = {
     "search": {"preset", "max_trials", "max_wall_seconds", "sampler", "evolution", "startup_random_trials",
                "scheduler", "freeze_thaw", "asha", "objectives", "total_seconds", "focus", "advisor", "warm_start",
                "portfolio", "mo_sampler", "pin", "front_end", "trial_timeout_seconds", "seed"},
-    "execution": {"backend", "cpu_threads_per_trial", "parallel_trials", "device"},
+    "execution": {"backend", "cpu_threads_per_trial", "parallel_trials", "device", "memory_mb_per_trial", "max_file_mb"},
     "selection": {"shortlist", "refit", "ensemble", "distill", "final_test", "tie_breakers", "pick"},
 }
 SECTIONS = ("data", "protocol", "search", "execution", "selection", "quantization", "calibration", "robustness",
@@ -112,7 +112,7 @@ def check_paths(cfg: dict, data_root) -> list[str]:
     paths are taken relative to it and made absolute in `cfg`; symlinks and `..` are resolved before the check."""
     root = Path(data_root).resolve()
     out = []
-    for sec, key in (("data", "path"), ("protocol", "split_manifest")):
+    for sec, key in (("data", "path"), ("protocol", "split_manifest"), ("search", "portfolio")):
         v = (cfg.get(sec) or {}).get(key)
         if not v or _path_problem(v, key):
             continue
@@ -382,6 +382,11 @@ def validate(raw: dict, data_root=None) -> dict:
     for k in ("cpu_threads_per_trial", "parallel_trials"):
         if not _isint(e[k], 1, cap[k]):
             p.append(f"execution.{k} must be an integer 1..{cap[k]}")
+    # per-trial address-space and file-size caps (round 21; the worker applies them with setrlimit; unset: the host's
+    # SAI_AUTOML_TRIAL_MEMORY_MB / SAI_AUTOML_TRIAL_FILE_MB, else none)
+    for k, lo in (("memory_mb_per_trial", 64), ("max_file_mb", 1)):
+        if e.get(k) is not None and not _isnum(e[k], lo, 2 ** 20):
+            p.append(f"execution.{k}: a number of MB from {lo} to {2 ** 20}")
     e.setdefault("device", "auto")
     if e["device"] not in ("auto", "cpu", "cuda"):
         p.append("execution.device must be auto, cpu or cuda")

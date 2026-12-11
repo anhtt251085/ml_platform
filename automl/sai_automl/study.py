@@ -490,7 +490,8 @@ class Study(ReleaseMixin):
     @classmethod
     def create(cls, cfg: dict, root: str | Path = "runs", handle: dict | None = None) -> "Study":
         import yaml
-        cfg = C.validate(cfg)
+        # a host (the SaaS image) sets $SAI_AUTOML_DATA_ROOT: data / split-manifest / portfolio paths stay inside it
+        cfg = C.validate(cfg, data_root=os.environ.get("SAI_AUTOML_DATA_ROOT") or None)
         sdir = Path(root) / cfg["study"]
         digest = C.digest(cfg)
         if (sdir / ".creating").exists():          # an interrupted creation: nothing in it was ever used; start over
