@@ -392,6 +392,7 @@ def run_trial(spec: dict) -> dict:
     robust_sel = (cfg.get("robustness") or {}).get("select_on") == "mean_perturbed"
     asha = pr.get("asha")
     rung_values: dict = {}
+    mlog = None
     try:
         from . import plugins
         from . import robustness as RB
@@ -538,7 +539,7 @@ def run_trial(spec: dict) -> dict:
                     mq = M.compute(task, ex_va.y, pred_q, n_classes, rul) if pred_q is not None else None
                 row = {"seed": seed, "fold": fi, "n_train": len(ex_tr), "n_valid": len(ex_va),
                        "n_early_stop": len(ex_es) if ex_es is not None else 0,
-                       primary: M.value(m, primary), "metrics": {k: v for k, v in m.items() if k != "confusion"},
+                       primary: _finite(M.value(m, primary)), "metrics": {k: v for k, v in m.items() if k != "confusion"},
                        "fit": info, "time": time.time() - t0}
                 if mq is not None:
                     row["int8_" + primary] = M.value(mq, primary)
@@ -557,9 +558,10 @@ def run_trial(spec: dict) -> dict:
                     rr = RB.run(ex_va, lambda e: ad.predict(pipe.transform(e), output_kind="auto"),
                                 lambda p_: M.value(M.compute(task, ex_va.y, p_, n_classes, rul), primary),
                                 RB.names_for(cfg), int(seed) + fi)
-                    vals_ = [row[primary]] + [v for v in rr.values() if isinstance(v, (int, float))]
-                    row["robust_" + primary] = float(np.mean(vals_))
-                    row["robust_worst"] = min(vals_) if not lower else max(vals_)
+                    vals_ = [v for v in [row[primary], *rr.values()] if isinstance(v, (int, float)) and math.isfinite(v)]
+                    if vals_:
+                        row["robust_" + primary] = float(np.mean(vals_))
+                        row["robust_worst"] = min(vals_) if not lower else max(vals_)
                 mlog.write(json.dumps(row, default=float) + "\n")
                 mlog.flush()
                 fold_rows.append(row)
@@ -630,9 +632,27 @@ def run_trial(spec: dict) -> dict:
     except Pruned as e:
         return {"status": "PRUNED", "reason": str(e), "rungs": rung_values}
     except Exception as e:                       # noqa: BLE001 - every failure is recorded with its reason
-        (tdir / "error.txt").write_text(traceback.format_exc())
-        kind = "OOM" if "out of memory" in str(e).lower() else type(e).__name__
-        return {"status": "FAILED", "reason": f"{kind}: {e}"[:500], "rungs": rung_values}
+        try:
+            (tdir / "error.txt").write_text(traceback.format_exc())
+        except OSError:                          # disk full / file cap: the reason below is still returned
+            pass
+        oom = isinstance(e, MemoryError) or "out of memory" in str(e).lower()
+        kind = "OOM" if oom else type(e).__name__
+        return {"status": "FAILED", "reason": f"{kind}: {e or type(e).__name__}"[:500], "rungs": rung_values}
+    finally:
+        if mlog is not None and not mlog.closed:
+            mlog.close()
+
+
+def _finite(v):
+    """A fold's primary value, or None when it is not a finite number (NaN / inf never reach the ranking)."""
+    if v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _cost(t0, cpu0, info):
