@@ -65,6 +65,9 @@ class _ActFQ:
             self.lo, self.hi = min(self.lo, lo), max(self.hi, hi)
 
     def qparams(self):
+        if not (np.isfinite(self.lo) and np.isfinite(self.hi)):
+            # a diverged network (or inf / NaN inputs) has no INT8 grid: say so instead of a NaN zero point
+            raise FloatingPointError(f"non-finite activation range [{self.lo}, {self.hi}]: cannot quantize to INT8")
         lo, hi = min(self.lo, 0.0), max(self.hi, 0.0)
         scale = max((hi - lo) / 255.0, 1e-8)
         zp = int(round(QMIN - lo / scale))

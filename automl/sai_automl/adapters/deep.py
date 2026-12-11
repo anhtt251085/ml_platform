@@ -32,6 +32,10 @@ def build_net(family: str, c_in: int, T: int, n_out: int, cfg: dict, causal: boo
         def __init__(self):
             super().__init__()
             k = int(cfg.get("kernel", 5))
+            if not isinstance(T, (list, tuple)) and int(T) < 2 ** (L - 1):
+                # L - 1 max-pools of 2 (the SAI lowering has the same ones): a shorter window has nothing left
+                raise Unsupported(f"cnn1d with {L} layers needs windows of at least {2 ** (L - 1)} samples "
+                                  f"(got {int(T)}); use fewer layers or a longer window")
             layers, c = [], c_in
             for i in range(L):
                 layers += [nn.Conv1d(c, w, k, padding=k // 2), nn.BatchNorm1d(w), nn.ReLU()]
@@ -161,6 +165,8 @@ class DeepAdapter:
         X, y = train
         Xv, yv = valid if valid is not None else (X[:0], y[:0])
         N, C, T = self._dims(X)
+        if N == 0:
+            raise ValueError("empty training partition")
         n_out = self.n_classes if self.classification else 1
         self.net = self._build(C, T, n_out, config).to(dev)
         y_mu, y_sd = (0.0, 1.0) if self.classification else (float(np.mean(y)), float(np.std(y) + 1e-8))
@@ -200,7 +206,9 @@ class DeepAdapter:
             return lossf(out[:, 0], yt[b].to(dev))
         # freeze-thaw (X3): continue a paused run from its saved state
         if budget.get("resume") and Path(budget["resume"]).exists():
-            r = torch.load(budget["resume"], weights_only=False)
+            # weights_only: tensors, numbers and lists only, never arbitrary pickled objects (the paused state is
+            # written by save_resume below and holds nothing else)
+            r = torch.load(budget["resume"], map_location="cpu", weights_only=True)
             self.net.load_state_dict(r["net"])
             opt.load_state_dict(r["opt"])
             g.set_state(r["rng"])
@@ -216,9 +224,14 @@ class DeepAdapter:
                 opt.zero_grad()
                 out = self.net(xt[b].to(dev))
                 loss = batch_loss(out, b)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"training diverged: non-finite training loss at epoch {ep} "
+                                             f"(learning rate {config.get('lr', 1e-3)}); the model is not kept")
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.net.parameters(), 5.0)
                 opt.step()
+                if time.time() > deadline:           # one huge epoch must not overrun the trial's budget
+                    break
             self.net.eval()
             with torch.no_grad():
                 if len(xv):
@@ -275,6 +288,7 @@ class DeepAdapter:
         xt = torch.tensor(X, dtype=torch.float32)
         yt = torch.tensor(y, dtype=torch.long) if self.classification else \
             torch.tensor((np.asarray(y, np.float64) - y_mu) / y_sd, dtype=torch.float32)
+        before = {k: v.detach().clone() for k, v in self.net.state_dict().items()}
         finish = self._qat_begin(np.asarray(X[:int(budget.get("calibration_examples", 256))], np.float32))
         g = torch.Generator().manual_seed(int(budget.get("seed", 0)) + 7)
         opt = torch.optim.AdamW(self.net.parameters(), lr=float(config.get("lr", 1e-3)) / 10,
@@ -294,13 +308,26 @@ class DeepAdapter:
                     opt.zero_grad()
                     out = self.net(xt[b])
                     loss = lossf(out, yt[b]) if self.classification else lossf(out[:, 0], yt[b])
+                    if not torch.isfinite(loss):
+                        stopped = "diverged"
+                        break
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(self.net.parameters(), 5.0)
                     opt.step()
+                if stopped:
+                    break
                 done += 1
+        except FloatingPointError:                    # non-finite INT8 ranges (quant.qparams): same as a NaN loss
+            stopped = "diverged"
         finally:
             finish()
             self.net.eval()
+        if stopped == "diverged" or not all(bool(torch.isfinite(v).all()) for v in self.net.state_dict().values()
+                                            if v.is_floating_point()):
+            # a diverged fine-tune never leaves a NaN model behind: the float weights before QAT come back
+            self.net.load_state_dict(before)
+            self.meta.pop("qat_ranges", None)
+            stopped, done = "diverged (non-finite loss): the weights before QAT are kept", 0
         self.meta["qat_epochs"] = done
         return {"epochs": done, "seconds": round(time.time() - t0, 3), "stopped": stopped}
 
@@ -355,16 +382,28 @@ class DeepAdapter:
         self.family, self.classification = meta["family"], meta["classification"]
         self.n_classes, self.causal = meta["n_classes"], meta["causal"]
         self.net = self._build(meta["c_in"], meta["T"], meta["n_out"], meta["config"])
-        self.net.load_state_dict(torch.load(Path(path) / "weights.pt", weights_only=True))
+        self.net.load_state_dict(torch.load(Path(path) / "weights.pt", map_location="cpu", weights_only=True))
         self.net.eval()
 
     def export_onnx(self, path: Path) -> Path:
         torch = _torch()
         T = self.meta["T"]
         x = torch.zeros(1, self.meta["c_in"], *(T if isinstance(T, list) else [T]))
-        torch.onnx.export(self.net, x, str(path), input_names=["x"], output_names=["y"],
-                          dynamic_axes={"x": {0: "n"}, "y": {0: "n"}}, opset_version=17, dynamo=False)
+        onnx_export(self.net, x, path)
         return Path(path)
+
+
+def onnx_export(net, x, path):
+    """torch.onnx.export with the TorchScript exporter where the installed torch still has the `dynamo` switch
+    (2.5+; its default became the dynamo exporter), without it on versions that never had or have dropped it."""
+    torch = _torch()
+    kw = dict(input_names=["x"], output_names=["y"], dynamic_axes={"x": {0: "n"}, "y": {0: "n"}}, opset_version=17)
+    try:
+        torch.onnx.export(net, x, str(path), dynamo=False, **kw)
+    except TypeError as e:
+        if "dynamo" not in str(e):
+            raise
+        torch.onnx.export(net, x, str(path), **kw)
 
 
 def spec_json(meta: dict) -> str:

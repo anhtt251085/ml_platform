@@ -193,6 +193,8 @@ class AEAnomaly:
         Xv = np.asarray(valid[0], np.float32) if valid is not None and len(valid[0]) else X[:0]
         T = [int(X.shape[2]), int(X.shape[3])] if X.ndim == 4 else (X.shape[2] if X.ndim == 3 else None)
         c_in = X.shape[1]
+        if len(X) == 0:
+            raise ValueError("empty training partition")
         size = c_in * (T[0] * T[1] if isinstance(T, list) else (T or 1))
         if T and size > 4096:
             raise Unsupported(f"input of {size} values too large for the dense decoder (max 4096)")
@@ -212,11 +214,18 @@ class AEAnomaly:
                 b = xt[perm[i:i + bs]]
                 opt.zero_grad()
                 loss = ((self.net(b) - b) ** 2).mean()
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"training diverged: non-finite reconstruction loss at epoch {ep} "
+                                             f"(learning rate {config.get('lr', 1e-3)}); the model is not kept")
                 loss.backward()
                 opt.step()
+                if time.time() > deadline:
+                    break
             self.net.eval()
             with torch.no_grad():
                 vl = float(((self.net(xv) - xv) ** 2).mean()) if len(xv) else float(loss)
+            if not np.isfinite(vl):
+                raise FloatingPointError(f"non-finite validation reconstruction loss at epoch {ep}")
             if vl < best - 1e-9:
                 best, bad, best_epoch = vl, 0, ep + 1
                 best_state = {k: v.detach().clone() for k, v in self.net.state_dict().items()}
@@ -262,7 +271,7 @@ class AEAnomaly:
             raise RuntimeError("checkpoint hash mismatch; refusing to load it")
         self.meta = {k: meta[k] for k in ("config", "c_in", "T")}
         self.net = self._build(meta["c_in"], meta["T"], meta["config"])
-        self.net.load_state_dict(torch.load(Path(path) / "weights.pt", weights_only=True))
+        self.net.load_state_dict(torch.load(Path(path) / "weights.pt", map_location="cpu", weights_only=True))
         self.net.eval()
 
     def export_onnx(self, path: Path) -> Path:
@@ -270,6 +279,6 @@ class AEAnomaly:
         T = self.meta["T"]
         shape = (1, self.meta["c_in"], *T) if isinstance(T, list) else \
             ((1, self.meta["c_in"], T) if T else (1, self.meta["c_in"]))
-        torch.onnx.export(self.net, torch.zeros(*shape), str(path), input_names=["x"], output_names=["y"],
-                          dynamic_axes={"x": {0: "n"}, "y": {0: "n"}}, opset_version=17, dynamo=False)
+        from .deep import onnx_export
+        onnx_export(self.net, torch.zeros(*shape), path)
         return Path(path)
