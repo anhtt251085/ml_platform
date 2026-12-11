@@ -15,12 +15,16 @@ leaderboard (a search trial ran on fewer seeds; its stage says so)."""
 from __future__ import annotations
 
 import math
+import numbers
+
+import numpy as np
 
 AXES = ("ram_bytes", "flash_bytes", "latency_ms")
 
 
 def _num(v):
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    """A finite number, or None. NumPy scalars count (a profiler may report np.int64 bytes); booleans do not."""
+    if isinstance(v, (bool, np.bool_)) or not isinstance(v, (numbers.Real, np.integer, np.floating)):
         return None
     return float(v) if math.isfinite(float(v)) else None
 

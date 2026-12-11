@@ -29,6 +29,7 @@ from .data import Dataset
 from .protocol import SplitError, SplitPlan
 
 QUANTILES = (0.1, 0.5, 0.9)
+MAX_SEASON = 10000
 
 
 def settings(cfg: dict) -> dict:
@@ -277,10 +278,14 @@ class ForecastAdapter:
             self.model = Ridge(alpha=config.get("alpha", 1.0)).fit(X, Y)
         elif f == "trees_direct":
             from sklearn.ensemble import HistGradientBoostingRegressor
-            self.model = [HistGradientBoostingRegressor(max_iter=config.get("max_iter", 150),
-                                                        learning_rate=config.get("learning_rate", 0.1),
-                                                        random_state=int(budget.get("seed", 0))).fit(X, Y[:, h])
-                          for h in range(self.H)]
+            deadline = time.time() + float(budget.get("max_seconds", 1e9))
+            self.model = []
+            for h in range(self.H):                  # one model per step: a long horizon is checked as it goes
+                if h and time.time() > deadline:
+                    raise TimeoutError(f"trees_direct: the time budget ran out after {h} of {self.H} horizon steps")
+                self.model.append(HistGradientBoostingRegressor(max_iter=config.get("max_iter", 150),
+                                                                learning_rate=config.get("learning_rate", 0.1),
+                                                                random_state=int(budget.get("seed", 0))).fit(X, Y[:, h]))
         elif f == "mqrnn":
             self._fit_mqrnn(b, valid, config, budget, callbacks)
         else:
@@ -314,9 +319,13 @@ class ForecastAdapter:
                 opt.zero_grad()
                 d = ot[k].unsqueeze(-1) - self.model(yt[k], pt[k], ft[k])
                 loss = torch.maximum(qs * d, (qs - 1) * d).mean()
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"mqrnn training diverged: non-finite loss at epoch {ep}")
                 loss.backward()
                 opt.step()
                 tot += loss.item() * len(k)
+                if time.time() > deadline:
+                    break
             if callbacks:
                 callbacks(step=ep + 1, fidelity=(ep + 1) / epochs, value=tot / len(yt))
             if time.time() > deadline:
@@ -328,6 +337,9 @@ class ForecastAdapter:
         if f == "naive":
             return np.repeat(y[-1], H)
         if f == "seasonal_naive":
+            if len(y) < m:                          # less than one season of history: naive, counted as fallback
+                self.meta["fallbacks"] = self.meta.get("fallbacks", 0) + 1
+                return np.repeat(y[-1], H)
             return np.array([y[len(y) - m + (h % m)] for h in range(H)])
         try:
             import warnings
@@ -625,16 +637,24 @@ def _concat(a: Dataset, b: Dataset) -> Dataset:
 
 def validate(cfg: dict, problems: list):
     f = cfg.setdefault("forecast", {})
+    if not isinstance(f, dict):
+        problems.append("forecast must be a mapping")
+        return
+    isint = lambda v: isinstance(v, int) and not isinstance(v, bool)      # noqa: E731 - true is not a horizon
     for k, lo, hi in (("horizon", 1, 10000), ("context", 2, 100000), ("backtests", 1, 50), ("test_windows", 1, 50),
                       ("stride", 1, 10000)):
         v = f.setdefault(k, {"horizon": 12, "context": 48, "backtests": 3, "test_windows": 1, "stride": 1}[k])
-        if not isinstance(v, int) or not lo <= v <= hi:
+        if not isint(v) or not lo <= v <= hi:
             problems.append(f"forecast.{k} must be an integer {lo}..{hi}")
-    if f.get("season") is not None and (not isinstance(f["season"], int) or f["season"] < 2):
-        problems.append("forecast.season must be an integer >= 2")
+    # the season is a state buffer per series (online models, the device's RAM) and a lag table: bounded like the
+    # horizon (a yearly season of hourly data is 8,760)
+    if f.get("season") is not None and (not isint(f["season"]) or not 2 <= f["season"] <= MAX_SEASON):
+        problems.append(f"forecast.season must be an integer 2..{MAX_SEASON}")
     q = f.setdefault("quantiles", list(QUANTILES))
-    if not isinstance(q, list) or not all(0 < x < 1 for x in q) or sorted(q) != q or len(q) < 2:
-        problems.append("forecast.quantiles: an increasing list of levels in (0, 1)")
+    if not isinstance(q, list) or len(q) < 2 or len(q) > 99 or \
+            not all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 < x < 1 for x in q) or \
+            any(b <= a for a, b in zip(q, q[1:])):
+        problems.append("forecast.quantiles: an increasing list of 2 to 99 levels in (0, 1)")
     d = cfg.get("data") or {}
     if not d.get("time") and not d.get("handle"):
         problems.append("forecasting needs data.time")

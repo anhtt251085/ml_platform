@@ -95,3 +95,20 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 
 A frozen selection with a SAI path becomes a normal platform project (*Build it with SAI*): the architecture is
 trained again by the product pipeline, compiled, verified bit-exactly and packaged.
+
+## Round 21: model adapters under degenerate data and library drift
+
+- Classical families: a fold whose training part holds one class uses the constant prior predictor (noted in the
+  trial's `fit.notes`); labels with a class absent from the fold are re-encoded for libraries that need 0..k-1
+  (XGBoost); MLP early stopping is switched off when no stratified validation split exists. Estimators are built
+  with only the keyword arguments the installed library accepts; any dropped argument is listed in `fit.notes`
+  (sklearn 1.10 removed `LogisticRegression(penalty=...)`; tested on sklearn 1.9, numpy 2.3, torch 2.15).
+- Deep, autoencoder and MQ-RNN training stops with `FloatingPointError` on a non-finite training loss (the trial
+  fails with that reason; no NaN model is kept); a QAT fine-tune that diverges restores the pre-QAT weights.
+  Epochs stop at the wall-clock budget between batches. `cnn1d` refuses windows shorter than its pools need.
+- Checkpoints and the freeze-thaw resume state load with `torch.load(weights_only=True, map_location="cpu")`.
+- Pretrained / foundation weights: offline (`SAI_AUTOML_OFFLINE` / `HF_HUB_OFFLINE`) or a failed download is an
+  `Unsupported("blocked: ...")` reason; the ResNet-18 cache is written atomically and a corrupt copy is refetched.
+- Forecasting: `forecast.season` is bounded (2..10000); `seasonal_naive` with less than a season of history falls
+  back to naive (counted). The C export escapes the model name into a C string literal, bounds the season and
+  bounds the host compile and test with timeouts.

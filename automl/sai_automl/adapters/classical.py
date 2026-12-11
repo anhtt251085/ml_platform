@@ -25,39 +25,58 @@ def _elasticnet_penalty() -> dict:
     return {} if m and (int(m[1]), int(m[2])) >= (1, 8) else {"penalty": "elasticnet"}
 
 
-def _make(family: str, classification: bool, cfg: dict, seed: int, threads: int):
+def _new(cls, _dropped: list | None = None, **kw):
+    """Construct an estimator with only the keyword arguments its installed version accepts (library drift: e.g.
+    scikit-learn 1.10 removed LogisticRegression(penalty=...)). Dropped ones are appended to `_dropped` so the
+    trial reports them instead of crashing on a TypeError deep inside the library."""
+    import inspect
+    try:
+        params = inspect.signature(cls.__init__).parameters
+    except (TypeError, ValueError):               # no introspectable signature: pass everything
+        return cls(**kw)
+    if any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        return cls(**kw)                          # **kwargs (XGBoost, LightGBM): the library validates them
+    gone = sorted(k for k in kw if k not in params)
+    if gone and _dropped is not None:
+        _dropped.append(f"{cls.__name__}: {', '.join(gone)} not accepted by the installed version (ignored)")
+    return cls(**{k: v for k, v in kw.items() if k in params})
+
+
+def _make(family: str, classification: bool, cfg: dict, seed: int, threads: int, dropped: list | None = None):
+    import functools
+    _n = functools.partial(_new, _dropped=dropped)
     if family == "dummy":
         from sklearn.dummy import DummyClassifier, DummyRegressor
         return DummyClassifier(strategy="prior") if classification else DummyRegressor(strategy="mean")
     if family == "linear":
         from sklearn.linear_model import LogisticRegression, Ridge
-        return (LogisticRegression(C=cfg.get("C", 1.0), max_iter=2000) if classification
-                else Ridge(alpha=cfg.get("alpha", 1.0)))
+        return (_n(LogisticRegression, C=cfg.get("C", 1.0), max_iter=2000) if classification
+                else _n(Ridge, alpha=cfg.get("alpha", 1.0)))
     if family == "elastic_net":
         from sklearn.linear_model import ElasticNet, LogisticRegression
         if classification:
-            return LogisticRegression(solver="saga", C=cfg.get("C", 1.0), l1_ratio=cfg.get("l1_ratio", 0.5),
-                                      max_iter=3000, random_state=seed, **_elasticnet_penalty())
-        return ElasticNet(alpha=cfg.get("alpha", 0.01), l1_ratio=cfg.get("l1_ratio", 0.5), max_iter=5000)
+            return _n(LogisticRegression, solver="saga", C=cfg.get("C", 1.0), l1_ratio=cfg.get("l1_ratio", 0.5),
+                        max_iter=3000, random_state=seed, **_elasticnet_penalty())
+        return _n(ElasticNet, alpha=cfg.get("alpha", 0.01), l1_ratio=cfg.get("l1_ratio", 0.5), max_iter=5000)
     if family in ("random_forest", "extra_trees"):
         from sklearn import ensemble as E
         cls = {("random_forest", True): E.RandomForestClassifier, ("random_forest", False): E.RandomForestRegressor,
                ("extra_trees", True): E.ExtraTreesClassifier, ("extra_trees", False): E.ExtraTreesRegressor}[(family, classification)]
-        return cls(n_estimators=cfg.get("n_estimators", 200), max_depth=cfg.get("max_depth"),
+        return _n(cls, n_estimators=cfg.get("n_estimators", 200), max_depth=cfg.get("max_depth"),
                    min_samples_leaf=cfg.get("min_samples_leaf", 1), max_features=cfg.get("max_features", "sqrt"),
                    random_state=seed, n_jobs=threads)
     if family == "hist_gb":
         from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
         cls = HistGradientBoostingClassifier if classification else HistGradientBoostingRegressor
-        return cls(learning_rate=cfg.get("learning_rate", 0.1), max_leaf_nodes=cfg.get("max_leaf_nodes", 31),
+        return _n(cls, learning_rate=cfg.get("learning_rate", 0.1), max_leaf_nodes=cfg.get("max_leaf_nodes", 31),
                    l2_regularization=cfg.get("l2", 0.0), max_iter=cfg.get("max_iter", 200),
                    min_samples_leaf=cfg.get("min_samples_leaf", 20), random_state=seed)
     if family == "mlp":
         from sklearn.neural_network import MLPClassifier, MLPRegressor
         cls = MLPClassifier if classification else MLPRegressor
-        return cls(hidden_layer_sizes=(cfg.get("width", 64),) * cfg.get("layers", 2), alpha=cfg.get("alpha", 1e-4),
-                   learning_rate_init=cfg.get("lr", 1e-3), max_iter=cfg.get("max_iter", 300), early_stopping=True,
-                   random_state=seed)
+        return _n(cls, hidden_layer_sizes=(cfg.get("width", 64),) * cfg.get("layers", 2), alpha=cfg.get("alpha", 1e-4),
+                    learning_rate_init=cfg.get("lr", 1e-3), max_iter=cfg.get("max_iter", 300), early_stopping=True,
+                    random_state=seed)
     if family == "xgboost":
         import xgboost as xgb
         cls = xgb.XGBClassifier if classification else xgb.XGBRegressor
@@ -81,17 +100,50 @@ def _make(family: str, classification: bool, cfg: dict, seed: int, threads: int)
     raise Unsupported(f"unknown classical family {family}")
 
 
+def _early_stopping_ok(y, classification: bool, fraction: float = 0.1) -> bool:
+    """scikit-learn's MLP early stopping holds out `fraction` of the training data (stratified for a classifier):
+    it fails on tiny data or a class with one example, so it is only switched on when that split exists."""
+    n = len(y)
+    n_val = int(np.ceil(fraction * n))
+    if not classification:
+        return n_val >= 2 and n - n_val >= 2
+    _, counts = np.unique(y, return_counts=True)
+    return counts.min() >= 2 and n_val >= len(counts) and n - n_val >= len(counts)
+
+
 class ClassicalAdapter:
     def __init__(self, family: str, classification: bool, n_classes: int = 0):
         self.family, self.classification, self.n_classes = family, classification, n_classes
         self.model = None
+        self.labels = None              # training labels when they were re-encoded to 0..k-1 (classes_ index them)
 
     def fit(self, train, valid, config: dict, budget: dict, callbacks=None) -> dict:
         X, y = train
+        X, y = np.asarray(X), np.asarray(y)
         seed = int(budget.get("seed", 0))
-        self.model = _make(self.family, self.classification, config, seed, int(budget.get("threads", 1)))
         if X.shape[0] == 0:
             raise ValueError("empty training partition")
+        if len(y) != X.shape[0]:
+            raise ValueError(f"{X.shape[0]} training examples but {len(y)} targets")
+        notes, dropped = [], []
+        self.labels = None
+        present = np.unique(y) if self.classification else None
+        if self.classification and len(present) < 2:
+            # one class in this fold's training data (extreme imbalance, tiny data): every family either refuses
+            # it or learns a constant, so the constant (prior) predictor is used and said so
+            from sklearn.dummy import DummyClassifier
+            self.model = DummyClassifier(strategy="prior")
+            notes.append(f"only class {present[0]!r} in the training partition: constant prior predictor used")
+        else:
+            self.model = _make(self.family, self.classification, config, seed, int(budget.get("threads", 1)),
+                               dropped)
+            if self.classification and not np.array_equal(present, np.arange(len(present))):
+                # labels must be 0..k-1 for some libraries (XGBoost) when a class is absent from the fold
+                self.labels = present
+                y = np.searchsorted(present, y)
+            if self.family == "mlp" and not _early_stopping_ok(y, self.classification):
+                self.model.set_params(early_stopping=False)
+                notes.append("too few examples per class for a validation split: MLP early stopping off")
         w = budget.get("sample_weight")
         if w is not None and self.accepts_sample_weight():
             self.model.fit(X, y, sample_weight=np.asarray(w, np.float64))
@@ -102,6 +154,9 @@ class ClassicalAdapter:
         out = {"params": self._n_params()}
         if w is not None:
             out["sample_weight"] = "used" if self.accepts_sample_weight() else "ignored (the estimator takes none)"
+        notes += dropped
+        if notes:
+            out["notes"] = notes
         return out
 
     def accepts_sample_weight(self) -> bool:
@@ -125,8 +180,11 @@ class ClassicalAdapter:
         if self.classification:
             p = np.asarray(self.model.predict_proba(X), np.float64)        # some libraries return float32
             classes = list(getattr(self.model, "classes_", range(p.shape[1])))
-            if self.n_classes and len(classes) != self.n_classes:         # a class absent from the fold's training data
-                full = np.zeros((len(X), self.n_classes))
+            if self.labels is not None:                                   # re-encoded labels -> the original ones
+                classes = [self.labels[int(c)] for c in classes]
+            width = self.n_classes or (int(max(classes)) + 1 if self.labels is not None else 0)
+            if width and (len(classes) != width or self.labels is not None):  # a class absent from the fold's data
+                full = np.zeros((len(X), width))
                 for j, c in enumerate(classes):
                     full[:, int(c)] = p[:, j]
                 p = full
@@ -141,7 +199,8 @@ class ClassicalAdapter:
         f = path / "model.pkl"
         f.write_bytes(pickle.dumps(self.model, protocol=5))
         meta = {"adapter": "classical", "family": self.family, "classification": self.classification,
-                "n_classes": self.n_classes, "sha256": file_hash(f)}
+                "n_classes": self.n_classes, "sha256": file_hash(f),
+                "labels": None if self.labels is None else np.asarray(self.labels).tolist()}
         write_meta(path, meta)
         return meta
 
@@ -151,3 +210,5 @@ class ClassicalAdapter:
         if file_hash(f) != meta["sha256"]:
             raise RuntimeError(f"checkpoint {f} does not match its recorded hash; refusing to load it")
         self.model = pickle.loads(f.read_bytes())
+        lab = meta.get("labels")
+        self.labels = None if lab is None else np.asarray(lab)
