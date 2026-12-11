@@ -58,7 +58,14 @@ def apply(cfg: dict, proposal: dict, runnable: list) -> tuple[dict, dict]:
     from . import config as C
     acc, rej = {}, []
     new = copy.deepcopy(cfg)
-    for k, v in (proposal.get("changes") or {}).items():
+    if not isinstance(proposal, dict):
+        return cfg, {"accepted": {}, "rejected": ["the proposal is not a mapping"], "notes": []}
+    notes = proposal.get("notes") or []
+    proposal = {**proposal, "notes": [str(n)[:500] for n in notes][:20] if isinstance(notes, list) else [str(notes)[:500]]}
+    changes = proposal.get("changes") or {}
+    if not isinstance(changes, dict):
+        return cfg, {"accepted": {}, "rejected": ["changes: expected a mapping"], "notes": proposal["notes"]}
+    for k, v in changes.items():
         if k not in ALLOWED:
             rej.append(f"{k}: outside what an advisor may change")
             continue
@@ -72,6 +79,8 @@ def apply(cfg: dict, proposal: dict, runnable: list) -> tuple[dict, dict]:
             rej.append(f"{k}: expected a mapping")
             continue
         for kk, vv in v.items():
+            if not isinstance(new.get(k), dict):
+                new[k] = {}
             if kk not in ALLOWED[k]:
                 rej.append(f"{k}.{kk}: outside what an advisor may change")
                 continue

@@ -39,6 +39,7 @@ from . import preprocess, profiler, protocol, registry
 from .space import C as Cat
 from .space import Space
 from .study_release import EPOCHS, ReleaseMixin, StudyError  # noqa: F401
+from .study_release import write_json_atomic as _write_json_atomic
 from .trial import asha_rungs, run_trial, save_subset, view_of
 
 STATES = ("CREATED", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED")
@@ -151,8 +152,11 @@ CREATE TABLE IF NOT EXISTS trials (id INTEGER PRIMARY KEY, stage TEXT, candidate
 class Store:
     def __init__(self, path: Path):
         self.path = path
-        with self.conn() as c:
-            c.executescript(SCHEMA)
+        try:
+            with self.conn() as c:
+                c.executescript(SCHEMA)
+        except sqlite3.DatabaseError as e:       # round 21: a corrupted / truncated store is a clear study error
+            raise StudyError(f"the study store {path} is unreadable ({e}); the study cannot be resumed") from None
 
     def conn(self):
         c = sqlite3.connect(self.path, timeout=30, isolation_level=None)
@@ -205,51 +209,242 @@ class InlineExecutor:
 
 
 class LocalExecutor:
-    """One subprocess per trial (`python -m sai_automl.worker`), thread quota by environment, hard timeout that
-    terminates the whole process group."""
+    """One subprocess per trial (`python -m sai_automl.worker`), in its own session / process group.
+
+    Round 21 (unattended multi-tenant workers): the thread quota (OMP / MKL / OpenBLAS / NumExpr / vecLib, capped at
+    the machine's CPU count), an optional address-space cap (memory_mb) and file-size cap (file_mb) applied by the
+    worker before it imports anything heavy, and a private TMPDIR under the trial directory removed afterwards. The
+    executor polls: a hard timeout or `stop` (cancellation) terminates the whole process group (SIGTERM, then
+    SIGKILL), and whatever the worker left running in its group is killed when it exits. A crash (segfault, OOM
+    kill, file-size limit) is a FAILED trial with the signal named. The worker's pid is recorded (worker.pid), so a
+    coordinator that restarts after a crash kills a still-running orphan of the same trial before re-running it."""
     name = "local"
+    accepts_stop = True
+    POLL = 0.2
 
-    def __init__(self, timeout: float = 1800, threads: int = 2):
+    def __init__(self, timeout: float = 1800, threads: int = 2, memory_mb: float | None = None,
+                 file_mb: float | None = None):
         self.timeout, self.threads = timeout, threads
+        self.memory_mb, self.file_mb = memory_mb, file_mb
 
-    def run(self, spec: dict) -> dict:
+    def _threads(self) -> int:
+        try:
+            n = int(self.threads)
+        except (TypeError, ValueError):
+            n = 1
+        return max(1, min(n, os.cpu_count() or 1))
+
+    def run(self, spec: dict, stop=None) -> dict:
         if spec.get("custom_candidate_error"):     # a Python-API candidate that cannot reach a subprocess
             return {"status": "FAILED", "reason": "local backend: " + spec["custom_candidate_error"]}
+        import shutil
         tdir = Path(spec["study_dir"]) / "trials" / str(spec["trial_id"])
         tdir.mkdir(parents=True, exist_ok=True)
+        kill_stale_worker(tdir)                   # an orphan of this trial from a crashed coordinator
+        limits = {}
+        if self.memory_mb and (spec.get("budget") or {}).get("device") != "cuda":
+            limits["memory_bytes"] = int(float(self.memory_mb) * 2 ** 20)   # CUDA maps huge virtual ranges: no cap
+        if self.file_mb:
+            limits["file_bytes"] = int(float(self.file_mb) * 2 ** 20)
         sp = tdir / "spec.json"
-        sp.write_text(json.dumps(spec, default=str))
+        sp.write_text(json.dumps({**spec, "limits": limits}, default=str))
         (tdir / "result.json").unlink(missing_ok=True)
-        env = {**os.environ, "OMP_NUM_THREADS": str(self.threads), "MKL_NUM_THREADS": str(self.threads),
-               "OPENBLAS_NUM_THREADS": str(self.threads),
+        tmpd = tdir / "tmp"
+        shutil.rmtree(tmpd, ignore_errors=True)
+        tmpd.mkdir()
+        n = str(self._threads())
+        env = {**os.environ, "OMP_NUM_THREADS": n, "MKL_NUM_THREADS": n, "OPENBLAS_NUM_THREADS": n,
+               "NUMEXPR_NUM_THREADS": n, "VECLIB_MAXIMUM_THREADS": n, "TMPDIR": str(tmpd), "TEMP": str(tmpd),
+               "TMP": str(tmpd), "PYTHONFAULTHANDLER": "1",
                "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[1]), *spec.get("extra_paths", []),
                                               os.environ.get("PYTHONPATH", "")])}
-        p = subprocess.Popen([sys.executable, "-m", "sai_automl.worker", str(sp)], env=env, start_new_session=True,
-                             stdout=open(tdir / "stdout.txt", "w"), stderr=subprocess.STDOUT)
-        timeout = self.timeout
+        timeout = float(self.timeout)
+        why_cut = "timeout"
         dl = (spec.get("budget") or {}).get("deadline")
-        if dl:                                    # whole-study budget: a trial cannot outlive it
-            timeout = max(1.0, min(timeout, dl - time.time()))
+        if dl and dl - time.time() < timeout:      # whole-study budget: a trial cannot outlive it
+            timeout, why_cut = max(1.0, dl - time.time()), "study budget (search.total_seconds) reached"
+        hd = (spec.get("budget") or {}).get("hard_deadline")
+        if hd and hd - time.time() < timeout:      # round 21: a search trial never outlives the search wall clock
+            timeout, why_cut = max(1.0, hd - time.time()), "study budget (search.max_wall_seconds) reached"
+        with open(tdir / "stdout.txt", "w") as out:
+            p = subprocess.Popen([sys.executable, "-m", "sai_automl.worker", str(sp)], env=env,
+                                 start_new_session=True, stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL)
+        pidf = tdir / "worker.pid"
         try:
-            p.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            import signal
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-                p.wait(timeout=10)
-            except Exception:                   # noqa: BLE001
-                os.killpg(p.pid, signal.SIGKILL)
-            why = "study budget (search.total_seconds) reached" if timeout < self.timeout else "timeout"
-            return {"status": "FAILED", "reason": f"{why} after {timeout:.0f} s (process group terminated)"}
+            pidf.write_text(json.dumps({"pid": p.pid, "start": _proc_start(p.pid)}))
+            end = time.monotonic() + timeout
+            outcome = None
+            while not _exited(p):
+                if stop is not None and stop.is_set():
+                    outcome = {"status": "CANCELLED", "reason": "cancelled while running (process group terminated)"}
+                    break
+                if time.monotonic() >= end:
+                    outcome = {"status": "FAILED",
+                               "reason": f"{why_cut} after {timeout:.0f} s (process group terminated)"}
+                    break
+                time.sleep(self.POLL)
+        except BaseException:                      # the coordinator itself is interrupted: leave nothing running
+            _kill_group(p)
+            pidf.unlink(missing_ok=True)
+            raise
+        _kill_group(p)                             # also what the worker left behind in its group
+        pidf.unlink(missing_ok=True)
+        shutil.rmtree(tmpd, ignore_errors=True)
+        if outcome is not None:
+            return outcome
         r = tdir / "result.json"
         if not r.exists():
-            tail = (tdir / "stdout.txt").read_text()[-400:] if (tdir / "stdout.txt").exists() else ""
-            return {"status": "FAILED", "reason": f"worker exited {p.returncode} without a result: {tail}"}
-        return json.loads(r.read_text())
+            return {"status": "FAILED", "reason": _exit_reason(p.returncode, tdir / "stdout.txt", self.memory_mb)}
+        try:
+            res = json.loads(r.read_text())
+        except (OSError, ValueError) as e:
+            return {"status": "FAILED", "reason": f"unreadable trial result ({type(e).__name__}: {e})"[:500]}
+        if not isinstance(res, dict):
+            return {"status": "FAILED", "reason": "malformed trial result (not an object)"}
+        return res
+
+
+def _exited(p) -> bool:
+    """True once the worker has exited, WITHOUT reaping it (Linux / macOS): its process group id stays reserved
+    until _kill_group has cleaned the group up, so a recycled pid can never be signalled."""
+    if p.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except (AttributeError, ChildProcessError, OSError):
+        return p.poll() is not None
+
+
+def _kill_group(p, grace: float = 5.0):
+    """SIGTERM then SIGKILL to the worker's process group (its session), then reap the worker."""
+    import signal
+    if p.returncode is None:
+        alive = not _exited(p)
+        if alive:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            t = time.monotonic() + grace
+            while not _exited(p) and time.monotonic() < t:
+                time.sleep(0.05)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)       # the leader is a zombie at worst: the group id is still ours
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        p.wait(timeout=30)
+    except subprocess.TimeoutExpired:              # uninterruptible sleep: give up waiting, never hang the study
+        pass
+
+
+def _exit_reason(rc, stdout: Path, memory_mb=None) -> str:
+    """Why a worker ended without a result, for the trial's reason: the signal named, plus the useful part of its
+    output (a Python fatal-error header and the innermost frame of the faulthandler dump, else the last lines)."""
+    import signal
+    try:
+        text = stdout.read_text(errors="replace")
+    except OSError:
+        text = ""
+    lines = [x.strip() for x in text.splitlines() if x.strip()]
+    fatal = next((i for i, x in enumerate(lines) if x.startswith("Fatal Python error")), None)
+    if fatal is not None:
+        frame = next((x for x in lines[fatal:] if x.startswith("File ")), "")
+        tail = lines[fatal] + (f" at {frame}" if frame else "")
+    else:
+        tail = " | ".join(lines[-4:])
+    if rc is not None and rc < 0:
+        try:
+            sig = signal.Signals(-rc).name
+        except ValueError:
+            sig = f"signal {-rc}"
+        what = {"SIGSEGV": "crashed in native code", "SIGBUS": "crashed in native code",
+                "SIGABRT": "aborted", "SIGFPE": "crashed in native code", "SIGILL": "crashed in native code",
+                "SIGXFSZ": "hit the file size limit (execution.max_file_mb)",
+                "SIGKILL": "was killed (out of memory?" + (f" memory cap {memory_mb:g} MB" if memory_mb else "") + ")"
+                }.get(sig, "was killed")
+        msg = f"worker {what} ({sig}) without a result"
+    else:
+        msg = f"worker exited {rc} without a result"
+    return (msg + (f": {tail[-400:]}" if tail else ""))[:500]
+
+
+def kill_stale_worker(tdir: Path):
+    """Kill the process group of a worker recorded in tdir/worker.pid that is still alive (same pid AND same start
+    time: never a recycled pid), e.g. the orphan of a coordinator that was killed mid-trial."""
+    import signal
+    f = Path(tdir) / "worker.pid"
+    try:
+        info = json.loads(f.read_text())
+        pid = int(info["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        f.unlink(missing_ok=True)
+        return False
+    killed = False
+    start = info.get("start")
+    if pid > 1 and pid != os.getpid() and start is not None and _owner_alive(pid, start):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            killed = True
+        except (ProcessLookupError, PermissionError):
+            pass
+    f.unlink(missing_ok=True)
+    return killed
+
+
+class _StopSignal:
+    """The study's stop condition: the caller's event, or a cancellation requested through the store by any
+    process (Study.request_cancel); the store is read at most once a second."""
+
+    def __init__(self, event, store):
+        self.event, self.store, self._t, self._v = event, store, 0.0, False
+
+    def cancel_reason(self):
+        try:
+            return self.store.get("cancel_requested")
+        except Exception:                       # noqa: BLE001 - a busy store never breaks the poll
+            return None
+
+    def is_set(self) -> bool:
+        if self.event is not None and self.event.is_set():
+            return True
+        if not self._v and time.monotonic() - self._t >= 1.0:
+            self._t = time.monotonic()
+            self._v = bool(self.cancel_reason())
+        return self._v
+
+    def set(self):
+        if self.event is not None:
+            self.event.set()
+
+
+_CACHE_GUARD = __import__("threading").Lock()
+
+
+def _read_json(path: Path, default):
+    """A JSON file, or `default` when it is missing or unreadable (a cache is rebuilt, never fatal)."""
+    try:
+        v = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+    return v if isinstance(v, type(default)) else default
+
+
+def _positive(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f > 0 and f == f and f != float("inf") else None
+
+
+STUDY_ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
 
 # ---- the coordinator lock ------------------------------------------------------------------------------------------
-_HELD: dict = {}                 # lock file -> depth held by this process (run, freeze and evaluate nest)
+_HELD: dict = {}                 # lock file -> [owning thread, depth] (run, freeze and evaluate nest in one thread)
+_HELD_GUARD = __import__("threading").Lock()
 
 
 def _proc_start(pid: int):
@@ -295,7 +490,8 @@ class Study(ReleaseMixin):
     @classmethod
     def create(cls, cfg: dict, root: str | Path = "runs", handle: dict | None = None) -> "Study":
         import yaml
-        cfg = C.validate(cfg)
+        # a host (the SaaS image) sets $SAI_AUTOML_DATA_ROOT: data / split-manifest / portfolio paths stay inside it
+        cfg = C.validate(cfg, data_root=os.environ.get("SAI_AUTOML_DATA_ROOT") or None)
         sdir = Path(root) / cfg["study"]
         digest = C.digest(cfg)
         if (sdir / ".creating").exists():          # an interrupted creation: nothing in it was ever used; start over
@@ -367,7 +563,15 @@ class Study(ReleaseMixin):
         return self.primary in C.LOWER_IS_BETTER
 
     def state(self) -> str:
-        return self.store.get("state", "CREATED")
+        st = self.store.get("state", "CREATED")
+        if st == "RUNNING" and not self.coordinator_alive():
+            return "PAUSED"                         # the coordinator died (crash, SIGKILL): resumable, see status()
+        return st
+
+    def state_reason(self) -> str | None:
+        if self.store.get("state") == "RUNNING" and not self.coordinator_alive():
+            return "the coordinator stopped without recording an end (crash or kill); run again to resume"
+        return self.store.get("state_reason")
 
     def _candidates(self) -> tuple[list, list]:
         meta = json.loads((self.dir / "data" / "dev.npz.json").read_text())
@@ -484,7 +688,7 @@ class Study(ReleaseMixin):
                                                           inp.get("input"))}
         key =json.dumps([cid, cfg, spec], sort_keys=True, default=str)
         cache_f = self.dir / "profile_cache.json"
-        cache = json.loads(cache_f.read_text()) if cache_f.exists() else {}
+        cache = _read_json(cache_f, {})
         if key in cache:
             return cache[key]
         try:
@@ -496,8 +700,10 @@ class Study(ReleaseMixin):
             for r in rep.values():
                 if isinstance(r, dict) and "frontend" not in r and ("ram_bytes" in r or "flash_bytes" in r):
                     frontend.add_estimate(r, spec["front_end"])
-        cache[key] = rep
-        cache_f.write_text(json.dumps(cache, default=str))
+        with _CACHE_GUARD:                          # parallel trials: merge, never lose another thread's entry
+            cache = _read_json(cache_f, {})
+            cache[key] = rep
+            _write_json_atomic(cache_f, cache, default=str)
         return rep
 
     def objective_values(self, primary: float, resources: dict | None) -> list | None:
@@ -522,10 +728,16 @@ class Study(ReleaseMixin):
         return {"trial_id": tid, "study_dir": str(self.dir), "cfg": self.cfg, "candidate": cand, "config": cfg,
                 "folds": json.loads((self.dir / "data" / "folds.json").read_text()), "seeds": seeds,
                 "fidelity": fidelity, "stage": stage, "dev_data": str(self.dir / "data" / "dev.npz"),
-                "budget": {"threads": e["cpu_threads_per_trial"], "device": dev,
+                # round 21: never more threads than the machine has (a tenant's thread count is a request)
+                "budget": {"threads": LocalExecutor(threads=e["cpu_threads_per_trial"])._threads(),
+                           "device": dev,
                            # search trials end at the study budget once one has completed (a budget too tight
                            # for any fit still yields a model); the shortlist keeps its budget-adapted plan
                            "deadline": self._trial_deadline() if stage in SEARCH_STAGES and self._has_result()
+                           else None,
+                           # round 21: once a search trial has completed, the search wall clock is a hard limit for
+                           # the next ones (executor kill), like the deadline above (the first may finish)
+                           "hard_deadline": self._search_deadline() if stage in SEARCH_STAGES and self._has_result()
                            else None,
                            "max_epochs": EPOCHS.get(self.cfg["search"]["preset"], 30),
                            "trial_seconds": self.cfg["search"]["trial_timeout_seconds"]},
@@ -552,17 +764,35 @@ class Study(ReleaseMixin):
         e = self.cfg["execution"]
         if e["backend"] == "inline":
             return InlineExecutor()
-        return LocalExecutor(self.cfg["search"]["trial_timeout_seconds"], e["cpu_threads_per_trial"])
+        return LocalExecutor(self.cfg["search"]["trial_timeout_seconds"], e["cpu_threads_per_trial"],
+                             _positive(e.get("memory_mb_per_trial") or os.environ.get("SAI_AUTOML_TRIAL_MEMORY_MB")),
+                             _positive(e.get("max_file_mb") or os.environ.get("SAI_AUTOML_TRIAL_FILE_MB")))
 
     def _lock(self):
         """The study lock (coordinator.lock), taken by run(), freeze() and evaluate_sealed(): created atomically,
         re-entrant within this process; a lock whose owner is dead (or whose PID now belongs to another process) is
         stale and replaced. Release with _unlock()."""
+        import threading
         lk = self.dir / "coordinator.lock"
         key = str(lk.resolve())
-        if _HELD.get(key):
-            _HELD[key] += 1
-            return lk
+        me = threading.get_ident()
+        with _HELD_GUARD:                  # round 21: re-entrant per thread, exclusive between threads
+            h = _HELD.get(key)
+            if h:
+                if h[0] != me:
+                    raise StudyError(f"another coordinator (pid {os.getpid()}, another thread) is running this study")
+                h[1] += 1
+                return lk
+            _HELD[key] = [me, 0]           # reserved while this thread takes the file lock
+        try:
+            return self._lock_file(lk, key, me)
+        except BaseException:
+            with _HELD_GUARD:
+                if _HELD.get(key, [None])[1] == 0:
+                    _HELD.pop(key, None)
+            raise
+
+    def _lock_file(self, lk, key, me):
         for _ in range(5):
             try:
                 fd = os.open(lk, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -588,24 +818,47 @@ class Study(ReleaseMixin):
                 continue
             with os.fdopen(fd, "w") as f:
                 f.write(json.dumps({"pid": os.getpid(), "start": _proc_start(os.getpid()), "t": time.time()}))
-            _HELD[key] = 1
+            with _HELD_GUARD:
+                _HELD[key] = [me, 1]
             return lk
         raise StudyError("could not take the study lock (coordinator.lock keeps changing)")
 
     def _unlock(self, lk):
         key = str(Path(lk).resolve())
-        n = _HELD.get(key, 0) - 1
-        if n > 0:
-            _HELD[key] = n
-            return
-        _HELD.pop(key, None)
+        with _HELD_GUARD:
+            h = _HELD.get(key)
+            if h and h[1] > 1:
+                h[1] -= 1
+                return
+            _HELD.pop(key, None)
         Path(lk).unlink(missing_ok=True)
+
+    def coordinator_alive(self) -> bool:
+        """A live coordinator holds this study's lock (this process or another one)."""
+        lk = self.dir / "coordinator.lock"
+        with _HELD_GUARD:
+            if _HELD.get(str(lk.resolve()), [None, 0])[1] > 0:
+                return True
+        try:
+            raw = lk.read_text().strip()
+            info = json.loads(raw) if raw.startswith("{") else {"pid": int(raw), "start": None}
+            pid = int(info["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        return pid != os.getpid() and _owner_alive(pid, info.get("start"))
 
     def _execute(self, ex, tid, cand, cfg, seeds, fidelity, stage, prune=None, extra=None) -> dict:
         self.store.update(tid, status="RUNNING", started=time.time())
         if self._prescreen_on():
             self.store.update(tid, resources=self.resources(cand, cfg))
-        res = ex.run(self._spec(tid, cand, cfg, seeds, fidelity, stage, prune, extra))
+        spec = self._spec(tid, cand, cfg, seeds, fidelity, stage, prune, extra)
+        try:
+            stop = getattr(self, "_stop", None)
+            res = ex.run(spec, stop=stop) if getattr(ex, "accepts_stop", False) and stop is not None else ex.run(spec)
+        except Exception as e:                  # noqa: BLE001 - round 21: an executor failure fails the trial, not the study
+            res = {"status": "FAILED", "reason": f"executor error: {type(e).__name__}: {e}"[:500]}
+        if not isinstance(res, dict):
+            res = {"status": "FAILED", "reason": f"malformed trial result ({type(res).__name__})"}
         st = res.get("status", "FAILED")
         self.store.update(tid, status=st if st in TRIAL_STATES else "FAILED", reason=res.get("reason"), result=res,
                           finished=time.time())
@@ -621,23 +874,68 @@ class Study(ReleaseMixin):
         on_trial(trial_row_dict) is called after every trial (progress, cancellation by setting `stop`)."""
         lk = self._lock()
         self._on_trial = on_trial
+        self._stop = _StopSignal(stop, self.store)
+        err = None
         try:
-            return self._run(executor or self._executor(), stop)
+            return self._run(executor or self._executor(), self._stop)
+        except BaseException as e:
+            err = e
+            raise
         finally:
-            if self.state() == "RUNNING":           # interrupted by an error: the time until a resume is a pause
-                self.store.set("state", "PAUSED")
-                self.store.set("paused_at", time.time())
+            if self.store.get("state") == "RUNNING":     # interrupted by an error: the time until a resume is a pause
+                if self._stop.cancel_reason():
+                    self._cancelled(self._stop.cancel_reason())
+                else:
+                    why = f"{type(err).__name__}: {err}"[:500] if err is not None else "interrupted"
+                    self.set_state("PAUSED", f"interrupted by an error ({why}); run again to resume")
+                    self.store.set("paused_at", time.time())
+            self._stop = None
             self._unlock(lk)
+
+    def set_state(self, state: str, reason: str | None = None):
+        """Every study state change records why (round 21: a SaaS study always ends with a reason)."""
+        self.store.set("state", state)
+        self.store.set("state_reason", reason)
+        self.store.set("state_changed", time.time())
+
+    def request_cancel(self, reason: str = "cancelled by request") -> str:
+        """Cancel the study from any thread or process. A running coordinator sees it within about a second, kills
+        the running trial(s) and ends CANCELLED; without a live coordinator the study is marked CANCELLED now.
+        A cancelled study is terminal (run() returns its status, never resumes). Returns the resulting state."""
+        if self.state() in ("COMPLETED", "FAILED", "CANCELLED"):
+            return self.state()
+        self.store.set("cancel_requested", str(reason)[:500])
+        try:
+            lk = self._lock()
+        except StudyError:                      # a coordinator is running: it ends the study itself
+            return "CANCELLING"
+        try:
+            if self.state() not in ("COMPLETED", "FAILED", "CANCELLED"):
+                self._cancelled(reason)
+        finally:
+            self._unlock(lk)
+        return self.state()
+
+    def _cancelled(self, reason):
+        for t in self.store.trials():
+            if t["status"] in ("QUEUED", "RUNNING"):
+                kill_stale_worker(self.dir / "trials" / str(t["id"]))
+                self.store.update(t["id"], status="CANCELLED", reason=f"study cancelled: {reason}"[:500],
+                                  finished=time.time())
+        self.set_state("CANCELLED", str(reason)[:500])
 
     def _run(self, ex, stop) -> dict:
         if self.state() in ("COMPLETED", "CANCELLED"):
+            return self.status()
+        if stop.cancel_reason():                    # cancelled while no coordinator was running
+            self._cancelled(stop.cancel_reason())
             return self.status()
         s = self.cfg["search"]
         pa = self.store.get("paused_at")
         if pa is not None:                          # resumed: the pause does not count against the budgets
             self.store.set("paused_seconds", float(self.store.get("paused_seconds", 0)) + max(0.0, time.time() - pa))
             self.store.set("paused_at", None)
-        self.store.set("state", "RUNNING")
+        self.set_state("RUNNING", "search running")
         t_start = self.store.get("started") or time.time()
         self.store.set("started", t_start)
         deadline = t_start + s["max_wall_seconds"] + self.store.get("paused_seconds", 0)
@@ -647,13 +945,15 @@ class Study(ReleaseMixin):
             if (cid, "null") not in done and not any(t["candidate"] == cid and t["status"] == "SKIPPED" for t in self.store.trials()):
                 self.store.add("registry", cid, None, [], 0, "SKIPPED", why)
         if not run_c:
-            self.store.set("state", "FAILED")
+            self.set_state("FAILED", "no candidate can run on this study: " + "; ".join(f"{c}: {w}" for c, w in skip_c))
             raise StudyError("no candidate can run on this study: " + "; ".join(f"{c}: {w}" for c, w in skip_c))
         seed0 = self.cfg["protocol"]["seeds"][:1]
         ctx = {"family": C.task_family(self.cfg["task"])}
         # resume: unfinished trials re-run under the same id (idempotent: same spec, same seeds)
         for t in self.store.trials():
-            if t["status"] in ("QUEUED", "RUNNING"):
+            if stop.is_set():
+                break
+            if t["status"] in ("QUEUED", "RUNNING") or (t["status"] == "CANCELLED" and t["stage"] != "ensemble"):
                 res_ = self._execute(ex, t["id"], t["candidate"], t["config"], t["seeds"], t["fidelity"], t["stage"],
                                      None, self._extra_of(t))
                 if t["stage"] == "tpe" and t["optuna"] and "distributions" in t["optuna"]:
@@ -899,9 +1199,14 @@ class Study(ReleaseMixin):
         if not (stop and stop.is_set()) and self.cfg["search"].get("warm_start") is not None:
             self._record_portfolio()
         paused = bool(stop and stop.is_set())
-        self.store.set("state", "COMPLETED" if not paused else "PAUSED")
+        if paused and stop.cancel_reason():
+            self._cancelled(stop.cancel_reason())
+            return self.status()
         if paused:
+            self.set_state("PAUSED", "stopped on request; run again to resume")
             self.store.set("paused_at", time.time())     # a resume adds the pause to paused_seconds
+        else:
+            self.set_state("COMPLETED", "search, shortlist and profiling finished")
         return self.status()
 
     def _extra_of(self, t) -> dict | None:
@@ -1201,6 +1506,12 @@ class Study(ReleaseMixin):
     def _has_result(self) -> bool:
         return any(t["status"] == "COMPLETED" and t["stage"] in SEARCH_STAGES for t in self.store.trials())
 
+    def _search_deadline(self) -> float | None:
+        start = self.store.get("started")
+        if not start:
+            return None
+        return float(start) + float(self.cfg["search"]["max_wall_seconds"]) + float(self.store.get("paused_seconds", 0))
+
     def _trial_deadline(self) -> float | None:
         """Absolute time by which a trial must end under the whole-study budget (a 3x per-fit reserve is kept for the
         shortlist, refit and sealed test only once the search is over; during the search, the search deadline)."""
@@ -1423,7 +1734,7 @@ class Study(ReleaseMixin):
 
     def _write_leaderboard(self):
         lb = self.leaderboard()
-        (self.dir / "leaderboard.json").write_text(json.dumps(lb, indent=1, default=float))
+        _write_json_atomic(self.dir / "leaderboard.json", lb, indent=1, default=float)
         with open(self.dir / "leaderboard.csv", "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["rank", "trial", "candidate", "primary", "primary_std", "worst_group", "feasible", "sai", "config"])
@@ -1434,7 +1745,8 @@ class Study(ReleaseMixin):
     def status(self) -> dict:
         tr = self.store.trials()
         from collections import Counter
-        return {"study": self.cfg["study"], "state": self.state(), "task": self.cfg["task"], "primary": self.primary,
+        return {"study": self.cfg["study"], "state": self.state(), "state_reason": self.state_reason(),
+                "task": self.cfg["task"], "primary": self.primary,
                 "trials": dict(Counter(t["status"] for t in tr)), "stages": dict(Counter(t["stage"] for t in tr)),
                 "notes": self.store.get("notes", []), "frozen": (self.dir / "selection_manifest.json").exists(),
                 "test_opened": (self.dir / "final_test_metrics.json").exists(),
@@ -1442,4 +1754,9 @@ class Study(ReleaseMixin):
 
 
 def open_study(root: str | Path, study_id: str) -> Study:
-    return Study(Path(root) / study_id)
+    """The study `study_id` under root. Round 21: the id is a study name (1-64 letters, digits, _ or -), never a path,
+    so a caller-supplied id cannot reach outside root."""
+    sid = str(study_id)
+    if not sid or len(sid) > 64 or not set(sid) <= STUDY_ID_CHARS:
+        raise StudyError(f"invalid study id {sid[:80]!r}: 1-64 letters, digits, _ or -")
+    return Study(Path(root) / sid)

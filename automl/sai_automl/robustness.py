@@ -17,6 +17,8 @@ registers its bearing / motor physics model). The unseen-machine case is the gro
 
 from __future__ import annotations
 
+import os
+import re
 import zlib
 
 import numpy as np
@@ -29,17 +31,50 @@ def register(name: str, fn):
     _EXTRA[name] = fn
 
 
+_IMPORT_PATH = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z][A-Za-z0-9_]*$")
+# modules a config may never import a perturbation from: importing or calling into them from a tenant's config
+# would be code execution on the worker, not a perturbation
+_DENY = ("os", "sys", "subprocess", "shutil", "builtins", "importlib", "ctypes", "pickle", "marshal", "socket",
+         "pty", "multiprocessing", "runpy", "code", "codeop", "posix", "nt", "signal", "threading", "asyncio",
+         "urllib", "http", "ftplib", "tempfile", "pathlib", "io", "glob", "webbrowser", "antigravity", "this")
+
+
+def import_problem(path) -> str | None:
+    """Why a config-declared import path ("package.module:function") may not be imported, or None. With
+    $SAI_AUTOML_ALLOWED_IMPORTS (comma-separated module prefixes) set, only those modules are allowed."""
+    s = str(path)
+    if not _IMPORT_PATH.match(s):
+        return "not 'package.module:function'"
+    mod = s.split(":", 1)[0]
+    top = mod.split(".")[0]
+    if top in _DENY or any(part.startswith("_") for part in mod.split(".")):
+        return f"module {mod} is not allowed"
+    allowed = [a.strip() for a in os.environ.get("SAI_AUTOML_ALLOWED_IMPORTS", "").split(",") if a.strip()]
+    if allowed and not any(mod == a or mod.startswith(a.rstrip(".") + ".") for a in allowed):
+        return f"module {mod} is not in the allowed imports"
+    return None
+
+
 def resolve(cfg: dict) -> list:
     """Register the perturbations a study declares as import paths (robustness.extra: {name: "pkg.mod:fn"}), so
     trial workers in other processes have them too. Returns problems (a failing import is reported, not fatal)."""
     import importlib
+    import inspect
     bad = []
-    for name, path in ((cfg.get("robustness") or {}).get("extra") or {}).items():
+    extra = (cfg.get("robustness") or {}).get("extra") or {}
+    for name, path in (extra.items() if isinstance(extra, dict) else []):
         if name in _EXTRA:
+            continue
+        why = import_problem(path)
+        if why:
+            bad.append(f"{name}: {why}"[:200])
             continue
         try:
             mod, fn = str(path).split(":", 1)
-            register(name, getattr(importlib.import_module(mod), fn))
+            obj = getattr(importlib.import_module(mod), fn)
+            if not inspect.isfunction(obj):
+                raise TypeError(f"{path} is not a Python function")
+            register(name, obj)
         except Exception as e:                  # noqa: BLE001
             bad.append(f"{name}: {type(e).__name__}: {e}"[:200])
     return bad
@@ -59,7 +94,7 @@ def augment(X: np.ndarray, names: list, rng: np.random.Generator, copies: int = 
     X = np.asarray(X, np.float64)
     outs, idx = [], []
     usable = [n for n in names if n != "dead_channel"] + (["dead_channel"] if "dead_channel" in names else [])
-    for _ in range(max(0, int(copies))):
+    for _ in range(max(0, int(copies)) if usable and len(X) else 0):
         pick = rng.integers(len(usable), size=len(X))
         Y = X.copy()
         for k, name in enumerate(usable):
@@ -71,7 +106,7 @@ def augment(X: np.ndarray, names: list, rng: np.random.Generator, copies: int = 
                 Y[m, c] = 0.0 if X.ndim >= 3 else np.nan
                 continue
             got = dict(perturbations(X[m], [name], int(rng.integers(1 << 30))))
-            if name in got:
+            if name in got and not isinstance(got[name], Exception):
                 Y[m] = got[name]
         outs.append(Y)
         idx.append(np.arange(len(X)))
@@ -134,9 +169,16 @@ def perturbations(X: np.ndarray, names: list, seed: int = 0):
         elif name.startswith("speed_") and seq and X.ndim == 3:
             yield name, _speed(X, rng, float(name[len("speed_"):].rstrip("pct")))
         elif name in _EXTRA:
-            Y = _EXTRA[name](X.copy(), rng)
-            if Y is not None:                          # None: not applicable to this input kind
-                yield name, np.asarray(Y, np.float64)
+            try:                                       # a host / config perturbation must not break the suite
+                Y = _EXTRA[name](X.copy(), rng)
+                if Y is not None:                      # None: not applicable to this input kind
+                    Y = np.asarray(Y, np.float64)
+                    if Y.shape != X.shape:
+                        raise ValueError(f"returned shape {list(Y.shape)} for input {list(X.shape)}")
+            except Exception as e:                     # noqa: BLE001 - reported by run() as a failed perturbation
+                Y = e
+            if Y is not None:
+                yield name, Y
 
 
 def run(ex, predict, score, names: list, seed: int = 0) -> dict:
@@ -144,6 +186,9 @@ def run(ex, predict, score, names: list, seed: int = 0) -> dict:
     from .preprocess import Examples
     out = {}
     for name, Xp in perturbations(ex.X, names, seed):
+        if isinstance(Xp, Exception):
+            out[name] = f"failed: {type(Xp).__name__}: {Xp}"[:200]
+            continue
         exp = Examples(Xp.astype(ex.X.dtype if ex.X.dtype != object else np.float64), ex.y, ex.ids, ex.groups,
                        ex.weight, ex.cat, ex.times)
         try:

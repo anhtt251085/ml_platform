@@ -39,6 +39,25 @@ def tabpfn_licence() -> str | None:
             "(then set TABPFN_TOKEN)")
 
 
+def chronos_available() -> str | None:
+    """A registry `check` for chronos_bolt: None when it can run; the reason otherwise (offline and the weights not
+    in the Hugging Face cache, or a local SAI_AUTOML_CHRONOS_MODEL path that does not exist)."""
+    if Path(CHRONOS_MODEL).expanduser().is_absolute() or CHRONOS_MODEL.startswith("."):
+        return None if Path(CHRONOS_MODEL).expanduser().exists() else \
+            f"blocked: SAI_AUTOML_CHRONOS_MODEL {CHRONOS_MODEL} does not exist"
+    if not any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes")
+               for k in ("SAI_AUTOML_OFFLINE", "HF_HUB_OFFLINE")):
+        return None
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        hit = try_to_load_from_cache(CHRONOS_MODEL, "config.json")
+        if isinstance(hit, str):
+            return None
+    except Exception:                       # noqa: BLE001
+        pass
+    return f"blocked: offline and the {CHRONOS_MODEL} weights are not cached"
+
+
 class FoundationAdapter:
     """Tabular foundation models (fit = condition on the training set; predict = in-context inference)."""
 
@@ -106,8 +125,16 @@ class FoundationForecaster:
 
     def _load(self):
         if self.pipe is None:
-            from chronos import BaseChronosPipeline
-            self.pipe = BaseChronosPipeline.from_pretrained(CHRONOS_MODEL, device_map="cpu")
+            try:
+                from chronos import BaseChronosPipeline
+            except ImportError:
+                raise Unsupported("blocked: install chronos-forecasting") from None
+            try:
+                self.pipe = BaseChronosPipeline.from_pretrained(CHRONOS_MODEL, device_map="cpu")
+            except Exception as e:            # noqa: BLE001 - offline, missing or unreadable weights: a clean reason
+                raise Unsupported(f"blocked: the {CHRONOS_MODEL} weights are not available ({type(e).__name__}: "
+                                  f"{str(e)[:200]}); download them once or set SAI_AUTOML_CHRONOS_MODEL to a local "
+                                  "copy") from None
             self.meta = {"model_id": CHRONOS_MODEL, "mode": "zero-shot", "pretraining_overlap": "unknown",
                          "revision": getattr(getattr(self.pipe, "model", None), "config", None).__dict__.get("_commit_hash")
                          if getattr(getattr(self.pipe, "model", None), "config", None) is not None else None}

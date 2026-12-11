@@ -43,7 +43,12 @@ def cache_dir() -> Path:
 
 
 def fetch(url: str) -> tuple[bytes, str]:
-    """Bytes of a URL (cached by URL hash) and their SHA-256."""
+    """Bytes of a URL (cached by URL hash) and their SHA-256. HTTP(S) only: a URL taken from downloaded metadata
+    (OpenML's file URL) can never read a local file (file://) or another scheme."""
+    from urllib.parse import urlsplit
+    u = urlsplit(str(url))
+    if u.scheme not in ("https", "http") or not u.hostname:
+        raise ValueError(f"only http(s) downloads are allowed, not {str(url)[:80]!r}")
     f = cache_dir() / hashlib.sha256(url.encode()).hexdigest()[:32]
     if f.exists():
         raw = f.read_bytes()
@@ -53,7 +58,7 @@ def fetch(url: str) -> tuple[bytes, str]:
             raw = r.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             raise ValueError(f"{url}: larger than {MAX_BYTES // 2 ** 20} MB")
-        tmp = f.with_suffix(".tmp")
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")   # per process: two workers may fetch at once
         tmp.write_bytes(raw)
         tmp.replace(f)
     return raw, hashlib.sha256(raw).hexdigest()
