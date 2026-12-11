@@ -95,3 +95,31 @@ Legend: ★ built and tested · ◐ partly · ○ ongoing (not built) · — not
 
 A frozen selection with a SAI path becomes a normal platform project (*Build it with SAI*): the architecture is
 trained again by the product pipeline, compiled, verified bit-exactly and packaged.
+
+## Input and configuration limits (round 21, multi-tenant hosts)
+
+Bad data and bad configs are rejected before any split or trial, with a typed error (`config.ConfigError` listing
+every problem, `data.DataError`, or `StudyError` naming the failed data checks):
+
+- Config: unknown keys at the top level and in `data`, `protocol`, `search`, `execution`, `selection` are errors
+  (with a "did you mean" hint); every numeric field is type- and range-checked (booleans are not integers, NaN / inf
+  are refused). Upper bounds: `search.max_trials` 10,000, `max_wall_seconds` / `total_seconds` 30 days,
+  `trial_timeout_seconds` 7 days, `execution.cpu_threads_per_trial` / `parallel_trials` 64; a host lowers them
+  with `SAI_AUTOML_MAX_TRIALS`, `SAI_AUTOML_MAX_WALL_SECONDS`, `SAI_AUTOML_MAX_TRIAL_SECONDS`,
+  `SAI_AUTOML_MAX_THREADS`, `SAI_AUTOML_MAX_PARALLEL`. `search.pin` values must lie inside the candidate's space.
+- Paths: `config.validate(cfg, data_root=...)`, `config.load(path, data_root=...)` and `data.load(cfg, root=...)`
+  (or `SAI_AUTOML_DATA_ROOT`) keep `data.path` / `protocol.split_manifest` inside the tenant's data directory
+  (`..` and symlinks resolved); only regular files are opened.
+- Imports from configs (`robustness.extra`): never from `os`, `sys`, `subprocess`, `builtins`, ... and only plain
+  Python functions; `SAI_AUTOML_ALLOWED_IMPORTS` (comma-separated module prefixes) restricts them further.
+- Data size: `SAI_AUTOML_MAX_FILE_BYTES` (2 GiB, also the uncompressed size of an `.npz`), `SAI_AUTOML_MAX_CSV_BYTES`
+  (512 MiB), `SAI_AUTOML_MAX_ROWS` (5M), `SAI_AUTOML_MAX_COLUMNS` (10k), `SAI_AUTOML_MAX_VALUES` (500M), checked from
+  file metadata before a full read where the format allows it.
+- Data checks that block a study: fewer than 10 examples, a constant regression target, more classes than half the
+  examples (an identifier or a continuous target), mismatched lengths of X / y / groups / feature names / columns,
+  ragged windows, label indices outside the declared classes, an entity shorter than the window, non-finite time
+  values, negative or non-finite weights. +-inf feature values are treated as missing (imputed). A class with one
+  example is a warning (`rare_classes`).
+- Metrics never return NaN / inf: NaN probability rows score as uniform (`non_finite_predictions` counts them),
+  regression metrics with non-finite predictions are `{"value": None, "reason": ...}` (the trial fails with that
+  reason instead of ranking NaN).

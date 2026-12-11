@@ -169,8 +169,8 @@ def build(ds: Dataset, rows: np.ndarray, cfg: dict, trial_cfg: dict | None = Non
     if fe["input_format"] == "int16":
         X = as_int16(X, scale)
     X = _decimate(X, fe["decimate"])
-    if not np.isfinite(X).all():
-        X = np.nan_to_num(X)              # missing samples inside a window: zero after scaling (masking is ongoing)
+    if not np.isfinite(X).all():          # missing samples inside a window: zero after scaling (masking is ongoing);
+        X = np.where(np.isfinite(X), X, 0.0).astype(np.float32)     # +-inf too (nan_to_num would make them 3e38)
     return Examples(X, np.asarray(ys), np.array(ids, dtype=object), np.array(gs, dtype=object),
                     times=np.asarray(ts))
 
@@ -245,15 +245,22 @@ class Pipeline:
         if self.view == "sequence":
             if ex.X.ndim != 3:
                 raise ValueError("sequence models need sequence examples")
-            m = ex.X.mean(axis=(0, 2))
-            s = ex.X.std(axis=(0, 2))
+            Xs = np.where(np.isfinite(ex.X), ex.X, np.nan)
+            m = np.nan_to_num(np.nanmean(Xs, axis=(0, 2))) if np.isfinite(Xs).any() else np.zeros(ex.X.shape[1])
+            s = np.nan_to_num(np.nanstd(Xs, axis=(0, 2))) if np.isfinite(Xs).any() else np.ones(ex.X.shape[1])
             self.state = {"mean": m.tolist(), "std": np.where(s < 1e-8, 1.0, s).tolist()}
             return self
-        Xn = self._table(ex)
-        med = np.nanmedian(Xn, 0) if len(Xn) else np.zeros(Xn.shape[1])
+        Xn = np.asarray(self._table(ex), np.float64)
+        Xn = np.where(np.isinf(Xn), np.nan, Xn)            # +-inf is missing, like NaN (imputed, never scaled)
+        if len(Xn) and np.isnan(Xn).all(0).any():
+            med = np.zeros(Xn.shape[1])                    # an all-missing column: imputed with 0 (no warning noise)
+            ok = ~np.isnan(Xn).all(0)
+            med[ok] = np.nanmedian(Xn[:, ok], 0)
+        else:
+            med = np.nanmedian(Xn, 0) if len(Xn) else np.zeros(Xn.shape[1])
         med = np.where(np.isfinite(med), med, 0.0)
         Xi = np.where(np.isnan(Xn), med, Xn)
-        mu, sd = Xi.mean(0), Xi.std(0)
+        mu, sd = (Xi.mean(0), Xi.std(0)) if len(Xi) else (np.zeros(Xi.shape[1]), np.ones(Xi.shape[1]))
         cats = {}
         for c, v in (ex.cat or {}).items():
             vals, cnt = np.unique(v, return_counts=True)
@@ -272,9 +279,11 @@ class Pipeline:
             m = np.asarray(st["mean"], np.float32)[None, :, None]
             s = np.asarray(st["std"], np.float32)[None, :, None]
             return ((ex.X - m) / s).astype(np.float32)
-        Xn = self._table(ex)
+        Xn = np.asarray(self._table(ex), np.float64)
         med = np.asarray(st["median"])
-        Xi = np.where(np.isnan(Xn), med, Xn)
+        if Xn.ndim != 2 or Xn.shape[1] != len(med):
+            raise ValueError(f"expected {len(med)} input features, got {Xn.shape[1] if Xn.ndim == 2 else Xn.shape}")
+        Xi = np.where(np.isfinite(Xn), Xn, med)
         out = [(Xi - np.asarray(st["mean"])) / np.asarray(st["std"])]
         for c, vocab in st["categories"].items():
             v = ex.cat[c]

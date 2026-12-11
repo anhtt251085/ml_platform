@@ -27,6 +27,25 @@ class Param:
     when: dict = field(default_factory=dict)    # {other_param: value or [values]}
     default: object = None
 
+    def __post_init__(self):
+        """Reject a parameter no sampler can draw from (custom models declare spaces in study configs)."""
+        n = self.name
+        if self.kind not in ("categorical", "ordinal", "int", "float"):
+            raise ValueError(f"space parameter {n}: kind must be categorical, ordinal, int or float")
+        if self.kind in ("categorical", "ordinal"):
+            if not isinstance(self.choices, (list, tuple)) or not self.choices:
+                raise ValueError(f"space parameter {n}: a non-empty list of choices")
+            return
+        for b in (self.low, self.high):
+            if isinstance(b, bool) or not isinstance(b, (int, float)) or not math.isfinite(b):
+                raise ValueError(f"space parameter {n}: low and high must be finite numbers")
+        if self.low > self.high:
+            raise ValueError(f"space parameter {n}: low {self.low} > high {self.high}")
+        if self.log and self.low <= 0:
+            raise ValueError(f"space parameter {n}: a log scale needs low > 0")
+        if not isinstance(self.when, dict):
+            raise ValueError(f"space parameter {n}: when must be a mapping")
+
 
 @dataclass
 class Space:
@@ -50,8 +69,15 @@ class Space:
 
     def allows(self, p: Param, v) -> bool:
         if p.kind in ("categorical", "ordinal"):
-            return v in p.choices
-        return isinstance(v, (int, float)) and p.low <= v <= p.high
+            try:
+                return v in p.choices
+            except TypeError:
+                return False
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return False
+        if p.kind == "int" and float(v) != int(v):
+            return False
+        return p.low <= v <= p.high
 
     def defaults(self, ctx: dict | None = None, prefer: dict | None = None) -> dict:
         """The default configuration; `prefer`: values to use instead where the space allows them (a pinned or
