@@ -618,6 +618,9 @@ def run_job(ctx, p: dict):
         st = Study.create(cfg, ROOT(), handle=h)
     except StudyError as e:
         raise AutoMLError(scrub(e)) from None
+    except ValueError as e:                        # config.ConfigError: every problem of the study settings
+        probs = getattr(e, "problems", None) or [str(e)]
+        raise AutoMLError("invalid study settings: " + "; ".join(scrub(x) for x in probs)[:1000]) from None
     del h                                          # the study keeps its own copy of the data
     sp = (st.dir / "splits.json").read_text()
     import json

@@ -58,7 +58,7 @@ def fetch(url: str) -> tuple[bytes, str]:
             raw = r.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             raise ValueError(f"{url}: larger than {MAX_BYTES // 2 ** 20} MB")
-        tmp = f.with_suffix(".tmp")
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")   # per process: two workers may fetch at once
         tmp.write_bytes(raw)
         tmp.replace(f)
     return raw, hashlib.sha256(raw).hexdigest()

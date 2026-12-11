@@ -143,8 +143,9 @@ def candidate_from_config(d: dict):
     for k in ("id", "adapter", "tasks"):
         if not d.get(k):
             raise ValueError(f"custom model needs '{k}'")
-    if ":" not in d["adapter"]:
+    if not isinstance(d["adapter"], str) or ":" not in d["adapter"]:
         raise ValueError("adapter must be 'package.module:Class'")
+    _check_adapter_path(d["adapter"])
     return _registry.Candidate(
         id=str(d["id"]), family=str(d.get("family", d["id"])), tasks=tuple(d["tasks"]),
         input_kind=d.get("input_kind", "tabular"), adapter="custom",
@@ -166,9 +167,22 @@ def register_config_models(cfg: dict):
             register_candidate(candidate_from_config(m), replace=True)
 
 
+def _check_adapter_path(path: str):
+    """A config-declared adapter is imported in the coordinator and every trial worker: refuse modules no study may
+    import (os, subprocess, ...) and, with $SAI_AUTOML_ALLOWED_IMPORTS set, anything outside those modules."""
+    from .robustness import import_problem
+    why = import_problem(path)
+    if why:
+        raise ValueError(f"adapter {path!r}: {why}")
+
+
 def make_custom(cand, **kw):
+    if getattr(cand, "origin", None) == "config":
+        _check_adapter_path(cand.adapter_path)
     mod, cls = cand.adapter_path.split(":", 1)
     klass = getattr(importlib.import_module(mod), cls)
+    if not isinstance(klass, type):
+        raise TypeError(f"{cand.adapter_path} is not a class")
     for need in ("fit", "predict", "save", "load"):
         if not callable(getattr(klass, need, None)):
             raise TypeError(f"{cand.adapter_path} does not implement {need}() (ModelAdapter protocol)")
