@@ -15,8 +15,16 @@
 
 from __future__ import annotations
 
+import logging
+import math
+import os
+import re
+import shutil
+import signal
 import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -59,6 +67,225 @@ def field_variation(X, rng):
 
 
 ROOT = lambda: config.DATA_DIR / "automl"           # noqa: E731
+log = logging.getLogger(__name__)
+
+
+# ---- user-facing errors (round 21): a useful reason, never a server path ---------------------------------------
+_ABS_PATH = re.compile(r"(?<![\w.:/])(?:/[^\s/:'\"(),;]+){2,}/?")      # not URLs (scheme://host/...)
+
+
+def scrub(msg: str) -> str:
+    """A message as a customer may see it: server paths (data directory, code, temp files) removed."""
+    out = str(msg)
+    for root in sorted({str(config.DATA_DIR), str(Path(config.DATA_DIR).resolve()), str(_ENGINE.parent)},
+                       key=len, reverse=True):
+        out = out.replace(root + "/", "").replace(root, "")
+    return _ABS_PATH.sub(lambda m: Path(m.group(0)).name or "<path>", out)
+
+
+class AutoMLError(RuntimeError):
+    """A study failure with a reason fit for the customer (scrubbed of server paths)."""
+
+
+# ---- server-side limits of a study request (round 21): every tenant input bounded, whatever the plan -----------
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
+LIMITS = {"seeds": 5, "max_trials": 5000, "max_minutes": 7 * 24 * 60, "models": 40, "architectures": 20,
+          "templates": 20, "custom_specs": 20, "custom_layers": 64, "targets": 8, "horizon": 10_000,
+          "context": 100_000, "season": 10_000, "pin_values": 64}
+
+
+def max_active_per_org() -> int:
+    """Studies one organisation may have queued or running at once (SAI_AUTOML_MAX_ACTIVE_PER_ORG, default 3)."""
+    return max(1, _env_int("SAI_AUTOML_MAX_ACTIVE_PER_ORG", 3))
+
+
+# parameters a pin may fix next to a candidate's own space (the study adds them from search.front_end)
+_PIN_EXTRA = {"window", "decimate", "bands", "stft_nfft", "stft_bands", "augment", "input_format"}
+
+
+def _finite_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def check_request(p: dict) -> list[str]:
+    """What is wrong with a study request (empty: fine). Bounds that hold for every plan: the number of seeds,
+    trials, minutes, candidates and custom architectures, the forecasting sizes, and pinned values inside each
+    candidate's search space (a pin cannot ask for a model larger than the search would ever try)."""
+    bad = []
+    seeds = p.get("seeds") or []
+    if len(seeds) > LIMITS["seeds"]:
+        bad.append(f"seeds: at most {LIMITS['seeds']}")
+    elif len(set(seeds)) != len(seeds):
+        bad.append("seeds: each seed once")
+    mt = p.get("max_trials")
+    if mt is not None and not 1 <= int(mt) <= LIMITS["max_trials"]:
+        bad.append(f"max_trials: 1 to {LIMITS['max_trials']}")
+    mm = p.get("max_minutes")
+    if mm is not None and not (_finite_number(mm) and 0 < mm <= LIMITS["max_minutes"]):
+        bad.append(f"max_minutes: a number of minutes above 0 and at most {LIMITS['max_minutes']} (7 days)")
+    for k in ("models", "architectures", "templates", "custom_specs", "targets"):
+        v = p.get(k) or []
+        if len(v) > LIMITS[k]:
+            bad.append(f"{k}: at most {LIMITS[k]}")
+    for i, cs in enumerate((p.get("custom_specs") or [])[:LIMITS["custom_specs"]]):
+        if isinstance(cs, dict) and isinstance(cs.get("layers"), list) and len(cs["layers"]) > LIMITS["custom_layers"]:
+            bad.append(f"custom_specs[{i}]: at most {LIMITS['custom_layers']} layers")
+    for k in ("horizon", "context", "season"):
+        v = p.get(k)
+        if v is not None and not 1 <= int(v) <= LIMITS[k]:
+            bad.append(f"{k}: 1 to {LIMITS[k]}")
+    for k, lo, hi in (("anomaly_far", 0.0, 0.5), ("qat_min_drop", 0.0, 1.0)):
+        v = p.get(k)
+        if v is not None and not (_finite_number(v) and lo < v <= hi if k == "anomaly_far" else
+                                  _finite_number(v) and lo <= v <= hi):
+            bad.append(f"{k}: a number in {'(' if k == 'anomaly_far' else '['}{lo}, {hi}]")
+    for k, v in (p.get("constraints") or {}).items():
+        if v and not (_finite_number(v) and v > 0):
+            bad.append(f"constraints.{k}: a positive number")
+    bad += _check_pin(p.get("pin") or {})
+    return bad
+
+
+def _check_pin(pin: dict) -> list[str]:
+    engine()
+    from sai_automl import registry
+    bad = []
+    if not isinstance(pin, dict):
+        return ["pin: {candidate id: {parameter: value}}"]
+    if sum(len(v) if isinstance(v, dict) else 1 for v in pin.values()) > LIMITS["pin_values"]:
+        return [f"pin: at most {LIMITS['pin_values']} values"]
+    for cid, vals in pin.items():
+        try:
+            c = registry.get(str(cid))
+        except KeyError:
+            bad.append(f"pin: unknown candidate {str(cid)[:60]!r}")
+            continue
+        if not isinstance(vals, dict):
+            bad.append(f"pin.{cid}: {{parameter: value}}")
+            continue
+        space = {q.name: q for q in c.space.params}
+        for name, v in vals.items():
+            q = space.get(name)
+            if q is None:
+                if name in _PIN_EXTRA and (isinstance(v, str) and v in ("float32", "int16")
+                                           or isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 4096):
+                    continue
+                bad.append(f"pin.{cid}.{str(name)[:40]}: not a parameter of {cid}")
+            elif q.kind in ("categorical", "ordinal"):
+                if v not in (q.choices or []):
+                    bad.append(f"pin.{cid}.{name}: one of {list(q.choices or [])[:20]}")
+            elif not (_finite_number(v) and q.low <= v <= q.high):
+                bad.append(f"pin.{cid}.{name}: a number in [{q.low}, {q.high}]")
+    return bad
+
+
+def light_handle(dataset_id: str, meta: dict | None = None) -> tuple[dict, str]:
+    """handle_for without reading the samples (request validation, preview): the task, shapes and classes from the
+    dataset's meta.json. X is a read-only zero view of the right shape (no memory), so a preview of a dataset of
+    any size costs the same."""
+    m = data.load_meta(dataset_id)
+    if m.get("kind") == "series" or (meta or {}).get("kind") == "series":
+        return {"columns": {}, "name": dataset_id}, "forecasting"
+    shape, n = m.get("shape"), m.get("n")
+    if not (isinstance(shape, list) and len(shape) == 3 and isinstance(n, int) and n >= 0):
+        return handle_for(dataset_id, meta or m)          # an older dataset without the sizes: read it
+    C, H, W = (int(v) for v in shape)
+    task = m.get("task") or (meta or {}).get("task") or "classification"
+    image = H != 1
+    X = np.broadcast_to(np.zeros((), np.float32), (n, C, H, W) if image else (n, C, W))
+    h = {"X": X, "y": np.zeros(0), "name": dataset_id}
+    if task in ("classification", "anomaly"):
+        h["classes"] = np.array([str(v) for v in m.get("labels") or []])
+    if image:
+        if task not in ("classification", "anomaly", "regression"):
+            raise ValueError(f"2-D {task} is not an AutoML task")
+        return h, {"classification": "image_classification", "anomaly": "anomaly_detection",
+                   "regression": "image_regression"}[task]
+    return h, {"classification": "sequence_classification", "anomaly": "anomaly_detection"}.get(task, "sequence_regression")
+
+
+# ---- trial processes of a study (round 21): cancel kills the running trial; a restart reaps orphans -------------
+def trial_processes(study_dir: Path) -> list[int]:
+    """PIDs of the trial workers (python -m sai_automl.worker <study>/trials/<id>/spec.json) of this study on this
+    machine (Linux /proc; empty elsewhere). Each is the leader of its own process group (start_new_session)."""
+    roots = {str(Path(study_dir)) + "/trials/", str(Path(study_dir).resolve()) + "/trials/"}
+    out = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return out
+    for e in entries:
+        if not e.isdigit() or int(e) == os.getpid():
+            continue
+        try:
+            argv = Path(f"/proc/{e}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        args = [a.decode("utf-8", "replace") for a in argv if a]
+        if "sai_automl.worker" in args and any(a.startswith(r) for a in args for r in roots):
+            out.append(int(e))
+    return out
+
+
+def kill_trials(study_dir: Path, grace: float = 5.0) -> list[int]:
+    """Terminate every trial worker of the study (its whole process group): SIGTERM, then SIGKILL after `grace`."""
+    pids = trial_processes(study_dir)
+    for pid in pids:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    end = time.time() + grace
+    while pids and time.time() < end and any(_alive(p) for p in pids):
+        time.sleep(0.1)
+    for pid in pids:
+        if _alive(pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    return pids
+
+
+def _alive(pid: int) -> bool:
+    try:
+        st = Path(f"/proc/{pid}/stat").read_text()
+        return st.rsplit(")", 1)[1].split()[0] != "Z"      # a zombie has exited
+    except OSError:
+        return False
+
+
+def _coordinator_alive(study_dir: Path) -> bool:
+    """Whether another live process holds the study lock (then its trials are not orphans)."""
+    import json
+    lk = Path(study_dir) / "coordinator.lock"
+    try:
+        pid = int(json.loads(lk.read_text()).get("pid"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return pid != os.getpid() and _alive(pid)
+
+
+class CancellableExecutor:
+    """The study's executor with cancellation: once `stop` is set, no trial starts and the running one reports
+    CANCELLED (run_job's watcher kills its process group, so a cancel never waits for a trial to finish)."""
+
+    def __init__(self, inner, stop: threading.Event):
+        self.inner, self.stop, self.name = inner, stop, getattr(inner, "name", "local")
+
+    def run(self, spec: dict) -> dict:
+        if self.stop.is_set():
+            return {"status": "CANCELLED", "reason": "cancelled by the user before it started"}
+        res = self.inner.run(spec)
+        if self.stop.is_set() and res.get("status") != "COMPLETED":
+            return {"status": "CANCELLED", "reason": "cancelled by the user (the running trial was stopped)"}
+        return res
 
 
 # ---- mapping engine candidates -> platform architecture spec --------------------------------------------------
@@ -169,26 +396,38 @@ class SaiProfiler:
             return {t: {"status": "unknown", "reason": "SAI compiler not available on this server"} for t in targets}
         summ = archspec.summary(spec)
         self.workdir.mkdir(parents=True, exist_ok=True)
-        name = f"{candidate_id}_{abs(hash(str(sorted(cfg.items())))) % 10 ** 8}"
+        # a directory of its own per call: two studies (or previews) profiling the same configuration at once never
+        # share (or delete) each other's files
+        wd = Path(tempfile.mkdtemp(prefix="prof_", dir=self.workdir))
+        try:
+            plans = self._plans(candidate_id, cfg, spec, summ, targets, wd)
+        finally:
+            shutil.rmtree(wd, ignore_errors=True)
+        return self._report(candidate_id, spec, summ, plans, targets, input_spec)
+
+    def _plans(self, candidate_id, cfg, spec, summ, targets, wd: Path) -> dict:
+        import hashlib
+        h = hashlib.sha256(str(sorted(cfg.items())).encode()).hexdigest()[:8]
+        name = re.sub(r"[^A-Za-z0-9_]+", "_", str(candidate_id))[:60] + f"_{h}"
         if spec.get("layout") == "sequence":
             from . import archlib
-            plans = archlib.random_plans(spec, targets, self.workdir, "min-ram", None, name=name)
-        else:
-            import torch
+            return archlib.random_plans(spec, targets, wd, "min-ram", None, name=name)
+        import torch
 
-            from . import boards, qexport
-            torch.manual_seed(0)
-            net = archspec.SpecNet(spec)
-            net.eval()
-            net.fold_bn()
-            i = spec["input"]
-            calib = np.random.default_rng(0).normal(0, 1, (32, i["channels"], i["height"], i["width"])).astype(np.float32)
-            path = self.workdir / f"{name}.onnx"
-            qexport.export_qdq(net, calib, path)
-            plans = sai_engine.plan_search(path, summ["macs"], summ["spatial_axes"], targets, "min-ram", None,
-                                           boards.calibration(), explore_seconds=3, measurements=boards.measurements(),
-                                           explore_builds=0)
-            path.unlink(missing_ok=True)
+        from . import boards, qexport
+        torch.manual_seed(0)
+        net = archspec.SpecNet(spec)
+        net.eval()
+        net.fold_bn()
+        i = spec["input"]
+        calib = np.random.default_rng(0).normal(0, 1, (32, i["channels"], i["height"], i["width"])).astype(np.float32)
+        path = wd / f"{name}.onnx"
+        qexport.export_qdq(net, calib, path)
+        return sai_engine.plan_search(path, summ["macs"], summ["spatial_axes"], targets, "min-ram", None,
+                                      boards.calibration(), explore_seconds=3, measurements=boards.measurements(),
+                                      explore_builds=0)
+
+    def _report(self, candidate_id, spec, summ, plans, targets, input_spec) -> dict:
         out = {}
         for t in targets:
             cands = [c for c in plans.get("candidates", []) if c["target"] == t]
@@ -349,20 +588,37 @@ def custom_models(p: dict, task: str) -> tuple[list, list]:
 
 
 def run_job(ctx, p: dict):
-    """Pipeline job `automl`: create (or resume) the engine study for this job and run it."""
+    """Pipeline job `automl`: create (or resume) the engine study for this job and run it.
+
+    Lifecycle (round 21): a cancel is polled every few seconds and kills the running trial's process group (the
+    job ends within seconds, the study is CANCELLED); a resumed job (worker restart) first reaps trial processes
+    the dead coordinator left behind; a failure marks the study FAILED with the reason, and the job's error is the
+    reason without server paths."""
     eng = engine()
     from sai_automl import profiler as eng_profiler
-    from sai_automl.study import Study
+    from sai_automl.study import Study, StudyError
     ctx.stage("data")
-    meta = data.load_meta(p["dataset_id"])
-    h, task = handle_for(p["dataset_id"], meta)
+    try:
+        meta = data.load_meta(p["dataset_id"])
+        h, task = handle_for(p["dataset_id"], meta)
+    except (data.DataError, ValueError, OSError, KeyError) as e:
+        raise AutoMLError(scrub(e)) from None
     from . import store
     org = pipeline_org(ctx.id)
     cfg = study_config(ctx.id, {**p, "_org": org, "_template": store.template(p.get("template_id") or "") or {}}, task)
     for s in custom_models({**p, "_org": org}, task)[1]:
         ctx.log(f"architecture {s['name']}: skipped ({s['reason']})")
-    eng_profiler.register("sai", SaiProfiler(ROOT() / ctx.id / "_profile"))
-    st = Study.create(cfg, ROOT(), handle=h)
+    eng_profiler.register("sai", SaiProfiler(ROOT() / "_profile"))
+    sdir = ROOT() / ctx.id
+    if not _coordinator_alive(sdir):
+        reaped = kill_trials(sdir)                 # a previous worker died: its trials are orphans now
+        if reaped:
+            ctx.log(f"resumed: stopped {len(reaped)} trial process(es) left by the previous worker")
+    try:
+        st = Study.create(cfg, ROOT(), handle=h)
+    except StudyError as e:
+        raise AutoMLError(scrub(e)) from None
+    del h                                          # the study keeps its own copy of the data
     sp = (st.dir / "splits.json").read_text()
     import json
     spj = json.loads(sp)
@@ -373,16 +629,43 @@ def run_job(ctx, p: dict):
     ctx.stage("data", "done")
     ctx.stage("search")
     stop = threading.Event()
+    done = threading.Event()
 
     def on_trial(t):
         pr = f"{t['primary']:.4g}" if isinstance(t.get("primary"), (int, float)) else "-"
         ctx.log(f"trial {t['id']} [{t['stage']}] {t['candidate']}: {t['status']} {cfg['protocol']['primary_metric']} {pr}"
-                + (f" ({t['reason']})" if t.get("reason") else ""))
+                + (f" ({scrub(t['reason'])})" if t.get("reason") else ""))
         if ctx.cancelled():
             stop.set()
 
-    res = st.run(stop=stop, on_trial=on_trial)
+    def watch():                                   # a cancel does not wait for the running trial to finish
+        while not done.wait(CANCEL_POLL_S):
+            try:
+                cancelled = ctx.cancelled()
+            except Exception:                      # noqa: BLE001 - a busy database: look again
+                continue
+            if cancelled:
+                stop.set()
+                kill_trials(st.dir)
+                return
+
+    w = threading.Thread(target=watch, daemon=True, name=f"automl-cancel-{ctx.id}")
+    w.start()
+    try:
+        res = st.run(executor=CancellableExecutor(st._executor(), stop), stop=stop, on_trial=on_trial)
+    except StudyError as e:
+        _mark(st, "FAILED", scrub(e))
+        raise AutoMLError(scrub(e)) from None
+    except Exception as e:
+        log.exception("AutoML study %s failed", ctx.id)
+        _mark(st, "FAILED", f"{type(e).__name__}: {scrub(e)}")
+        raise AutoMLError(f"the study stopped on an internal error ({type(e).__name__}: {scrub(e)[:300]})") from None
+    finally:
+        done.set()
+        if stop.is_set():
+            kill_trials(st.dir)
     if stop.is_set():
+        _mark(st, "CANCELLED", "cancelled by the user")
         raise InterruptedError("cancelled")
     ctx.stage("search", "done")
     ctx.stage("profile")
@@ -391,8 +674,20 @@ def run_job(ctx, p: dict):
         ctx.log(f"#{r['rank']} {r['candidate']} {cfg['protocol']['primary_metric']} {r['primary']:.4g} ± "
                 f"{r['primary_std']:.2g} feasible={r['feasible']}" + (f" ({'; '.join(r['violations'])})" if r["violations"] else ""))
     ctx.stage("profile", "done")
-    ctx.result({"study_dir": str(st.dir), "status": res, "leaderboard": lb[:20], "task": task,
-                "engine_version": eng.__version__})
+    # no server path in the result: the API shows it to the customer
+    ctx.result({"status": res, "leaderboard": lb[:20], "task": task, "engine_version": eng.__version__})
+
+
+CANCEL_POLL_S = 2.0
+
+
+def _mark(st, state: str, reason: str):
+    """The study's terminal state and why (the study page shows it next to the job's)."""
+    try:
+        st.store.set("state", state)
+        st.store.set("ended_reason", reason[:500])
+    except Exception:                              # noqa: BLE001 - never hide the original failure
+        log.exception("could not record the study state")
 
 
 def forecast_view(st, dataset_id: str | None, series: str | None = None, n_hist: int | None = None) -> dict:
