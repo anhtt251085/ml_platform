@@ -354,6 +354,10 @@ def register(c: Candidate, replace: bool = False):
 
 
 def get(cid: str) -> Candidate:
+    if not isinstance(cid, str):                 # round 21: a non-string id (from a config / spec) is just unknown
+        raise KeyError(f"unknown candidate {str(cid)[:80]!r} (candidate ids are strings)")
+    if len(cid) > 200:
+        raise KeyError(f"unknown candidate {cid[:80]!r}... (id longer than 200 characters)")
     cid = ALIASES.get(cid, cid)
     for c in CANDIDATES:
         if c.id == cid:
