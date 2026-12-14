@@ -87,6 +87,27 @@ the workers (priority above training), never in the API request; the run stays `
 - Pretrained / foundation candidates (patchcore, padim, chronos_bolt) are skipped with a reason when the host is
   offline (`SAI_AUTOML_OFFLINE` / `HF_HUB_OFFLINE`) and the weights are not cached.
 
+## SAI compiler processes on a shared worker (round 22)
+
+- Every SAI compiler / front-end run and the host build + run of XModels libraries go through
+  `sai_engine.run_bounded`: own process group (the whole group is killed on timeout, on job cancel within ~1 s, and
+  on exit), `SAI_COMPILE_MEMORY_MB` (8192; address-space cap, 0 = none), `SAI_COMPILE_FILE_MB` (1024; largest file
+  a run may write), no core dumps, a CPU-time backstop, output in files (stdout above 64 MB is refused), and a
+  private working directory and `TMPDIR` under `$SAI_PLATFORM_DATA/tmp/proc-*` removed afterwards.
+- `SAI_MAX_PARALLEL` (default min(4, CPUs)) compile / explore / estimate / verify / certify processes run at once per
+  machine, across all worker processes (flock slots in `SAI_SLOT_DIR`, default `<tmp>/sai-platform-slots-<uid>`;
+  keep it on local disk). Others wait up to `SAI_SLOT_WAIT_SECONDS` (3600) and honour cancel while waiting. A slot
+  held by a worker that died names its compiler's process group; the next holder kills that orphan.
+- Models are checked before the compiler sees them: `.onnx` / `.tflite` only, non-empty, at most `SAI_MAX_MODEL_MB`
+  (256), ONNX protobuf / TFL3 header (`ModelRejected`). Targets, objectives, tiers, plan names and candidate ids are
+  checked against fixed sets / a plain-token pattern; paths go to the command line absolute.
+- The compiler gets no platform secrets (`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*_DB_URL`, `AWS_*` are dropped from its
+  environment) and runs with `PYTHONSAFEPATH=1`. Its output is scrubbed before a customer sees it: no Python
+  traceback frames or source lines, no gcc source excerpts, `SAI_REPO` paths shown as `<sai>`; the raw tail goes to
+  the server log (`backend.sai_engine`, WARNING).
+- SAI not installed: `SaiUnavailable` ("the SAI compiler is not installed on this server ..."); `/api/system` still
+  answers (`sai: unknown`).
+
 ## Keys with several machines
 
 - With `SAI_PLATFORM_DB_URL` or `SAI_PLATFORM_S3_BUCKET` set, keys are not generated per machine:

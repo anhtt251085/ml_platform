@@ -65,8 +65,10 @@ def _run(ctx, p: dict, rid: str, tpls: list[dict], work: Path):
             models[t["id"]] = (path, q, calib)
             summ = archspec.summary(spec)
             res = sai_engine.plan_search(path, summ["macs"], summ["spatial_axes"], targets, "min-ram", explore_builds=0)
+        except InterruptedError:                     # a cancelled run stops (it is not one failed model type)
+            raise
         except Exception as e:                       # noqa: BLE001 - one model type must not stop the run
-            ctx.log(f"{t['id']}: plan search failed: {type(e).__name__}: {str(e)[-300:]}")
+            ctx.log(f"{t['id']}: plan search failed: {type(e).__name__}: {sai_engine.scrub(e)[-300:]}")
             res = {"candidates": []}
         seen = {c["target"] for c in res["candidates"]}
         for target in sorted(seen):
@@ -92,9 +94,11 @@ def _run(ctx, p: dict, rid: str, tpls: list[dict], work: Path):
             xq = qexport.quantize_input(calib[:8], q["input"])
             try:
                 ref = exact_eval.run_exact(path, work / f"exact_{t['id']}", xq)
+            except InterruptedError:
+                raise
             except Exception as e:                   # noqa: BLE001
                 ref = None
-                ctx.log(f"HIL {t['id']}: host reference failed: {type(e).__name__}: {str(e)[-300:]}")
+                ctx.log(f"HIL {t['id']}: host reference failed: {type(e).__name__}: {sai_engine.scrub(e)[-300:]}")
             for port in ports:
                 target = hil.PORTS[port]["target"]
                 try:
@@ -106,9 +110,11 @@ def _run(ctx, p: dict, rid: str, tpls: list[dict], work: Path):
                     out = hil.run_emulated(fw["elf"], port)
                     ok = bool(np.array_equal(np.array(out["outputs"]), ref.astype(int)))
                     ctx.log(f"HIL {t['id']} on {port}: outputs {'bit-exact' if ok else 'MISMATCH'}")
+                except InterruptedError:
+                    raise
                 except Exception as e:               # noqa: BLE001 - recorded as a failed match, the run goes on
                     ok = False
-                    ctx.log(f"HIL {t['id']} on {port}: ERROR {type(e).__name__}: {str(e)[-300:]}")
+                    ctx.log(f"HIL {t['id']} on {port}: ERROR {type(e).__name__}: {sai_engine.scrub(e)[-300:]}")
                 for r in rows:
                     if r["template"] == t["id"] and r["target"] == target:
                         r["hil_match"] = int(ok)

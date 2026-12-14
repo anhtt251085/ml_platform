@@ -536,18 +536,25 @@ def test_exact_eval_wipes_a_host_build_of_another_model(tmp_path, monkeypatch):
 
 
 # ---- lows: sai_engine timeouts -----------------------------------------------------------------------------------------
-def test_sai_timeouts_become_sai_failures(monkeypatch):
-    seen = {}
+def test_sai_timeouts_become_sai_failures(monkeypatch, tmp_path):
+    # round 22: SAI runs under sai_engine.run_bounded (own process group, polled timeout), not subprocess.run
+    slow = tmp_path / "slow_sai"
+    slow.write_text("#!/bin/sh\nsleep 30\n")
+    slow.chmod(0o755)
+    monkeypatch.setattr(config, "SAI_BIN", str(slow))
+    monkeypatch.setattr(sai_engine, "SLOT_DIR", str(tmp_path / "slots"))
+    seen = []
+    real = sai_engine.run_bounded
 
-    def slow(cmd, **k):
-        seen.setdefault("timeouts", []).append(k.get("timeout"))
-        raise subprocess.TimeoutExpired(cmd, k.get("timeout") or 0)
+    def spy(cmd, timeout, **k):
+        seen.append(timeout)
+        return real(cmd, min(timeout, 1), **k)
 
-    monkeypatch.setattr(sai_engine.subprocess, "run", slow)
+    monkeypatch.setattr(sai_engine, "run_bounded", spy)
     with pytest.raises(sai_engine.SaiFailure, match="timed out"):
         sai_engine.run(["compile", "x"], timeout=5)
     assert sai_engine.version() == {"sai": "unknown"}
-    assert seen["timeouts"] == [5, 30]
+    assert seen == [5, 30]
 
 
 # ---- lows: forecaster harness, board agent ------------------------------------------------------------------------------

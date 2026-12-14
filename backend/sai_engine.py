@@ -14,11 +14,16 @@ unavailable). The platform keeps those labels and adds its own, clearly separate
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -72,8 +77,350 @@ class SaiFailure(RuntimeError):
         self.detail = detail or {}
 
 
+class SaiUnavailable(SaiFailure):
+    """No SAI compiler on this server (not installed, SAI_REPO unset, or the command cannot be started)."""
+
+
+class ModelRejected(SaiFailure):
+    """The model file is refused before the compiler sees it (missing, empty, too large, not ONNX / TFLite)."""
+
+
+class Cancelled(InterruptedError):
+    """The job was cancelled while a compiler / toolchain process ran (its process group was terminated)."""
+
+
+log = logging.getLogger(__name__)
+
+
+# ---- bounded subprocesses (round 22) -----------------------------------------------------------------------------
+# Every process the platform starts here (the SAI compiler, the SAI front end, the host C compiler and the programs it
+# builds) runs in its own session with: a wall-clock timeout, the job's cancel flag polled while it runs, the whole
+# process group terminated on timeout / cancel / exit (nothing it spawned survives), an address-space cap, a file-size
+# cap, no core dumps, a private working and temp directory removed afterwards, its output in files (bounded reads, no
+# pipe deadlock), and a machine-wide cap on parallel compiler processes (flock slots shared by every worker process).
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
+MEMORY_MB = _env_int("SAI_COMPILE_MEMORY_MB", 8192)          # address-space cap per compiler process (0: none)
+FILE_MB = _env_int("SAI_COMPILE_FILE_MB", 1024)              # largest file a compiler process may write (0: none)
+MAX_PARALLEL = _env_int("SAI_MAX_PARALLEL", max(1, min(4, os.cpu_count() or 1)))   # per machine
+SLOT_WAIT_SECONDS = _env_int("SAI_SLOT_WAIT_SECONDS", 3600)   # longest wait for a free compile slot
+SLOT_DIR = os.environ.get("SAI_SLOT_DIR", "")                 # default: <system temp>/sai-platform-slots-<uid>
+MAX_MODEL_BYTES = _env_int("SAI_MAX_MODEL_MB", 256) * 2 ** 20  # a model the compiler is given (MCU models are small)
+MAX_OUTPUT_BYTES = 64 * 2 ** 20                               # JSON report read back from a compiler process
+POLL = 0.2
+CANCEL_POLL = 1.0
+GRACE = 3.0
+# commands that hold a compile slot (the cheap metadata ones never wait behind builds)
+SLOTTED = {"compile", "explore", "estimate", "verify", "certify"}
+
+
+def _job_cancelled() -> bool:
+    """The running job's cancel flag (the job id comes from the job runner's context)."""
+    from . import opgaps
+    ctx = opgaps.JOB.get()
+    if not ctx or not ctx[0]:
+        return False
+    try:
+        from . import db
+        with db.conn() as c:
+            r = c.execute("SELECT cancel_requested FROM jobs WHERE id=?", (ctx[0],)).fetchone()
+        return bool(r and r[0])
+    except Exception:                       # noqa: BLE001 - a database hiccup must not fail a build
+        return False
+
+
+def _proc_start(pid: int):
+    """Start time of a process (Linux /proc, clock ticks since boot): tells a live pid from a recycled one."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat[stat.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _slot_dir() -> Path:
+    d = Path(SLOT_DIR) if SLOT_DIR else Path(tempfile.gettempdir()) / f"sai-platform-slots-{os.getuid()}"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return d
+
+
+def _reap_stale_slot(f) -> None:
+    """A slot file still naming a process group means its holder died mid-run (a normal release empties it): kill
+    that orphaned group if it is still the same process (pid and start time), so it stops using the machine."""
+    try:
+        f.seek(0)
+        info = json.loads(f.read() or "null")
+    except (OSError, ValueError):
+        info = None
+    if isinstance(info, dict):
+        pid = info.get("pgid")
+        if isinstance(pid, int) and pid > 1 and info.get("start") is not None and _proc_start(pid) == info["start"]:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+                log.warning("killed orphaned compiler process group %s (its worker died)", pid)
+    f.seek(0)
+    f.truncate()
+
+
+@contextlib.contextmanager
+def compile_slot(cancelled=None, wait: float | None = None):
+    """One of MAX_PARALLEL machine-wide compiler slots (an flock on a slot file; the kernel releases it when the
+    holder dies). Waits for a free one, honouring the job's cancel flag; raises SaiFailure when none frees up."""
+    import fcntl
+    cancelled = cancelled or _job_cancelled
+    n = max(1, int(MAX_PARALLEL))
+    d = _slot_dir()
+    end = time.monotonic() + (SLOT_WAIT_SECONDS if wait is None else wait)
+    next_cancel = 0.0
+    while True:
+        for i in range(n):
+            f = open(d / f"slot{i}", "a+")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                f.close()
+                continue
+            try:
+                _reap_stale_slot(f)
+                yield f
+            finally:
+                with contextlib.suppress(OSError):
+                    f.seek(0)
+                    f.truncate()
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                f.close()
+            return
+        now = time.monotonic()
+        if now >= next_cancel:
+            if cancelled():
+                raise Cancelled("cancelled")
+            next_cancel = now + CANCEL_POLL
+        if now >= end:
+            raise SaiFailure(f"all {n} compile slots of this server stayed busy; try again later",
+                             {"code": "sai.busy"})
+        time.sleep(POLL)
+
+
+def _limits(memory_mb: int, file_mb: int, cpu_s: int | None):
+    def apply():                                # runs in the child between fork and exec: setrlimit only
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        if memory_mb and memory_mb > 0:
+            b = int(memory_mb) * 2 ** 20
+            resource.setrlimit(resource.RLIMIT_AS, (b, b))
+        if file_mb and file_mb > 0:
+            b = int(file_mb) * 2 ** 20
+            resource.setrlimit(resource.RLIMIT_FSIZE, (b, b))
+        if cpu_s:                                # backstop for an orphan whose worker died: it cannot spin forever
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 30))
+    return apply
+
+
+def _exited(p) -> bool:
+    """True once the process has exited, without reaping it: its process group id stays ours until cleaned up."""
+    if p.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except (AttributeError, ChildProcessError, OSError):
+        return p.poll() is not None
+
+
+def _kill_group(p, grace: float = GRACE):
+    """SIGTERM then SIGKILL to the process group (also whatever the process left running in it), then reap."""
+    if p.returncode is None:
+        if not _exited(p):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(p.pid, signal.SIGTERM)
+            t = time.monotonic() + grace
+            while not _exited(p) and time.monotonic() < t:
+                time.sleep(0.05)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(p.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        p.wait(timeout=30)
+
+
+def _tail(path: Path, limit: int) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - limit))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+_SECRET_ENV = re.compile(r"SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY|CREDENTIAL|^AWS_|DB_URL$|DATABASE_URL")
+
+
+def run_bounded(cmd: list[str], timeout: float, *, what: str = "sai", env: dict | None = None,
+                cwd: Path | None = None, slot: bool = False, memory_mb: int | None = None,
+                file_mb: int | None = None, stdin_path: Path | None = None,
+                max_stdout: int | None = None, cancelled=None) -> subprocess.CompletedProcess:
+    """Run one command under the platform's limits (see above). Returns CompletedProcess(stdout, stderr text);
+    raises SaiUnavailable (cannot start), SaiFailure (timeout, output too large, slot wait), Cancelled."""
+    cancelled = cancelled or _job_cancelled
+    max_stdout = MAX_OUTPUT_BYTES if max_stdout is None else max_stdout
+    if cancelled():
+        raise Cancelled("cancelled")
+    priv = config.DATA_DIR / "tmp" / f"proc-{uuid.uuid4().hex}"
+    tmpd = priv / "tmp"
+    tmpd.mkdir(parents=True)
+    env = dict(_env() if env is None else env)
+    env.update({"TMPDIR": str(tmpd), "TMP": str(tmpd), "TEMP": str(tmpd)})
+    mem = MEMORY_MB if memory_mb is None else memory_mb
+    fmb = FILE_MB if file_mb is None else file_mb
+    slot_cm = compile_slot(cancelled) if slot else contextlib.nullcontext()
+    try:
+        with slot_cm as slot_f:
+            t_end = time.monotonic() + timeout
+            with open(priv / "stdout", "wb") as out, open(priv / "stderr", "wb") as err, \
+                    (open(stdin_path, "rb") if stdin_path else open(os.devnull, "rb")) as inp:
+                try:
+                    p = subprocess.Popen(cmd, stdin=inp, stdout=out, stderr=err, env=env,
+                                         cwd=str(cwd or priv), start_new_session=True,
+                                         preexec_fn=_limits(mem, fmb, int(timeout * max(4, os.cpu_count() or 1)) + 60))
+                except OSError as e:
+                    raise SaiUnavailable(f"{what} could not be started on this server "
+                                         f"({type(e).__name__}: {e.strerror or e})", {"code": "sai.unavailable"}) \
+                        from None
+            if slot_f is not None:
+                with contextlib.suppress(OSError):
+                    slot_f.seek(0)
+                    slot_f.truncate()
+                    slot_f.write(json.dumps({"pgid": p.pid, "start": _proc_start(p.pid), "owner": os.getpid()}))
+                    slot_f.flush()
+            why = None
+            next_cancel = time.monotonic() + CANCEL_POLL
+            try:
+                while not _exited(p):
+                    now = time.monotonic()
+                    if now >= t_end:
+                        why = "timeout"
+                        break
+                    if now >= next_cancel:
+                        if cancelled():
+                            why = "cancel"
+                            break
+                        next_cancel = now + CANCEL_POLL
+                    time.sleep(POLL)
+            finally:                              # also when this thread is interrupted: leave nothing running
+                _kill_group(p)
+        if why == "cancel":
+            raise Cancelled("cancelled")
+        if why == "timeout":
+            raise SaiFailure(f"{what} timed out after {timeout:g} s (stopped)", {"code": "sai.timeout",
+                                                                              "timeout": timeout})
+        size = (priv / "stdout").stat().st_size
+        if size > max_stdout:
+            raise SaiFailure(f"{what} produced {size:,} bytes of output (limit {max_stdout:,})",
+                             {"code": "sai.output_too_large"})
+        stdout = (priv / "stdout").read_bytes().decode("utf-8", "replace")
+        stderr = _tail(priv / "stderr", 64 * 1024)
+        rc = p.returncode
+        if rc is not None and rc < 0:
+            try:
+                sig = signal.Signals(-rc).name
+            except ValueError:
+                sig = f"signal {-rc}"
+            what_ = {"SIGXFSZ": f"hit the file size limit ({fmb} MB)", "SIGKILL": "was killed (out of memory?)",
+                     "SIGXCPU": "hit the CPU time limit", "SIGSEGV": "crashed", "SIGBUS": "crashed",
+                     "SIGABRT": "aborted", "SIGILL": "crashed", "SIGFPE": "crashed"}.get(sig, "was killed")
+            stderr += f"\n{what} {what_} ({sig})"
+        return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+    finally:
+        shutil.rmtree(priv, ignore_errors=True)
+
+
+# ---- what a customer may see of compiler output -----------------------------------------------------------------
+_ABS_PATH = re.compile(r"(?<![\w.:/])(?:/[^\s/:'\"(),;]+){2,}/?")      # absolute paths (not URLs)
+_TB_DROP = ("Traceback (most recent call last)", "During handling of the above exception",
+            "The above exception was the direct cause")
+_GCC_CONTEXT = re.compile(r"^\s*\d*\s*\|")                               # gcc's source excerpt lines
+
+
+def scrub(text) -> str:
+    """Compiler output as a customer may see it: no Python traceback frames or source lines, no gcc source
+    excerpts, nothing of the SAI checkout's paths (<sai>), data paths relative, other absolute paths -> file name."""
+    out = str(text)
+    lines = out.splitlines()
+    if any(ln.startswith(_TB_DROP[0]) for ln in lines):
+        lines = [ln for ln in lines if ln.strip() and not ln[:1].isspace() and not ln.startswith(_TB_DROP)]
+    lines = [ln for ln in lines if not _GCC_CONTEXT.match(ln)]
+    out = "\n".join(lines)
+    repos = {r for r in (config.SAI_REPO, config.SAI_REPO and str(Path(config.SAI_REPO).resolve())) if r}
+    for r in sorted(repos, key=len, reverse=True):
+        out = re.sub(re.escape(r.rstrip("/")) + r"(?:/[^\s'\"(),;:]*)?", "<sai>", out)
+    for root in sorted({str(config.DATA_DIR), str(Path(config.DATA_DIR).resolve()), str(config.ROOT)},
+                       key=len, reverse=True):
+        out = out.replace(root + "/", "").replace(root, "")
+    out = _ABS_PATH.sub(lambda m: Path(m.group(0).rstrip("/")).name or "<path>", out)
+    return out[:2000]
+
+
+# ---- tenant input reaching a command line ------------------------------------------------------------------------
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+=@-]{0,127}$")
+TIERS = ("core", "pro")
+ALL_OBJECTIVES = ("fast", "min-ram", "min-code", "balanced")
+
+
+def _name(kind: str, value, allowed=None) -> str:
+    """A value placed on a compiler command line: from a fixed set, or a plain token (never an option, never a
+    path, no whitespace or shell / C metacharacters)."""
+    v = str(value)
+    if (allowed is not None and v not in allowed) or (allowed is None and not _NAME.match(v)):
+        raise SaiFailure(f"invalid {kind} {v[:60]!r}", {"code": "sai.bad_argument"})
+    return v
+
+
+def _path_arg(p) -> str:
+    """A file path for a command line: absolute, so it can never be read as an option."""
+    return str(Path(p).absolute())
+
+
+_ONNX_FIRST = {0x08, 0x12, 0x1A, 0x22, 0x28, 0x32, 0x3A, 0x42, 0x72, 0xA2, 0xCA}   # ModelProto field tags
+
+
+def check_model_file(model) -> Path:
+    """Refuse a model before compiling it: missing, not a regular file, empty, over MAX_MODEL_BYTES, or not an
+    ONNX (protobuf ModelProto) / TFLite (TFL3) file. Raises ModelRejected with a customer-safe reason."""
+    p = Path(model)
+    name = p.name
+    try:
+        st = p.stat()
+    except OSError:
+        raise ModelRejected(f"model {name} not found", {"code": "model.missing"}) from None
+    if not p.is_file():
+        raise ModelRejected(f"model {name} is not a file", {"code": "model.not_file"})
+    if st.st_size == 0:
+        raise ModelRejected(f"model {name} is empty", {"code": "model.empty"})
+    if st.st_size > MAX_MODEL_BYTES:
+        raise ModelRejected(f"model {name} is {st.st_size / 2 ** 20:.0f} MB; the limit is "
+                            f"{MAX_MODEL_BYTES / 2 ** 20:.0f} MB", {"code": "model.too_large"})
+    with open(p, "rb") as f:
+        head = f.read(8)
+    suffix = p.suffix.lower()
+    if suffix == ".tflite":
+        ok = head[4:8] == b"TFL3"
+    elif suffix == ".onnx":
+        ok = head[0] in _ONNX_FIRST
+    else:
+        raise ModelRejected(f"model {name}: only .onnx and .tflite models are compiled", {"code": "model.format"})
+    if not ok:
+        raise ModelRejected(f"model {name} is not a valid {suffix[1:].upper()} file", {"code": "model.format"})
+    return p
+
+
 def _env() -> dict:
-    env = dict(os.environ)
+    # the compiler reads hostile models: it gets no platform secrets, and Python never imports from its cwd
+    env = {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
+    env["PYTHONSAFEPATH"] = "1"
     if config.SAI_MD6605_GCC:
         env["SAI_MD6605_GCC"] = config.SAI_MD6605_GCC
     if config.SAI_CORTEX_M7_GCC:
@@ -91,12 +438,13 @@ def available() -> bool:
 
 
 def run(args: list[str], timeout: int = 300) -> dict:
+    if not available():
+        raise SaiUnavailable("the SAI compiler is not installed on this server (set SAI_REPO to the SAI checkout, "
+                             "or SAI_BIN to the sai command)", {"code": "sai.unavailable"})
     t0 = time.monotonic()
     try:
-        proc = subprocess.run([config.SAI_BIN, *args, "--format", "json"], capture_output=True, text=True,
-                              timeout=timeout, env=_env(), cwd=config.WORK_DIR)
-    except subprocess.TimeoutExpired:      # callers handle SaiFailure per candidate; a slow build must not kill a job
-        raise SaiFailure(f"sai {args[0] if args else ''} timed out after {timeout} s", {"timeout": timeout}) from None
+        proc = run_bounded([config.SAI_BIN, *args, "--format", "json"], timeout, what=f"sai {args[0] if args else ''}",
+                           slot=bool(args) and args[0] in SLOTTED)
     finally:
         if args and args[0] == "compile":  # usage meter: compiles of the running job (failed ones too)
             from . import metering
@@ -105,22 +453,27 @@ def run(args: list[str], timeout: int = 300) -> dict:
         data = json.loads(proc.stdout) if proc.stdout.strip() else {}
     except json.JSONDecodeError:
         data = {}
-    if isinstance(data, dict) and "error" in data:
+    if isinstance(data, dict) and isinstance(data.get("error"), dict):
         err = data["error"]
         from . import opgaps
         opgaps.from_sai_error(err, args)
-        raise SaiFailure(f"{err.get('code')}: {err.get('reason')}", err)
+        raise SaiFailure(scrub(f"{err.get('code')}: {err.get('reason')}"), err)
+    if not isinstance(data, dict):
+        data = {}
     if proc.returncode != 0 and (not data or args[0] in ("compile", "verify", "certify")):
-        tail = (proc.stdout + proc.stderr).strip().splitlines()[-6:]
+        raw = (proc.stdout + proc.stderr).strip()
+        log.warning("sai %s exited %s: %s", args[0] if args else "", proc.returncode, raw[-4000:])
+        tail = scrub(raw).splitlines()[-6:]
         raise SaiFailure(f"sai {args[0]} exited {proc.returncode}: " + " | ".join(tail), {"exit": proc.returncode})
     return data
 
 
 def version() -> dict:
     try:
-        out = subprocess.run([config.SAI_BIN, "version"], capture_output=True, text=True, env=_env(), timeout=30)
-        return json.loads(out.stdout)
-    except (OSError, json.JSONDecodeError, subprocess.TimeoutExpired):
+        out = run_bounded([config.SAI_BIN, "version"], 30, what="sai version", cancelled=lambda: False)
+        v = json.loads(out.stdout)
+        return v if isinstance(v, dict) else {"sai": "unknown"}
+    except (SaiFailure, OSError, json.JSONDecodeError):
         return {"sai": "unknown"}
 
 
@@ -140,12 +493,13 @@ def target_status() -> list[dict]:
 
 
 def inspect(model: Path) -> dict:
-    return run(["inspect", str(model)])
+    return run(["inspect", _path_arg(check_model_file(model))])
 
 
 def estimate(model: Path, target: str, objective: str, tier: str | None = None) -> dict:
-    return run(["estimate", str(model), "--target", target, "--objective", objective,
-                *(["--tier", tier] if tier else [])])
+    return run(["estimate", _path_arg(check_model_file(model)), "--target", _name("target", target, TARGETS),
+                "--objective", _name("objective", objective, ALL_OBJECTIVES),
+                *(["--tier", _name("tier", tier, TIERS)] if tier else [])])
 
 
 def tier_compare(model: Path, targets: list[str]) -> dict:
@@ -174,7 +528,8 @@ def tier_compare(model: Path, targets: list[str]) -> dict:
 def explore(model: Path, target: str, spatial_axes: int, max_seconds: int = 20, top: int = 25) -> dict | None:
     """SAI decides the lowering (a strided 1-D graph lowers on the 2-D path), so try the expected mode first and
     switch when SAI says the graph has the other number of axes."""
-    args = ["explore", str(model), "--target", target, "--max-seconds", str(max_seconds), "--top", str(top)]
+    args = ["explore", _path_arg(check_model_file(model)), "--target", _name("target", target, TARGETS),
+            "--max-seconds", str(max(1, min(int(max_seconds), 3600))), "--top", str(max(1, min(int(top), 200)))]
     modes = [True, False] if spatial_axes == 1 else [False, True]
     last = None
     for one_axis in modes:
@@ -190,19 +545,21 @@ def explore(model: Path, target: str, spatial_axes: int, max_seconds: int = 20, 
 def compile_build(model: Path, target: str, objective: str, out: Path, plan: str | None = None,
                   candidate_id: str | None = None) -> dict:
     """Objective build (SAI picks the plan), or an explored plan by name + candidate id (`--plan`)."""
+    args = ["compile", _path_arg(check_model_file(model)), "--target", _name("target", target, TARGETS),
+            "--output", _path_arg(out)]
     if plan:
-        args = ["compile", str(model), "--target", target, "--output", str(out), "--plan", plan]
+        args += ["--plan", _name("plan", plan)]
         if candidate_id:
-            args += ["--candidate-id", candidate_id]
+            args += ["--candidate-id", _name("candidate id", candidate_id)]
         return run(args, timeout=600)
-    return run(["compile", str(model), "--target", target, "--output", str(out), "--objective", objective], timeout=600)
+    return run(args + ["--objective", _name("objective", objective, ALL_OBJECTIVES)], timeout=600)
 
 
 def certify_check(build: Path, model: Path) -> dict:
     """Independent re-check of a build's memory certificate against the model and the generated C (`sai certify
     --check`): the workspace and lifetime claims are re-derived, not read back."""
-    out = run(["certify", str(model), "--check", str(build / "memory-certificate.json"),
-               "--source", str(build / "model" / "sai_model.c")], timeout=300)
+    out = run(["certify", _path_arg(check_model_file(model)), "--check", _path_arg(build / "memory-certificate.json"),
+               "--source", _path_arg(build / "model" / "sai_model.c")], timeout=300)
     checks = (out.get("check") or {}).get("checks", [])
     failed = [c.get("check") for c in checks if not c.get("passed")]
     if failed or not checks:
@@ -225,7 +582,7 @@ def check_schema(kind: str, version: str | None):
 
 def verify(build: Path, model: Path) -> dict:
     """`sai verify`; raises SaiFailure unless every check passed."""
-    out = run(["verify", str(build), "--model", str(model)], timeout=600)
+    out = run(["verify", _path_arg(build), "--model", _path_arg(check_model_file(model))], timeout=600)
     failed = [c.get("check") for c in out.get("checks", []) if not c.get("passed")]
     if failed or not out.get("checks"):
         raise SaiFailure(f"sai verify: failed checks {failed or 'none reported'}", {"failed": failed})
@@ -321,6 +678,8 @@ def build_explored(model: Path, target: str, ex: dict, exclude_ws: set, budgets:
             compile_build(model, target, "fast", out, r["name"], r["candidate_id"])
             est = json.loads((out / "estimate-report.json").read_text())
             est.setdefault("plan_digest", json.loads((out / "manifest.json").read_text()).get("plan_digest"))
+        except InterruptedError:
+            raise
         except (SaiFailure, OSError, json.JSONDecodeError) as e:
             log(f"  {r['name']}: not built ({e})")
             continue
@@ -352,6 +711,7 @@ def plan_search(model: Path, macs: int, spatial_axes: int, targets: list[str], g
 
     goal: fastest | min-ram | min-flash | balanced. budgets: {max_ram, max_flash, max_latency_ms} (optional)."""
     budgets = {k: v for k, v in (budgets or {}).items() if v not in (None, "", 0)}
+    check_model_file(model)                     # a missing / oversized / non-model file: one clear error, not 6+
     candidates, spaces, errors = [], {}, []
     for target in targets:
         if target not in MCU_TARGETS:
