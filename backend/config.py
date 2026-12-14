@@ -15,6 +15,32 @@ DB_PATH = DATA_DIR / "platform.sqlite3"
 DB_URL = os.environ.get("SAI_PLATFORM_DB_URL", "").strip()
 # PostgreSQL connections kept open per process (API process or worker); requests beyond it wait for a free one
 DB_POOL = max(1, int(os.environ.get("SAI_PLATFORM_DB_POOL", "10")))
+
+
+def _env_float(name: str, default: float, lo: float = 0.0) -> float:
+    try:
+        return max(lo, float(os.environ.get(name, "") or default))
+    except ValueError:
+        return float(default)
+
+
+# Scale knobs (round 22, docs/OPERATIONS.md "Scale and load testing"). Connections opened at start (the pool grows
+# to DB_POOL on demand); how long a request waits for a free connection before it gets 503 + Retry-After (was a fixed
+# 30 s); idle connections above the minimum are closed after DB_POOL_MAX_IDLE_S; every connection is replaced after
+# DB_POOL_MAX_LIFETIME_S (a PgBouncer / failover in front of the database rebalances).
+DB_POOL_MIN = min(DB_POOL, int(_env_float("SAI_PLATFORM_DB_POOL_MIN", min(2, DB_POOL))))
+DB_POOL_TIMEOUT_S = _env_float("SAI_PLATFORM_DB_POOL_TIMEOUT", 10.0, 0.1)
+DB_POOL_MAX_IDLE_S = _env_float("SAI_PLATFORM_DB_POOL_MAX_IDLE", 600.0, 1.0)
+DB_POOL_MAX_LIFETIME_S = _env_float("SAI_PLATFORM_DB_POOL_MAX_LIFETIME", 3600.0, 60.0)
+# PostgreSQL statement_timeout of the pooled connections in milliseconds (0: none): a runaway query is cancelled and
+# the request gets 503 instead of holding a connection forever. Migrations and advisory locks are not affected.
+DB_STATEMENT_TIMEOUT_MS = int(_env_float("SAI_PLATFORM_DB_STATEMENT_TIMEOUT_MS", 0))
+# Seconds a client is told to wait (Retry-After) when the database is momentarily unavailable (pool exhausted,
+# SQLite locked, statement timeout, connection lost)
+DB_RETRY_AFTER_S = max(1, int(_env_float("SAI_PLATFORM_DB_RETRY_AFTER", 2)))
+# Threads one API process runs synchronous routes on (anyio's default is 40). More threads than DB_POOL only queue
+# on the pool; fewer leave connections idle while CPU-bound routes run.
+API_THREADS = max(1, int(_env_float("SAI_PLATFORM_API_THREADS", 40)))
 WORK_DIR = DATA_DIR
 # The SAI compiler is never installed or copied into the platform: it runs in place from its own repository
 # checkout (SAI_REPO) through bin/sai. SAI_BIN overrides the command entirely (e.g. a separately managed install).

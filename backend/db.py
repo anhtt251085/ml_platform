@@ -315,6 +315,30 @@ MIGRATIONS.append("""
     CREATE UNIQUE INDEX sso_domains_verified_u ON sso_domains(domain) WHERE status='verified';
     """)
 
+# load and scale (round 22, docs/OPERATIONS.md "Scale and load testing"): indexes for the per-organisation list pages
+# and the queue measured with 200 organisations / 200,000 jobs (tools/seed_scale.py), where every list query was a
+# full table scan: jobs / AutoML studies / packages / datasets / board runs per organisation, newest first; the job
+# claim (a partial index on the queued rows only, in claim order); lab agents polling for queued board runs; the
+# expired-session sweep every sign-in runs; projects of a dataset and an organisation's users
+MIGRATIONS.append("""
+    CREATE INDEX IF NOT EXISTS jobs_org_created_i ON jobs(org_id, created);
+    CREATE INDEX IF NOT EXISTS jobs_org_kind_created_i ON jobs(org_id, kind, created);
+    CREATE INDEX IF NOT EXISTS jobs_org_status_updated_i ON jobs(org_id, status, updated);
+    CREATE INDEX IF NOT EXISTS jobs_created_i ON jobs(created);
+    CREATE INDEX IF NOT EXISTS jobs_kind_created_i ON jobs(kind, created);
+    CREATE INDEX IF NOT EXISTS jobs_claim_i ON jobs(priority DESC, created) WHERE status='queued';
+    CREATE INDEX IF NOT EXISTS jobs_project_i ON jobs(project_id);
+    CREATE INDEX IF NOT EXISTS datasets_org_created_i ON datasets(org_id, created);
+    CREATE INDEX IF NOT EXISTS projects_dataset_i ON projects(dataset_id);
+    CREATE INDEX IF NOT EXISTS projects_org_created_i ON projects(org_id, created);
+    CREATE INDEX IF NOT EXISTS hil_runs_org_created_i ON hil_runs(org_id, created);
+    CREATE INDEX IF NOT EXISTS hil_runs_job_i ON hil_runs(job_id, created);
+    CREATE INDEX IF NOT EXISTS hil_runs_queue_i ON hil_runs(status, target, created);
+    CREATE INDEX IF NOT EXISTS sessions_expires_i ON sessions(expires);
+    CREATE INDEX IF NOT EXISTS users_org_i ON users(org_id);
+    CREATE INDEX IF NOT EXISTS architectures_org_i ON architectures(org_id, created);
+    """)
+
 
 def postgres() -> bool:
     return bool(config.DB_URL)
@@ -410,6 +434,7 @@ except ImportError:                           # pragma: no cover
 # block opened inside another block of the same thread gets a connection of its own, as before (its own
 # transaction; never a second pool slot a busy pool could deadlock on).
 _local = threading.local()
+_nested = {"n": 0}
 _pools: dict = {}
 _pools_lock = threading.Lock()
 try:                                          # optional, like psycopg: without it every block opens a connection
@@ -511,9 +536,13 @@ def _pool():
             if p is None:
                 extra = {"check": _ConnectionPool.check_connection} if hasattr(_ConnectionPool, "check_connection") \
                     else {}                   # a connection the server dropped is replaced, not handed out
-                p = _ConnectionPool(config.DB_URL, min_size=min(2, config.DB_POOL), max_size=config.DB_POOL,
-                                    kwargs={"row_factory": _row_factory}, timeout=30, name="sai-platform",
-                                    open=True, **extra)
+                kw = {"row_factory": _row_factory}
+                if config.DB_STATEMENT_TIMEOUT_MS > 0:          # set at connect: no extra round trip per checkout
+                    kw["options"] = f"-c statement_timeout={config.DB_STATEMENT_TIMEOUT_MS}"
+                p = _ConnectionPool(config.DB_URL, min_size=config.DB_POOL_MIN, max_size=config.DB_POOL, kwargs=kw,
+                                    timeout=config.DB_POOL_TIMEOUT_S, max_idle=config.DB_POOL_MAX_IDLE_S,
+                                    max_lifetime=config.DB_POOL_MAX_LIFETIME_S, name="sai-platform", open=True,
+                                    **extra)
                 _pools[key] = p
     return p
 
@@ -526,7 +555,34 @@ def pool_stats() -> dict | None:
     s = p.get_stats()
     size, avail = s.get("pool_size", 0), s.get("pool_available", 0)
     return {"size": size, "in_use": max(0, size - avail), "available": avail,
-            "waiting": s.get("requests_waiting", 0), "max": s.get("pool_max", config.DB_POOL)}
+            "waiting": s.get("requests_waiting", 0), "max": s.get("pool_max", config.DB_POOL),
+            "timeouts": s.get("requests_errors", 0), "wait_ms": s.get("requests_wait_ms", 0),
+            "nested_connects": _nested["n"]}
+
+
+class Unavailable(RuntimeError):
+    """The database cannot serve this request right now (pool exhausted, locked, timed out, connection lost): the
+    HTTP layer answers 503 with Retry-After (backend/observability.py) instead of 500 or a hang."""
+
+
+def transient(e: BaseException) -> bool:
+    """A database error that a retry a little later is expected to clear: the pool had no free connection in time
+    (SAI_PLATFORM_DB_POOL_TIMEOUT), SQLite is locked or busy, statement_timeout cancelled the query, the server is
+    restarting / unreachable / dropped the connection. Programming errors and constraint violations are not."""
+    if isinstance(e, Unavailable):
+        return True
+    if isinstance(e, sqlite3.OperationalError):
+        m = str(e).lower()
+        return "locked" in m or "busy" in m
+    if _psycopg is None:
+        return False
+    if type(e).__name__ == "PoolTimeout":
+        return True
+    errs = _psycopg.errors
+    if isinstance(e, (errs.QueryCanceled, errs.AdminShutdown, errs.CannotConnectNow, errs.TooManyConnections)):
+        return True
+    # connection-level failures are the base OperationalError itself (no SQLSTATE subclass)
+    return type(e) is _psycopg.OperationalError
 
 
 # called with every database error that leaves a `db.conn()` block (backend/observability.py counts them by class)
@@ -562,6 +618,8 @@ def _pg_conn():
     held = _held()
     key = ("pg", config.DB_URL)
     pool = None if key in held else _pool()
+    if pool is None:
+        _nested["n"] += 1                     # an unpooled connection per nested block (pool_stats: nested_connects)
     try:
         raw = pool.getconn() if pool is not None else _psycopg.connect(config.DB_URL, row_factory=_row_factory)
     except Exception as e:                    # a full pool (PoolTimeout) or an unreachable server

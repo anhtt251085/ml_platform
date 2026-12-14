@@ -358,3 +358,48 @@ Measured in this repository's 4-core container (API, PostgreSQL 16 and the load 
   `db.exclusive()` (a PostgreSQL advisory lock or a file lock), tested with four processes starting together.
 - **Found and fixed by the PostgreSQL run:** text came back as bytes on a non-UTF8 database (now refused with a clear
   message); migrations were rolled back by an implicit transaction (now an explicit one on an autocommit connection).
+
+## Scale and load testing (round 22)
+
+Knobs (environment, per API or worker process):
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SAI_PLATFORM_DB_POOL` | 10 | PostgreSQL connections per process (max). Keep `processes x pool` below the server's `max_connections` (or use PgBouncer). |
+| `SAI_PLATFORM_DB_POOL_MIN` | 2 | Connections opened at start (capped at the pool size). |
+| `SAI_PLATFORM_DB_POOL_TIMEOUT` | 10 s | How long a request waits for a free connection. Then it gets **503 with `Retry-After`** (was a fixed 30 s, then a 500). |
+| `SAI_PLATFORM_DB_POOL_MAX_IDLE` / `_MAX_LIFETIME` | 600 s / 3600 s | Idle connections above the minimum are closed; every connection is replaced after its lifetime (min 60 s). |
+| `SAI_PLATFORM_DB_STATEMENT_TIMEOUT_MS` | 0 (off) | `statement_timeout` of pooled connections; a cancelled query answers 503. 30000 is a sensible value for API processes. |
+| `SAI_PLATFORM_DB_RETRY_AFTER` | 2 s | `Retry-After` of every 503 caused by the database (pool exhausted, SQLite locked, statement timeout, connection lost). |
+| `SAI_PLATFORM_API_THREADS` | 40 | Threads per API process for synchronous routes. More than the pool only queue on it. |
+
+The `db_pool` block of `/api/admin/health` (and `db.pool_stats()`) now also reports `timeouts`, `wait_ms` and
+`nested_connects` (unpooled connections opened by a `db.conn()` block inside another one).
+
+Several uvicorn processes in one container (`uvicorn --workers N`) are fine: the app now sets TCP_NODELAY itself.
+Before, each response on a kept-alive connection waited ~40 ms for the client's delayed ACK in that mode.
+
+### Running the scale test
+
+1. A scratch PostgreSQL 16 database (`CREATE DATABASE scale ENCODING 'UTF8' TEMPLATE template0`), then
+   `SAI_PLATFORM_DB_URL=... SAI_PLATFORM_SECRET_KEY=<fernet key> SAI_PLATFORM_DATA=<scratch dir>`.
+2. Seed it: `python tools/seed_scale.py seed --accounts accounts.csv` (defaults: 200 orgs, 2,000 users, 20,000
+   datasets, 200,000 finished jobs with 1M log lines, 1,000 packages, 20,000 board runs, 200,000 usage events;
+   about 10 s with COPY). Jobs are seeded finished, so no worker picks anything up.
+3. Start the API with no in-process workers: `SAI_PLATFORM_INPROC_WORKERS=0 SAI_PLATFORM_SIM_BOARDS=0
+   SAI_BIN=/nonexistent SAI_PLATFORM_RATE_LIMITS="login=100000/60,login_fail_ip=100000/900" uvicorn backend.app:app
+   --workers 4` (every load-test user signs in from one address, so the sign-in limits are raised).
+4. `python tools/load_test.py --url http://127.0.0.1:8000 --accounts accounts.csv --users 100 --seconds 60`
+   (reports RPS, p50/p95/p99 and status codes per endpoint; 429 = rate limited, 503 = database busy).
+5. Queue contention: `python tools/seed_scale.py claim-bench --workers 32 --jobs 2000` (add `--skip-locked` to
+   measure the proposed `FOR UPDATE SKIP LOCKED` claim).
+
+Measured on a shared 4-core machine (4 uvicorn workers, 100 users, 60 s, reads only, same seed):
+
+| | RPS | p50 | p95 | p99 | errors |
+|---|---|---|---|---|---|
+| before round 22 | 129 | 690 ms | 1339 ms | 1741 ms | 0 |
+| after | 400 | 206 ms | 484 ms | 701 ms | 0 |
+
+Job claim, 32 workers / 2,000 queued jobs: current claim 149 claims/s, 3,145 lost races, p50 60 ms; with
+`FOR UPDATE SKIP LOCKED` 1,506 claims/s, no lost races, p50 20 ms.
