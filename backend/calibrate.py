@@ -327,6 +327,8 @@ def _run(ctx, p: dict):
             ctx.log(f"{e['id']}: built {len(got)} program(s)"
                     + (f", {got[0]['macs']:,} MACs" if got else "")
                     + (f", front end {got[0]['frontend']['kind']} {got[0]['ops']:,} ops" if got and got[0]["frontend"] else ""))
+        except InterruptedError:                      # a cancel (sai_engine.Cancelled) ends the job, never a skip
+            raise
         except Exception as ex:                       # noqa: BLE001 - one reference program must not stop the run
             skipped.append({"item": e["id"], "error": f"{type(ex).__name__}: {str(ex)[-300:]}"})
             ctx.log(f"{e['id']}: skipped ({skipped[-1]['error']})")
