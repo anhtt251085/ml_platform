@@ -291,16 +291,30 @@ def log_text(jid: str) -> str:
                    for t, line in rows)
 
 
-def list_jobs(kind: str | None = None, limit: int = 50, org_id: str | None = None) -> list[dict]:
+LIST_MAX = 200          # rows per /api/jobs page
+
+
+def list_jobs(kind: str | None = None, limit: int = 50, org_id: str | None = None, before: float | None = None,
+              status: str | None = None, before_id: str | None = None) -> list[dict]:
+    """Newest first, at most LIST_MAX rows. Paging: `before` = the previous page's last `created` (plus its `id` as
+    `before_id`, so rows sharing that timestamp are neither skipped nor repeated)."""
+    limit = max(1, min(int(limit), LIST_MAX))
     where, args = [], []
     if kind:
         where.append("kind=?"); args.append(kind)
     if org_id:
         where.append("org_id=?"); args.append(org_id)
+    if status:
+        where.append("status=?"); args.append(status)
+    if before is not None and before_id:
+        where.append("(created<? OR (created=? AND id<?))"); args += [float(before), float(before), before_id]
+    elif before is not None:
+        where.append("created<?"); args.append(float(before))
     q = ("SELECT id, kind, project_id, status, stage, progress, error, created, updated, params, org_id, worker,"
          " (SELECT line FROM job_logs l WHERE l.job_id=jobs.id ORDER BY seq DESC LIMIT 1) AS last_log,"
          " (SELECT COUNT(*) FROM job_logs l WHERE l.job_id=jobs.id AND (line LIKE '%warning%' OR line LIKE '%error%'))"
-         " AS warnings FROM jobs" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY created DESC LIMIT ?")
+         " AS warnings FROM jobs" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY created DESC, id DESC"
+         " LIMIT ?")
     with db.conn() as c:
         rows = [db.row(r) for r in c.execute(q, (*args, limit))]
     for r in rows:
@@ -348,6 +362,80 @@ def claim(worker: str, kinds: list[str] | None = None) -> dict | None:
     kinds = kinds or list(KINDS)
     marks = ",".join("?" * len(kinds))
     cap = org_max_running()
+    won = _claim_pg(worker, kinds, cap) if db.postgres() else _claim_sqlite(worker, kinds, marks, cap)
+    if not won:
+        return None
+    job = get(won)                            # read after the commit
+    if job:
+        observability.job_claimed(job["kind"], (job.get("updated") or 0) - (job.get("created") or 0))
+    return job
+
+
+# PostgreSQL (round 22 load test: 32 workers lost 3,145 races with the select-then-update claim of the SQLite path):
+# ONE statement. `cand` orders the queue as on SQLite (priority, the organisation with the fewest running jobs, age;
+# over the 500 oldest queued jobs of organisations below their running cap) as a plain read, run once; the update
+# then takes the first candidate nobody else holds (FOR UPDATE SKIP LOCKED: concurrent workers skip each other's
+# rows instead of waiting on or losing to them). The locking scan itself is a primary-key lookup on purpose: a row
+# another worker just claimed is re-checked by PostgreSQL (EvalPlanQual) with the locking query's plan, which made a
+# sort / join inside it ~50x slower under contention. A queued job whose cancel was requested is taken first and
+# ends cancelled in the same statement (never started). $CAP: the cap, or NULL for none.
+_PG_CLAIM = """
+WITH run AS (SELECT org_id, COUNT(*) AS n FROM jobs WHERE status='running' AND org_id IS NOT NULL GROUP BY org_id),
+win AS (SELECT id, org_id, priority, created, cancel_requested FROM jobs WHERE status='queued' AND kind IN ($KINDS)
+        AND (cancel_requested=1 OR org_id IS NULL OR $CAP IS NULL
+             OR org_id NOT IN (SELECT org_id FROM run WHERE n >= $CAP))
+        ORDER BY priority DESC, created LIMIT 500),
+cand AS MATERIALIZED (
+  SELECT ARRAY(SELECT win.id FROM win LEFT JOIN run ON run.org_id = win.org_id
+               ORDER BY win.cancel_requested DESC, win.priority DESC,
+                        CASE WHEN win.org_id IS NULL THEN 0 ELSE COALESCE(run.n, 0) END, win.created
+               LIMIT 32) AS ids)
+UPDATE jobs SET
+  status = CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'running' END,
+  error = CASE WHEN cancel_requested=1 THEN 'cancelled before start' ELSE error END,
+  worker = CASE WHEN cancel_requested=1 THEN worker ELSE ? END,
+  attempts = CASE WHEN cancel_requested=1 THEN attempts ELSE attempts + 1 END,
+  updated = ?
+WHERE status='queued' AND id = (
+  SELECT id FROM jobs WHERE id = ANY(CAST((SELECT ids FROM cand) AS text[])) AND status='queued'
+  ORDER BY array_position((SELECT ids FROM cand), id) LIMIT 1 FOR UPDATE SKIP LOCKED)
+RETURNING id, org_id, status"""
+
+
+def _claim_pg(worker: str, kinds: list[str], cap: int) -> str | None:
+    sql = _PG_CLAIM.replace("$KINDS", ",".join("?" * len(kinds))).replace("$CAP", "CAST(? AS BIGINT)")
+    capv = cap if cap > 0 else None
+    misses = 0
+    with db.conn() as c:
+        for _ in range(20):
+            r = c.execute(sql, (*kinds, capv, capv, worker, db.now())).fetchone()
+            if not r:
+                # nothing claimable, or each of the first candidates was taken by other workers meanwhile: look once
+                # more (bounded: queued jobs of organisations at their cap must not keep an idle worker spinning)
+                misses += 1
+                if misses > 1 or not c.execute("SELECT 1 FROM jobs WHERE status='queued' AND kind IN ("
+                                                + ",".join("?" * len(kinds)) + ") LIMIT 1", kinds).fetchone():
+                    return None
+                c.commit()
+                continue
+            jid, org, status = r[0], r[1], r[2]
+            if status == "cancelled":
+                c.commit()
+                continue
+            if org is None or capv is None:
+                return jid
+            # The cap is exact across workers: claims of one organisation serialise on an advisory lock held until
+            # commit, and the count (a new statement: it sees every claim committed before the lock was granted)
+            # includes this one. Over the cap (a concurrent claim took the last slot): undo and look again.
+            c.execute("SELECT pg_advisory_xact_lock(?, hashtext(?))", (461782, org))
+            n = c.execute("SELECT COUNT(*) FROM jobs WHERE org_id=? AND status='running'", (org,)).fetchone()[0]
+            if n <= capv:
+                return jid
+            c.rollback()
+    return None
+
+
+def _claim_sqlite(worker: str, kinds: list[str], marks: str, cap: int) -> str | None:
     won = None
     with db.conn() as c:
         running = {r[0]: r[1] for r in c.execute("SELECT org_id, COUNT(*) FROM jobs WHERE status='running'"
@@ -376,12 +464,7 @@ def claim(worker: str, kinds: list[str] | None = None) -> dict | None:
             if cur.rowcount == 1:
                 won = jid
                 break
-    if not won:
-        return None
-    job = get(won)                            # read after the commit
-    if job:
-        observability.job_claimed(job["kind"], (job.get("updated") or 0) - (job.get("created") or 0))
-    return job
+    return won
 
 
 class _Heartbeat(threading.Thread):

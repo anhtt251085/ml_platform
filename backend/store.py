@@ -117,11 +117,26 @@ def add_dataset(meta: dict, org_id: str | None = None):
                   (meta["id"], db.j(meta), db.now(), org_id))
 
 
-def datasets(template_id: str | None = None, org_id: str | None = None) -> list[dict]:
+DATASETS_MAX = 200          # rows per /api/datasets page
+
+
+def datasets(template_id: str | None = None, org_id: str | None = None, limit: int | None = None,
+             offset: int = 0) -> list[dict]:
+    """Newest first; the template filter, limit and offset run in the database (limit None: all, for internal
+    callers; the API passes at most DATASETS_MAX)."""
+    where, args = [], []
+    if org_id:
+        where.append("org_id=?"); args.append(org_id)
+    if template_id:
+        where.append("(CAST(body AS json) ->> 'template')=?" if db.postgres() else "json_extract(body, '$.template')=?")
+        args.append(template_id)
+    q = ("SELECT body, created FROM datasets" + (" WHERE " + " AND ".join(where) if where else "")
+         + " ORDER BY created DESC, id DESC")
+    if limit is not None:
+        q += " LIMIT ? OFFSET ?"
+        args += [max(0, int(limit)), max(0, int(offset))]
     with db.conn() as c:
-        q = "SELECT body, created FROM datasets" + (" WHERE org_id=?" if org_id else "") + " ORDER BY created DESC"
-        rows = [{**db.uj(r[0]), "created": r[1]} for r in c.execute(q, (org_id,) if org_id else ())]
-    rows = [r for r in rows if not template_id or r.get("template") == template_id]
+        rows = [{**db.uj(r[0]), "created": r[1]} for r in c.execute(q, args)]
     for r in rows:
         r.pop("preview", None)
     return rows

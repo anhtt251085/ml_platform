@@ -83,19 +83,39 @@ def org_statement(period: str | None = None, format: str = "json", org_id: str |
     return st
 
 
+def _quotas(tot: dict, tier: str) -> list[dict]:
+    """commercial.quota_status from already-read totals (same rows; tests/test_round22_paging.py checks they agree).
+    Cross-area follow-up: let quota_status take `totals=` and call it here."""
+    out = []
+    for key, a in commercial.ALLOWANCES.items():
+        t = tot.get(a["meter"]) or {}
+        use = (t.get("by_dim", {}).get(a["dim"], 0.0) if a["dim"] else t.get("value", 0.0)) * a["scale"]
+        allow = commercial.PLANS[tier]["allowances"].get(key)
+        pct = None if allow is None else (1.0 if allow <= 0 else use / allow)
+        out.append({"key": key, "label": a["label"], "unit": a["unit"], "used": round(use, 4), "allowance": allow,
+                    "pct": None if pct is None else round(pct, 4), "gate": a["gate"],
+                    "state": "ok" if pct is None or pct < commercial.WARN_AT else "warn" if pct < 1.0 else "over"})
+    return out
+
+
 @app.get("/api/admin/usage")
 def admin_usage(period: str | None = None, u: dict = Depends(auth.require("platform_admin"))):
-    """Every organisation's metered usage and quota state in one period (platform admins)."""
+    """Every organisation's metered usage and quota state in one period (platform admins). Four queries whatever
+    the number of organisations (round 22: about six per organisation)."""
     p = _period(period)
+    with db.conn() as c:
+        orgs = [db.row(r) for r in c.execute("SELECT id, name, tier, branding FROM orgs ORDER BY created")]
+        closed = {r[0] for r in c.execute("SELECT org_id FROM billing_periods WHERE period=?", (p,))}
+    totals = metering.totals_many([o["id"] for o in orgs], p)
     rows = []
-    for o in auth.orgs():
+    for o in orgs:
         tier = "professional" if o["id"] == auth.PLATFORM_ORG else o.get("tier") or "free"
-        t = metering.totals(o["id"], p)
+        t = totals[o["id"]]
+        cid = ((db.uj(o["branding"], {}) or {}).get("billing") or {}).get("stripe_customer_id") or None
         rows.append({"id": o["id"], "name": o["name"], "tier": tier, "internal": o["id"] == auth.PLATFORM_ORG,
                      "totals": {m: round(v["value"], 4) for m, v in t.items()},
                      "board_minutes": {k: round(v, 3) for k, v in t["board_minutes"]["by_dim"].items()},
-                     "quotas": commercial.quota_status(o["id"], tier, p), "closed": bool(billing.closed(o["id"], p)),
-                     "stripe_customer_id": billing.customer_id(o["id"])})
+                     "quotas": _quotas(t, tier), "closed": o["id"] in closed, "stripe_customer_id": cid})
     return {"period": p, "current": metering.current_period(), "meters": metering.METERS, "orgs": rows,
             "storage_last": db.get_setting("metering_storage_last")}
 

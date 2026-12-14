@@ -18,10 +18,16 @@ class NoteIn(BaseModel):
 
 
 @app.get("/api/packages")
-def packages_list(status: str | None = None, u: dict = Depends(auth.current)):
+def packages_list(status: str | None = None, limit: int = approvals.PACKAGES_MAX, offset: int = 0,
+                  cursor: str | None = None, u: dict = Depends(auth.current)):
+    """One page (limit at most 100): next_cursor (or next_offset) asks for the next; counts cover every page."""
     if status and status not in approvals.STATUSES:
         raise HTTPException(400, f"status must be one of {approvals.STATUSES}")
-    return {"packages": approvals.packages(auth.scope(u), status), "can_approve": auth.has(u, "approve")}
+    try:
+        page = approvals.packages_page(auth.scope(u), status, limit, offset, cursor)
+    except approvals.ApprovalError as e:
+        raise HTTPException(e.status, str(e)) from None
+    return {**page, "can_approve": auth.has(u, "approve")}
 
 
 @app.get("/api/packages/{jid}")

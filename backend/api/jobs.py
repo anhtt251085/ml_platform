@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import uuid
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Query
 from pydantic import BaseModel
 from .. import archspec, auth, baselines, boards, data, db, devboard, insight, mlperf, pipeline, sai_engine, store
 from ..web import _bad, _busy, _one_start, _job, _strip_paths, app
@@ -15,8 +15,12 @@ from .recordings_api import _rec
 
 
 @app.get("/api/jobs")
-def job_list(kind: str | None = None, u: dict = Depends(auth.current)):
-    return [_strip_paths(j) for j in pipeline.list_jobs(kind, org_id=auth.scope(u))]
+def job_list(kind: str | None = None, limit: int = Query(50, ge=1), before: float | None = None,
+             before_id: str | None = None, status: str | None = None, u: dict = Depends(auth.current)):
+    """Newest first: `limit` rows (default 50, at most 200). Next page: `before`/`before_id` = the last row's
+    `created`/`id`."""
+    return [_strip_paths(j) for j in pipeline.list_jobs(kind, limit=limit, org_id=auth.scope(u), before=before,
+                                                        status=status, before_id=before_id)]
 
 
 def _done_project(jid: str, u: dict) -> dict:
