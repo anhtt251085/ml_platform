@@ -315,3 +315,21 @@ Measured in this repository's 4-core container (API, PostgreSQL 16 and the load 
   `db.exclusive()` (a PostgreSQL advisory lock or a file lock), tested with four processes starting together.
 - **Found and fixed by the PostgreSQL run:** text came back as bytes on a non-UTF8 database (now refused with a clear
   message); migrations were rolled back by an implicit transaction (now an explicit one on an autocommit connection).
+
+## Dataset ingest and connectors (round 22)
+
+- Datasets are written to `DATA_DIR/tmp/dsstage_<id>` and renamed into `datasets/` only when complete, then uploaded
+  to object storage (meta.json last). A crash mid-write leaves only the staging folder (cleared by the retention
+  sweep after a day); an object-storage outage while saving fails the import with a clear error and keeps nothing.
+- Limits on uploaded files (`backend/data.py`): `MAX_CLASSES` 1000, `MAX_COLUMNS` 4096, CSV lines of at most 1 MB,
+  zip/npz archives of at most `MAX_ZIP_MEMBERS` (200k) members, every `.npy` member header checked (count, bytes, no
+  object dtype) whatever its name. CSV files are parsed incrementally into compact arrays (a staged file path can be
+  passed instead of bytes). Long-format series uploads are capped at 256 MB (`MAX_SERIES_BYTES`).
+- Downloads (URL import, connector objects) have a wall-clock deadline `SAI_PLATFORM_FETCH_DEADLINE` (default
+  1800 s); connector listings and queries `SAI_PLATFORM_CONNECTOR_DEADLINE` (default 300 s). Listings are read up to
+  16 MB. Addresses embedding a private IPv4 address (IPv4-mapped, 6to4, Teredo, NAT64) count as private.
+- Connector errors never contain a stored secret (raw or URL-encoded). If `SAI_PLATFORM_SECRET_KEY` changes, the
+  connection list still loads (`secrets_error`) and secrets can be re-entered.
+- PostgreSQL imports use a server-side cursor (rows fetched in batches of 5000, stopped at the row limit or 256 MB);
+  query results larger than `SAI_PLATFORM_INLINE_INGEST` are parsed by an `ingest` job.
+- Synthetic demo data is capped at 32M raw values (`synth.MAX_VALUES`), physics data at 64M (`physics.MAX_VALUES`).

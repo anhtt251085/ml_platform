@@ -363,8 +363,11 @@ def test_postgres_connects_to_the_checked_address(monkeypatch):
         def execute(self, q):
             pass
 
-        def fetchmany(self, n):
-            return [(1,)]
+        rows = [(1,)]
+
+        def fetchmany(self, n):                 # a server-side cursor: batches until empty
+            out, self.rows = self.rows[:n], self.rows[n:]
+            return out
 
         def __enter__(self):
             return self
@@ -375,7 +378,8 @@ def test_postgres_connects_to_the_checked_address(monkeypatch):
     class _Con:
         read_only = False
 
-        def cursor(self):
+        def cursor(self, name=None):
+            seen["cursor_name"] = name
             return _Cur()
 
         def __enter__(self):
@@ -398,6 +402,7 @@ def test_postgres_connects_to_the_checked_address(monkeypatch):
                                              "sslmode": "require"}, {"password": "pw"}, "SELECT 1 AS ok")
     assert out.decode().splitlines() == ["ok", "1"]
     assert seen["hostaddr"] == "93.184.216.34" and seen["host"] == "db.example.com"
+    assert seen["cursor_name"]                   # rows are streamed, never fetched whole before the limit
 
 
 # ---- M8: keys in multi-machine mode; race-free key file --------------------------------------------------------------

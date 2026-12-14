@@ -30,7 +30,6 @@ import base64
 import datetime as dt
 import hashlib
 import hmac
-import ipaddress
 import json
 import os
 import re
@@ -62,6 +61,10 @@ KINDS = {
 }
 MAX_LIST = 500
 MAX_ROWS = 2_000_000
+LIST_LIMIT = 16 * 1024 * 1024        # a listing of MAX_LIST objects is far smaller; bounds a hostile endpoint's answer
+MAX_SECRET = 4096                    # characters of one secret
+SSLMODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+REQUEST_DEADLINE_S = float(os.environ.get("SAI_PLATFORM_CONNECTOR_DEADLINE", "300"))   # listing / query (wall clock)
 # fields that say where the secrets are sent: changing one drops the stored secrets (they must be entered again)
 ENDPOINT_FIELDS = {"s3": ("endpoint", "region", "bucket", "path_style"), "azure": ("account", "container"),
                    "influxdb": ("url",), "postgres": ("host", "port", "database", "user", "sslmode")}
@@ -103,7 +106,62 @@ def _enc(d: dict) -> str:
 
 
 def _dec(s: str | None) -> dict:
-    return json.loads(_fernet().decrypt(s.encode())) if s else {}
+    """Stored secrets; a value that no longer decrypts (SAI_PLATFORM_SECRET_KEY changed or differs between machines)
+    is a clear ConnectorError, not a crash of every connector endpoint of the organisation."""
+    if not s:
+        return {}
+    from cryptography.fernet import InvalidToken
+    try:
+        return json.loads(_fernet().decrypt(s.encode()))
+    except (InvalidToken, ValueError, TypeError):
+        raise ConnectorError("the stored secrets of this connection cannot be decrypted (the platform secret key "
+                             "changed?): enter them again") from None
+
+
+def _redact(msg: str, sec: dict) -> str:
+    """Never echo a secret back: remove every stored secret (raw and URL-encoded) from an error message."""
+    for v in (sec or {}).values():
+        v = str(v or "")
+        if len(v) >= 4:
+            for form in {v, quote(v, safe=""), quote(v, safe="/=&"), v.lstrip("?")}:
+                if len(form) >= 4:
+                    msg = msg.replace(form, "***")
+    return msg
+
+
+def _scrubbed(fn):
+    """Decorator for operations that take (kind, cfg, sec, ...): their errors never carry a secret value, and a
+    malformed answer from the endpoint is a ConnectorError, not a raw traceback."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrap(kind, cfg, sec, *a, **kw):
+        try:
+            return fn(kind, cfg, sec, *a, **kw)
+        except data.DataError as e:
+            raise type(e)(_redact(str(e), sec)) from None
+        except (ET.ParseError, KeyError, IndexError, TypeError, ValueError, UnicodeDecodeError) as e:
+            raise ConnectorError(_redact(f"the connection settings or the endpoint's answer are not valid "
+                                         f"({type(e).__name__})", sec)) from None
+    return wrap
+
+
+def _check_url(what: str, url: str, required: bool = True) -> str:
+    """An endpoint URL that parses: http(s) scheme or a bare host, a valid port, no credentials or spaces."""
+    if not url:
+        if required:
+            raise ConnectorError(f"{what} is required")
+        return url
+    v = url if "://" in url else "https://" + url
+    try:
+        u = urlsplit(v)
+        port = u.port
+    except ValueError:
+        raise ConnectorError(f"{what}: not a valid URL (check the port)") from None
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password \
+            or any(ch.isspace() for ch in url) or (port is not None and not 0 < port < 65536):
+        raise ConnectorError(f"{what}: give an https:// address (host and optional port only)")
+    return url
 
 
 # ---- storage -----------------------------------------------------------------------------------------------------
@@ -128,6 +186,8 @@ def _clean(kind: str, cfg: dict, secrets_in: dict | None, old_secret: dict | Non
     sec = dict(old_secret or {})
     for key, _label in spec["secrets"]:
         if (secrets_in or {}).get(key):
+            if not isinstance(secrets_in[key], (str, int, float)) or len(str(secrets_in[key])) > MAX_SECRET:
+                raise ConnectorError(f"{key}: a text of at most {MAX_SECRET} characters")
             sec[key] = str(secrets_in[key])
     if out["via_worker"]:
         sec = {}             # the customer-VPC worker holds the credentials; the platform never sees them
@@ -143,6 +203,16 @@ def _clean(kind: str, cfg: dict, secrets_in: dict | None, old_secret: dict | Non
         raise ConnectorError("InfluxDB needs an https:// URL and the organisation")
     if kind == "postgres" and not (out["host"] and out["database"] and out["user"]):
         raise ConnectorError("host, database and user are required")
+    if kind == "postgres" and not 0 < out["port"] < 65536:
+        raise ConnectorError("port must be between 1 and 65535")
+    if kind == "postgres" and out["sslmode"] not in SSLMODES:
+        raise ConnectorError(f"sslmode must be one of {', '.join(SSLMODES)}")
+    if kind == "postgres" and (any(ch.isspace() or ch in "/?#@" for ch in out["host"])):
+        raise ConnectorError("host: a host name or address only")
+    if kind == "s3":
+        _check_url("endpoint", out["endpoint"], required=False)
+    if kind == "influxdb" and not out["via_worker"]:
+        _check_url("url", out["url"])
     return out, sec
 
 
@@ -175,7 +245,12 @@ def endpoint_changed(kind: str, old_cfg: dict, new_cfg: dict) -> list[str]:
 def update(cid: str, name: str | None, cfg: dict, secrets_in: dict) -> dict:
     with db.conn() as c:
         r = c.execute("SELECT kind, secret, name, config FROM connections WHERE id=?", (cid,)).fetchone()
-    old_sec = _dec(r[1])
+    if not r:
+        raise ConnectorError("unknown connection")
+    try:
+        old_sec = _dec(r[1])
+    except ConnectorError:            # undecryptable (key changed): the secrets have to be entered again
+        old_sec = {}
     new_cfg, _ = _clean(r[0], cfg, {})
     changed = endpoint_changed(r[0], db.uj(r[3], {}), new_cfg)
     if changed:                # never send a stored secret to a new endpoint: it has to be entered again
@@ -228,11 +303,14 @@ def _resolve(host: str, port: int) -> str:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror:
         raise ConnectorError(f"{host} does not resolve") from None
+    except (UnicodeError, OverflowError, ValueError, TypeError):
+        raise ConnectorError(f"{host!r} is not a valid host name / port") from None
     addrs = sorted({i[4][0] for i in infos})
+    if not addrs:
+        raise ConnectorError(f"{host} does not resolve")
     if not private_allowed():
         for a in addrs:
-            ip = ipaddress.ip_address(a)
-            if not ip.is_global or ip.is_multicast:
+            if not data.public_address(a):
                 raise ConnectorError(f"{host} is a private or reserved address; private endpoints need an install "
                                      "inside that network (single-customer mode) or SAI_PLATFORM_ALLOW_PRIVATE_CONNECTORS=1")
     return addrs[0]
@@ -248,11 +326,15 @@ def https(method: str, url: str, headers: dict | None = None, body: bytes | None
 
     if limit is None:
         limit = config.MAX_UPLOAD_BYTES if dest is not None else min(MEM_LIMIT, config.MAX_UPLOAD_BYTES)
-    u = urlsplit(url)
+    try:
+        u = urlsplit(url)
+        port_ = u.port
+    except ValueError:
+        raise ConnectorError("not a valid endpoint URL (check the port)") from None
     plain = u.scheme == "http" and private_allowed()          # inside the customer's network (MinIO on http)
     if (u.scheme != "https" and not plain) or not u.hostname:
         raise ConnectorError("only https:// endpoints are accepted")
-    port = u.port or (80 if plain else 443)
+    port = port_ or (80 if plain else 443)
     ip = _resolve(u.hostname, port)
     ctx = ssl.create_default_context()
 
@@ -266,27 +348,36 @@ def https(method: str, url: str, headers: dict | None = None, body: bytes | None
 
     conn = _PinnedPlain(u.hostname, port, timeout=120) if plain else _Pinned(u.hostname, port, timeout=120, context=ctx)
     too_large = False
+    # wall clock for the whole exchange: a server that drips one byte a minute is cut off
+    watch = data.Deadline(conn, data.FETCH_DEADLINE_S if dest is not None else REQUEST_DEADLINE_S)
     try:
-        conn.request(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body=body,
-                     headers={"User-Agent": "sai-platform-connector/0.3", **(headers or {})})
-        resp = conn.getresponse()
-        hdrs = {k.lower(): v for k, v in resp.getheaders()}
-        if dest is not None and resp.status < 300:
-            raw, total = b"", 0
-            with open(dest, "wb") as f:
-                while not too_large:
-                    chunk = resp.read(1 << 20)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    too_large = total > limit
-                    f.write(chunk)
-        else:
-            raw = resp.read(limit + 1 if dest is None else 65536)      # an error answer: its message only
-            too_large = dest is None and len(raw) > limit
+        with watch:
+            conn.request(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body=body,
+                         headers={"User-Agent": "sai-platform-connector/0.3", **(headers or {})})
+            watch.track()
+            resp = conn.getresponse()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            if dest is not None and resp.status < 300:
+                raw, total = b"", 0
+                with open(dest, "wb") as f:
+                    while not too_large:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        too_large = total > limit
+                        f.write(chunk)
+            else:
+                raw = resp.read(limit + 1 if dest is None else 65536)      # an error answer: its message only
+                too_large = dest is None and len(raw) > limit
+        if watch.expired:
+            raise OSError("deadline")
     except (OSError, http.client.HTTPException) as e:
         if dest is not None:
             Path(dest).unlink(missing_ok=True)
+        if watch.expired:
+            raise ConnectorError(f"{u.hostname}: no complete answer within "
+                                 f"{data.FETCH_DEADLINE_S if dest is not None else REQUEST_DEADLINE_S:g} s") from None
         raise ConnectorError(f"{u.hostname}: {type(e).__name__}") from None
     finally:
         conn.close()
@@ -350,7 +441,7 @@ def _s3_url(cfg: dict, key: str = "", query: str = "") -> str:
 def _s3(cfg, sec, key="", query="", method="GET", dest=None):
     url = _s3_url(cfg, key, query)
     hd = sigv4(method, url, cfg["region"] or "us-east-1", cfg["access_key"], sec.get("secret_key", ""))
-    st, h, raw = https(method, url, hd, dest=dest) if dest is not None else https(method, url, hd)
+    st, h, raw = https(method, url, hd, dest=dest) if dest is not None else https(method, url, hd, limit=LIST_LIMIT)
     _check(st, raw, "S3")
     return raw
 
@@ -370,6 +461,7 @@ def browse(cid: str, prefix: str = "") -> list[dict]:
     return browse_with(*_full(cid), prefix)
 
 
+@_scrubbed
 def browse_with(kind: str, cfg: dict, sec: dict, prefix: str = "") -> list[dict]:
     prefix = (cfg.get("prefix") or "") + (prefix or "")
     if kind == "s3":
@@ -379,7 +471,7 @@ def browse_with(kind: str, cfg: dict, sec: dict, prefix: str = "") -> list[dict]
     if kind == "azure":
         url = (f"https://{cfg['account']}.blob.core.windows.net/{cfg['container']}?restype=container&comp=list"
                f"&maxresults={MAX_LIST}&prefix={quote(prefix, safe='')}&{sec.get('sas', '').lstrip('?')}")
-        st, _, raw = https("GET", url, {"x-ms-version": "2021-08-06"})
+        st, _, raw = https("GET", url, {"x-ms-version": "2021-08-06"}, limit=LIST_LIMIT)
         _check(st, raw, "Azure")
         return [{"key": x["Name"], "size": int(x["Content-Length"] or 0), "modified": x["Last-Modified"]}
                 for x in _xml_items(raw, "Blob", ("Name", "Content-Length", "Last-Modified"))]
@@ -399,6 +491,7 @@ def fetch(cid: str, key: str, dest=None) -> tuple:
     return fetch_with(*_full(cid), key, dest=dest)
 
 
+@_scrubbed
 def fetch_with(kind: str, cfg: dict, sec: dict, key: str, dest=None) -> tuple:
     """(bytes, name); with `dest` (a path) the object is streamed to that file instead: (dest, name)."""
     if not key or ".." in key.split("/"):
@@ -433,6 +526,7 @@ def query(cid: str, q: str, max_rows: int = MAX_ROWS) -> bytes:
     return query_with(*_full(cid), q, max_rows)
 
 
+@_scrubbed
 def query_with(kind: str, cfg: dict, sec: dict, q: str, max_rows: int = MAX_ROWS) -> bytes:
     """Run a query; the result comes back as CSV text with a header row."""
     q = (q or "").strip()
@@ -477,28 +571,41 @@ def _pg(cfg, sec, q, max_rows):
     except ImportError:
         raise ConnectorError("the PostgreSQL connector needs the psycopg package on the server "
                              "(pip install 'psycopg[binary]')") from None
-    ip = _resolve(cfg["host"], int(cfg["port"]))
-    try:      # hostaddr: libpq connects to the address that was checked (no second lookup, no DNS rebinding);
-        # host stays the name, for TLS certificate verification
-        with psycopg.connect(host=cfg["host"], hostaddr=ip, port=int(cfg["port"]), dbname=cfg["database"], user=cfg["user"],
-                             password=sec.get("password", ""), sslmode=cfg.get("sslmode") or "require",
-                             connect_timeout=15, options="-c statement_timeout=60000") as con:
-            con.read_only = True
-            with con.cursor() as cur:
-                cur.execute(q.rstrip().rstrip(";"))
-                cols = [d.name for d in cur.description or []]
-                rows = cur.fetchmany(max_rows + 1)
-    except psycopg.Error as e:
-        raise ConnectorError(f"PostgreSQL: {str(e).splitlines()[0][:200]}") from None
-    if len(rows) > max_rows:
-        raise ConnectorError(f"more than {max_rows} rows; narrow the query (time range, LIMIT)")
+    port = int(cfg["port"])
+    if not 0 < port < 65536:
+        raise ConnectorError("port must be between 1 and 65535")
+    ip = _resolve(cfg["host"], port)
     import csv
     import io
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(cols)
-    for r in rows:
-        w.writerow([v.isoformat() if hasattr(v, "isoformat") else v for v in r])
+    n = 0
+    try:      # hostaddr: libpq connects to the address that was checked (no second lookup, no DNS rebinding);
+        # host stays the name, for TLS certificate verification
+        with psycopg.connect(host=cfg["host"], hostaddr=ip, port=port, dbname=cfg["database"], user=cfg["user"],
+                             password=sec.get("password", ""), sslmode=cfg.get("sslmode") or "require",
+                             connect_timeout=15, options="-c statement_timeout=60000") as con:
+            con.read_only = True
+            # a named (server-side) cursor: rows come over in batches, so a SELECT of a billion rows never lands
+            # whole in this process's memory before the row limit is checked
+            with con.cursor(name="sai_import") as cur:
+                cur.execute(q.rstrip().rstrip(";"))
+                cols = [d.name for d in cur.description or []]
+                w.writerow(cols)
+                while True:
+                    batch = cur.fetchmany(5000)
+                    if not batch:
+                        break
+                    n += len(batch)
+                    if n > max_rows:
+                        raise ConnectorError(f"more than {max_rows} rows; narrow the query (time range, LIMIT)")
+                    for r in batch:
+                        w.writerow([v.isoformat() if hasattr(v, "isoformat") else v for v in r])
+                    if buf.tell() > MEM_LIMIT:
+                        raise ConnectorError(f"the result is larger than {MEM_LIMIT >> 20} MB; select fewer "
+                                             "columns or rows")
+    except psycopg.Error as e:
+        raise ConnectorError(f"PostgreSQL: {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}") from None
     return buf.getvalue().encode()
 
 
@@ -506,6 +613,7 @@ def test(cid: str) -> dict:
     return test_with(*_full(cid))
 
 
+@_scrubbed
 def test_with(kind: str, cfg: dict, sec: dict) -> dict:
     if kind in ("s3", "azure"):
         items = browse_with(kind, cfg, sec)
@@ -533,10 +641,17 @@ def time_to_seconds(csv_bytes: bytes) -> bytes:
         return csv_bytes
     except ValueError:
         pass
+    rows = [rows[0]] + [r for r in rows[1:] if r and any(c.strip() for c in r)]
+    if len(rows) < 2:
+        return csv_bytes
     t0 = None
-    for r in rows[1:]:
+    for n, r in enumerate(rows[1:], start=2):
+        if len(r) <= ti:
+            raise ConnectorError(f"row {n} has no time value")
         try:
             t = dt.datetime.fromisoformat(r[ti].replace("Z", "+00:00"))
+            if t0 is not None and (t.tzinfo is None) != (t0.tzinfo is None):
+                raise ValueError("mixed time zones")
         except ValueError:
             raise ConnectorError(f"cannot read time value '{r[ti][:40]}'") from None
         t0 = t if t0 is None else t0
