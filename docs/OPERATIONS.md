@@ -490,8 +490,9 @@ Median latency, in-process, 200 organisations / 200,000 jobs / 20,000 datasets /
 | `/api/packages` (organisation) | 16 -> 9 ms | 11 -> 12 ms |
 | `/api/packages` (platform admin) | 45 ms (6 packages, wrong) -> 72 ms (100) | 419 ms (6) -> 344 ms (100) |
 
-The platform-wide package scan sorts every succeeded project by `updated` (no index serves it; the seed has a
-package for 1 % of them, the worst case). An index on `jobs(status, updated)` would make it a short index walk.
+The platform-wide package scan sorts every succeeded project by `updated` (the seed has a package for 1 % of them,
+the worst case). Migration 24 also carries `jobs_status_updated_i` on `jobs(status, updated)`, which serves this scan
+and the stale-running-job reaper every worker runs; the timings above were measured before it was added.
 
 ## Dataset ingest and connectors (round 22)
 
