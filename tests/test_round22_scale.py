@@ -380,8 +380,9 @@ def test_job_list_is_capped_whatever_the_client_asks():
                       (f"job_cap_{uuid.uuid4().hex[:10]}", "ingest", "succeeded", now - k, now - k, o["id"], "{}"))
     c = TestClient(app, raise_server_exceptions=False)
     c.headers["Authorization"] = "Bearer " + auth.new_session(nu["id"])
-    r = c.get("/api/jobs?limit=100000")
-    assert r.status_code == 200 and len(r.json()) == 50
+    r = c.get("/api/jobs?limit=100000")          # honoured up to jobqueue.LIST_MAX (200): all 60 here
+    assert r.status_code == 200 and len(r.json()) == 60
+    assert len(c.get("/api/jobs").json()) == 50   # the default page
     created = [j["created"] for j in r.json()]
     assert created == sorted(created, reverse=True)
 

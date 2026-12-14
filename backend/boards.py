@@ -283,16 +283,21 @@ def get_run(rid: str) -> dict | None:
     return r
 
 
+RUNS_MAX = 200
+
+
 def list_runs(job_id: str | None = None, limit: int = 50, org_id: str | None = None) -> list[dict]:
     where, args = [], []
     if job_id:
         where.append("job_id=?"); args.append(job_id)
     if org_id:
         where.append("org_id=?"); args.append(org_id)
-    with db.conn() as c:
-        q = "SELECT id FROM hil_runs" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY created DESC LIMIT ?"
-        ids = [r[0] for r in c.execute(q, (*args, limit))]
-    return [get_run(i) for i in ids]
+    with db.conn() as c:                      # one query (was one get_run per row)
+        q = "SELECT * FROM hil_runs" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY created DESC LIMIT ?"
+        rows = [db.row(r) for r in c.execute(q, (*args, max(1, min(int(limit), RUNS_MAX))))]
+    for r in rows:
+        r["request"], r["result"] = db.uj(r["request"], {}), db.uj(r["result"])
+    return rows
 
 
 def board_kind(b: dict | None) -> str | None:
@@ -618,19 +623,33 @@ def frontend_calibration() -> dict:
 
 
 def calibration() -> dict:
-    """Least-squares cycles = a * MACs + b per target:objective from real board runs (never simulated ones)."""
+    """Least-squares cycles = a * MACs + b per target:objective from real board runs (never simulated ones).
+
+    Aggregated in the database (round 22: /api/boards read the whole table per request): one row per key with the
+    centred sums of the fit (a = Sxy / Sxx, b = mean(y) - a mean(x); the same line as np.polyfit, numerically
+    stable for large MAC counts). Rows without MACs or cycles are left out."""
+    fl = "DOUBLE PRECISION" if db.postgres() else "REAL"        # never integer products (MACs^2 overflows)
+    x, y = f"CAST(c.macs AS {fl})", f"CAST(c.cycles AS {fl})"
     with db.conn() as c:
-        rows = [db.row(r) for r in c.execute("SELECT * FROM calibration")]
+        rows = c.execute(
+            f"SELECT k.target, k.objective, k.n, k.mx, k.my, k.lo, k.hi, SUM(({x} - k.mx) * ({y} - k.my)),"
+            f" SUM(({x} - k.mx) * ({x} - k.mx)) FROM calibration c JOIN (SELECT target, objective, COUNT(*) AS n,"
+            f" AVG(CAST(macs AS {fl})) AS mx, AVG(CAST(cycles AS {fl})) AS my, MIN(macs) AS lo, MAX(macs) AS hi"
+            " FROM calibration"
+            " WHERE macs IS NOT NULL AND cycles IS NOT NULL GROUP BY target, objective) k"
+            " ON k.target = c.target AND k.objective = c.objective"
+            " WHERE c.macs IS NOT NULL AND c.cycles IS NOT NULL"
+            " GROUP BY k.target, k.objective, k.n, k.mx, k.my, k.lo, k.hi").fetchall()
     out = {}
-    for key in {(r["target"], r["objective"]) for r in rows}:
-        pts = [(r["macs"], r["cycles"]) for r in rows if (r["target"], r["objective"]) == key]
-        m = np.array(pts, float)
-        if len(pts) >= 2 and np.ptp(m[:, 0]) > 0:
-            a, b = np.polyfit(m[:, 0], m[:, 1], 1)
+    for target, objective, n, mx, my, lo, hi, sxy, sxx in rows:
+        mx, my, sxy, sxx = float(mx), float(my), float(sxy or 0), float(sxx or 0)
+        if n >= 2 and hi > lo and sxx > 0:
+            a = sxy / sxx
+            b = my - a * mx
         else:
-            a, b = float(m[:, 1].mean() / max(m[:, 0].mean(), 1)), 0.0
-        out[f"{key[0]}:{key[1]}"] = {"cycles_per_mac": float(max(a, 0.01)), "overhead": float(max(b, 0)),
-                                     "samples": len(pts)}
+            a, b = my / max(mx, 1), 0.0
+        out[f"{target}:{objective}"] = {"cycles_per_mac": float(max(a, 0.01)), "overhead": float(max(b, 0)),
+                                        "samples": int(n)}
     return out
 
 

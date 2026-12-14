@@ -19,6 +19,7 @@ Every transition and every download is in the audit log; downloads are counted p
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from . import auth, config, db
@@ -142,26 +143,107 @@ def _summary(job_dir: Path, result: dict) -> dict:
             "package_bytes": pz.stat().st_size if pz.exists() else None}
 
 
-def packages(org_id: str | None, status: str | None = None, limit: int = 500) -> list[dict]:
-    """Every compiled package (succeeded project) visible to the caller, with its approval state."""
+PACKAGES_MAX = 100              # packages per /api/packages page
+SCAN_MAX = 20000                # candidate projects examined per request at most (bounded work per page)
+_APPROVAL = ("org_id", "status", "requested_by", "requested_at", "request_note", "decided_by", "decided_at",
+             "decision_note", "downloads", "last_download")
+
+
+def packages(org_id: str | None, status: str | None = None, limit: int = PACKAGES_MAX) -> list[dict]:
+    """Every compiled package (succeeded project) visible to the caller, with its approval state (first page)."""
+    return packages_page(org_id, status, limit)["packages"]
+
+
+def _cursor(v: str | None) -> tuple:
+    """next_cursor -> (updated, job id, packages still to skip); None -> (None, None, 0)."""
+    if not v:
+        return None, None, 0
+    parts = str(v).split(":")
+    try:
+        if len(parts) != 3 or not parts[1]:
+            raise ValueError
+        return float(parts[0]), parts[1], max(0, int(parts[2]))
+    except ValueError:
+        raise ApprovalError(400, "cursor: pass back the next_cursor of the previous page") from None
+
+
+def packages_page(org_id: str | None, status: str | None = None, limit: int = PACKAGES_MAX,
+                  offset: int = 0, cursor: str | None = None) -> dict:
+    """One page of compiled packages, newest build first:
+    {packages, next_offset, next_cursor (both None: no more), partial, counts}.
+
+    Only projects with a package.zip on disk are packages: the scan reads candidate ids only (one query), at most
+    SCAN_MAX per request, then the details (params, result, approval, names) of the page's rows in one query.
+    `offset` skips that many packages (after `cursor` when given). `next_cursor` always resumes exactly after this
+    page, also when the scan bound ended it early (`partial`); `next_offset` is set only for offset paging that
+    was not cut short (an offset would rescan the same rows). `counts`: approval status -> {packages, downloads}
+    over the whole scope, not only this page."""
+    limit = max(1, min(int(limit), PACKAGES_MAX))
+    c_upd, c_id, skip = _cursor(cursor)
+    skip += max(0, int(offset))
     where, args = ["j.kind IN ('train', 'multimodel', 'automl')", "j.status='succeeded'"], []
     if org_id:
         where.append("j.org_id=?"); args.append(org_id)
-    q = ("SELECT j.id, j.org_id, j.params, j.result, j.created, j.updated, o.name AS org_name, a.status AS a_status"
-         " FROM jobs j LEFT JOIN orgs o ON o.id = j.org_id LEFT JOIN package_approvals a ON a.job_id = j.id"
-         " WHERE " + " AND ".join(where) + " ORDER BY j.updated DESC LIMIT ?")
+    if status:
+        where.append("COALESCE(a.status, 'not_requested')=?"); args.append(status)
+    if c_id is not None:
+        where.append("(j.updated<? OR (j.updated=? AND j.id<?))"); args += [c_upd, c_upd, c_id]
+    if not status:                          # the approval join only serves the status filter
+        q = "SELECT j.id, j.updated FROM jobs j WHERE "
+    else:
+        q = "SELECT j.id, j.updated FROM jobs j LEFT JOIN package_approvals a ON a.job_id = j.id WHERE "
+    page, seen, scanned, pos = [], 0, 0, (c_upd, c_id)
+    jobs_dir = os.path.join(str(config.DATA_DIR), "jobs")         # os.path, not pathlib: ~10x cheaper per row
     with db.conn() as c:
-        rows = [dict(r) for r in c.execute(q, (*args, limit))]
+        # one query, read lazily (rows are built as they are iterated): it stops at the end of the page
+        for jid, updated in c.execute(q + " AND ".join(where) + " ORDER BY j.updated DESC, j.id DESC LIMIT ?",
+                                      (*args, SCAN_MAX)):
+            scanned += 1
+            if os.path.isfile(os.path.join(jobs_dir, jid, "package.zip")):
+                if seen >= skip:
+                    page.append((updated, jid))
+                seen += 1
+                if len(page) > limit:
+                    break
+            pos = (updated, jid)
+        partial = len(page) <= limit and scanned >= SCAN_MAX
+        more = len(page) > limit
+        page = page[:limit]
+        if more:
+            nxt = (*page[-1], 0)
+        elif partial:
+            nxt = (*pos, max(0, skip - seen))
+        else:
+            nxt = None
+        ids = [jid for _, jid in page]
+        details = {}
+        if ids:
+            q = ("SELECT j.id, j.org_id, j.params, j.result, j.updated, o.name AS org_name, "
+                 + ", ".join(f"a.{k} AS a_{k}" for k in _APPROVAL)
+                 + ", ru.name AS requested_by_name, ru.email AS requested_by_email, du.name AS decided_by_name,"
+                 " du.email AS decided_by_email FROM jobs j LEFT JOIN orgs o ON o.id = j.org_id"
+                 " LEFT JOIN package_approvals a ON a.job_id = j.id LEFT JOIN users ru ON ru.id = a.requested_by"
+                 " LEFT JOIN users du ON du.id = a.decided_by WHERE j.id IN (" + ",".join("?" * len(ids)) + ")")
+            details = {r["id"]: dict(r) for r in c.execute(q, ids)}
+        cq = "SELECT status, COUNT(*), COALESCE(SUM(downloads), 0) FROM package_approvals" + \
+            (" WHERE org_id=?" if org_id else "") + " GROUP BY status"
+        counts = {r[0]: {"packages": r[1], "downloads": int(r[2] or 0)}
+                  for r in c.execute(cq, (org_id,) if org_id else ())}
     out = []
-    for r in rows:
-        st = r["a_status"] or "not_requested"
-        if status and st != status:
-            continue
-        jd = config.DATA_DIR / "jobs" / r["id"]
-        if not (jd / "package.zip").exists():
+    for jid in ids:
+        r = details.get(jid)
+        if not r:                                   # deleted between the two queries
             continue
         params, result = json.loads(r["params"] or "{}"), json.loads(r["result"] or "{}")
-        out.append({"job_id": r["id"], "org_id": r["org_id"], "org_name": r["org_name"],
+        if r["a_status"]:
+            appr = {"job_id": jid, **{k: r["a_" + k] for k in _APPROVAL},
+                    **{k: r[k] for k in ("requested_by_name", "requested_by_email", "decided_by_name",
+                                         "decided_by_email")}}
+        else:
+            appr = {"job_id": jid, "status": "not_requested", "downloads": 0}
+        out.append({"job_id": jid, "org_id": r["org_id"], "org_name": r["org_name"],
                     "project": params.get("name"), "template_id": params.get("template_id"),
-                    "built": r["updated"], **_summary(jd, result), "approval": get(r["id"])})
-    return out
+                    "built": r["updated"], **_summary(config.DATA_DIR / "jobs" / jid, result), "approval": appr})
+    return {"packages": out, "next_offset": skip + len(ids) if more and not cursor else None,
+            "next_cursor": f"{nxt[0]!r}:{nxt[1]}:{nxt[2]}" if nxt else None, "partial": partial and nxt is not None,
+            "counts": counts}

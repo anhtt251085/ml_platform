@@ -434,6 +434,55 @@ Measured on a shared 4-core machine (4 uvicorn workers, 100 users, 60 s, reads o
 Job claim, 32 workers / 2,000 queued jobs: current claim 149 claims/s, 3,145 lost races, p50 60 ms; with
 `FOR UPDATE SKIP LOCKED` 1,506 claims/s, no lost races, p50 20 ms.
 
+## List paging and the PostgreSQL job claim (round 22 follow-ups)
+
+Job claim on PostgreSQL: one `UPDATE ... FOR UPDATE SKIP LOCKED` statement (SQLite keeps its select-then-update).
+Fairness and `SAI_PLATFORM_ORG_MAX_RUNNING` are unchanged (priority, then the organisation with the fewest running
+jobs, then age, over the 500 oldest claimable jobs); the cap stays exact under concurrent workers (claims of one
+organisation are re-counted under an advisory lock and undone when over). `seed_scale.py claim-bench --workers 32
+--jobs 2000` (PostgreSQL 16, 200,000 seeded jobs, same 4-core machine): 170 claims/s, 730 lost races, p50 128 ms
+before; 440-470 claims/s, no lost races, p50 66-71 ms after. With tenants (50 organisations, cap 4, jobs finished as
+claimed): 161 -> 286 jobs/s, the cap never exceeded.
+
+List endpoints (new query parameters; the response shapes are unchanged, a missing parameter returns the first page):
+
+| Endpoint | Paging | Cap |
+|---|---|---|
+| `GET /api/jobs` | `limit` (default 50), `before` + `before_id` (the last row's `created` / `id`), `status`, `kind` | 200 |
+| `GET /api/packages` | `limit` (default 100), `offset` or `cursor` (= `next_cursor`); adds `next_offset`, `next_cursor`, `partial`, `counts` (per approval status, whole scope) | 100 |
+| `GET /api/datasets` | `limit` (default 200), `offset`, `template_id` (filtered in the database) | 200 |
+| `GET /api/admin/users` | `limit` (default 500), `offset`, `org_id` (platform admins); total in `X-Total-Count` | 1000 |
+
+A package is a succeeded project with a `package.zip`: `/api/packages` examines at most 20,000 candidate projects
+per request (`approvals.SCAN_MAX`); `partial: true` with a `next_cursor` means the page was cut there (keep
+following `next_cursor`). Before, it read the 500 newest succeeded projects platform-wide and dropped those without
+a package, so a platform admin saw 6 of 1,000 packages in the load test.
+
+No query per row any more behind `/api/packages` (approval and names joined; the result JSON read for the page only),
+`/api/boards/runs` and `/api/boards` (one SELECT), `/api/admin/orgs` (3 grouped queries) and `/api/admin/usage`
+(4 queries with `metering.totals_many`). `boards.calibration()` is aggregated in the database (one row per
+target:objective, same line as `np.polyfit`), `archlib.checks()` reads only the latest check per architecture and
+board, and `/api/catalog` caches MACs / parameters per template body (keyed by its hash, so an edit is never stale).
+
+Median latency, in-process, 200 organisations / 200,000 jobs / 20,000 datasets / 20,000 calibration and check rows
+(`tools/seed_scale.py seed` plus those rows), before -> after:
+
+| Endpoint | PostgreSQL 16 | SQLite |
+|---|---|---|
+| `/api/datasets` (platform admin) | 182 -> 8 ms (20,000 -> 200 rows) | 153 -> 9 ms |
+| `/api/boards` | 91 -> 18 ms | 56 -> 35 ms |
+| `/api/boards/runs` | 19 -> 4.5 ms | 6.3 -> 4.6 ms |
+| `/api/architectures` | 109 -> 13 ms | 86 -> 8 ms |
+| `/api/catalog` (71 templates) | 15 -> 10 ms | 16 -> 9 ms |
+| `/api/admin/orgs` | 178 -> 6 ms | 14 -> 5 ms |
+| `/api/admin/usage` | 260 -> 20 ms | 38 -> 21 ms |
+| `/api/admin/users` | 15 -> 8 ms (2,001 -> 500 rows) | 12 -> 6 ms |
+| `/api/packages` (organisation) | 16 -> 9 ms | 11 -> 12 ms |
+| `/api/packages` (platform admin) | 45 ms (6 packages, wrong) -> 72 ms (100) | 419 ms (6) -> 344 ms (100) |
+
+The platform-wide package scan sorts every succeeded project by `updated` (no index serves it; the seed has a
+package for 1 % of them, the worst case). An index on `jobs(status, updated)` would make it a short index walk.
+
 ## Dataset ingest and connectors (round 22)
 
 - Datasets are written to `DATA_DIR/tmp/dsstage_<id>` and renamed into `datasets/` only when complete, then uploaded

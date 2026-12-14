@@ -310,8 +310,10 @@ def vpc_task(tid: str, u: dict = Depends(auth.current)):
 
 
 @app.get("/api/datasets")
-def dataset_list(template_id: str | None = None, u: dict = Depends(auth.current)):
-    return store.datasets(template_id, auth.scope(u))
+def dataset_list(template_id: str | None = None, limit: int = store.DATASETS_MAX, offset: int = 0,
+                 u: dict = Depends(auth.current)):
+    """Newest first, `limit` (at most 200) from `offset`."""
+    return store.datasets(template_id, auth.scope(u), max(1, min(limit, store.DATASETS_MAX)), max(0, offset))
 
 
 @app.get("/api/datasets/{did}")
