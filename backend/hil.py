@@ -98,7 +98,7 @@ def build(sai_build: Path, port: str, vectors: np.ndarray, out: Path, timing: bo
     if proc.returncode:
         raise HilError(f"harness build for {port} failed: {proc.stderr[-1500:]}")
     size_tool = cc[:-3] + "size" if cc.endswith("gcc") else "size"
-    sz = subprocess.run([size_tool, str(elf)], capture_output=True, text=True)
+    sz = _size(size_tool, elf)
     text = data = bss = None
     m = re.search(r"^\s*(\d+)\s+(\d+)\s+(\d+)", sz.stdout, re.M)
     if m:
@@ -155,12 +155,23 @@ def build_frontend(sai_build: Path, app_dir: Path, port: str, raw: np.ndarray, i
     if proc.returncode:
         raise HilError(f"front-end harness build for {port} failed: {proc.stderr[-1500:]}")
     size_tool = cc[:-3] + "size" if cc.endswith("gcc") else "size"
-    sz = subprocess.run([size_tool, str(elf)], capture_output=True, text=True)
+    sz = _size(size_tool, elf)
     text = data = bss = None
     m = re.search(r"^\s*(\d+)\s+(\d+)\s+(\d+)", sz.stdout, re.M)
     if m:
         text, data, bss = map(int, m.groups())
     return {"elf": str(elf), "port": port, "text": text, "data": data, "bss": bss}
+
+
+def _size(size_tool: str, elf) -> subprocess.CompletedProcess:
+    """`size` of the firmware, bounded (a hung tool never stalls the agent or the build job)."""
+    try:
+        return subprocess.run([size_tool, str(elf)], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess([size_tool], 1, "", "")
+
+
+MAX_VECTORS = 4096                   # the header's vector count a board may announce
 
 
 LINE = re.compile(r"^(SAI-HIL|CFG|OUT|CYCFE|CYC|STACK|DONE)\b(.*)$")
@@ -179,12 +190,17 @@ def parse(stdout: str) -> dict:
             kind, rest = m.group(1), m.group(2).split()
             if kind == "SAI-HIL":
                 res["header"], outs, res["status"] = [int(v) for v in rest[:4]], {}, None
+                if len(res["header"]) < 4 or not 0 <= res["header"][1] <= MAX_VECTORS \
+                        or not 0 <= res["header"][3] <= 1 << 16:
+                    raise HilError(f"bad harness header {rest[:4]}")
             elif res["header"] is None:
                 continue
             elif kind == "CFG":
                 res["config"] = dict(kv.split("=", 1) for kv in rest if "=" in kv)
             elif kind == "OUT":
                 i, hexs = int(rest[0]), rest[1]
+                if not 0 <= i < res["header"][1]:
+                    raise HilError(f"OUT {i}: index outside the header's {res['header'][1]} vectors")
                 if res["header"] and len(hexs) != 2 * res["header"][3]:
                     raise HilError(f"OUT {i}: {len(hexs) // 2} bytes, expected {res['header'][3]}")
                 outs[i] = np.frombuffer(bytes.fromhex(hexs), dtype=np.int8).astype(int).tolist()
@@ -270,7 +286,7 @@ def forecaster_expected(c_dir: Path, work: Path) -> list:
     (work / "host_fc.c").write_text(FC_HOST)
     exe = work / "host_fc"
     p = subprocess.run([cc, "-O2", "-std=c11", "-ffp-contract=off", "-I", str(c_dir), str(work / "host_fc.c"),
-                        str(c_dir / "sai_forecast.c"), "-o", str(exe)], capture_output=True, text=True)
+                        str(c_dir / "sai_forecast.c"), "-o", str(exe)], capture_output=True, text=True, timeout=300)
     if p.returncode:
         raise HilError("host forecaster build failed: " + p.stderr[-800:])
     r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
@@ -297,7 +313,7 @@ def build_forecaster(c_dir: Path, port: str, out: Path) -> dict:
     if proc.returncode:
         raise HilError(f"forecaster harness build for {port} failed: {proc.stderr[-1500:]}")
     size_tool = cc[:-3] + "size" if cc.endswith("gcc") else "size"
-    sz = subprocess.run([size_tool, str(elf)], capture_output=True, text=True)
+    sz = _size(size_tool, elf)
     text = data = bss = None
     m = re.search(r"^\s*(\d+)\s+(\d+)\s+(\d+)", sz.stdout, re.M)
     if m:

@@ -32,6 +32,8 @@ import argparse
 import io
 import json
 import os
+import random
+import re
 import subprocess
 import sys
 import time
@@ -61,6 +63,7 @@ def objcopy_for(cc: str) -> str:
 
 class BoardDriver:
     emulated = False
+    cancelled = None            # threading.Event set while a run executes: the server cancelled it
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -105,8 +108,12 @@ class _SerialDriver(BoardDriver):
             start()
             t0 = time.time()
             while time.time() - t0 < timeout:
-                raw = s.readline().decode(errors="replace").strip()
-                if raw:
+                if self.cancelled is not None and self.cancelled.is_set():
+                    raise RunCancelled("run cancelled on the server while the board was running")
+                raw = s.readline(MAX_UART_LINE).decode(errors="replace").strip()   # a board that never sends
+                if raw:                                                              # a newline is bounded too
+                    if len(lines) >= MAX_UART_LINES:
+                        raise hil.HilError(f"board sent more than {MAX_UART_LINES} lines without DONE")
                     lines.append(raw)
                     if raw.startswith("DONE"):
                         break
@@ -168,6 +175,86 @@ class JLinkDriver(_SerialDriver):
 
 DRIVERS = {"qemu": QemuDriver, "pyocd": PyOcdDriver, "jlink": JLinkDriver}
 
+# ---- the server is a network peer: what the agent accepts from it --------------------------------------------------
+MAX_ANSWER_BYTES = 8 << 20            # a JSON answer (poll, register, result)
+MAX_PACKAGE_BYTES = 256 << 20         # a downloaded package
+MAX_UNPACKED_BYTES = 512 << 20        # a package unpacked
+MAX_PACKAGE_FILES = 4096
+HEARTBEAT_S = 10
+MAX_UART_LINE = 8192                  # bytes of one harness line read from a board's UART
+MAX_UART_LINES = 20000
+SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")     # run ids name a work directory and a URL path
+
+
+class AgentError(RuntimeError):
+    """A server answer the agent refuses (too large, unsafe, checksum mismatch)."""
+
+
+class RunCancelled(Exception):
+    """The server told the agent (heartbeat answer) that the run it is executing is no longer its."""
+
+
+def safe_extract(pkg: bytes, dest: Path) -> None:
+    """Unpack a package zip into dest, refusing (not silently rewriting) any entry that is absolute, climbs out
+    with '..', is a symbolic link or a device, and archives with too many or too large files."""
+    import stat
+    zf = zipfile.ZipFile(io.BytesIO(pkg))
+    infos = zf.infolist()
+    if len(infos) > MAX_PACKAGE_FILES:
+        raise AgentError(f"package has {len(infos)} entries (at most {MAX_PACKAGE_FILES})")
+    if sum(i.file_size for i in infos) > MAX_UNPACKED_BYTES:
+        raise AgentError("package too large unpacked")
+    root = dest.resolve()
+    for i in infos:
+        name = i.filename
+        mode = i.external_attr >> 16
+        if (name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", name) or "\\" in name
+                or ".." in Path(name).parts or "\x00" in name):
+            raise AgentError(f"unsafe path in package: {name[:120]!r}")
+        if stat.S_IFMT(mode) and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):   # links, devices
+            raise AgentError(f"package entry {name[:120]!r} is not a plain file")
+        target = (root / name).resolve()
+        if target != root and root not in target.parents:
+            raise AgentError(f"unsafe path in package: {name[:120]!r}")
+    dest.mkdir(parents=True, exist_ok=True)
+    for i in infos:
+        if i.is_dir():
+            (root / i.filename).mkdir(parents=True, exist_ok=True)
+            continue
+        out = root / i.filename
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(i) as src, open(out, "wb") as dst:      # zipfile stops at the declared size and checks CRC
+            while chunk := src.read(1 << 20):
+                dst.write(chunk)
+
+
+_INCLUDE = re.compile(rb"^[ \t]*#[ \t]*(?:include|include_next|import|embed)\b[ \t]*(.*)$", re.M)
+_INCBIN = re.compile(rb"\.incbin\b")
+
+
+def check_package_sources(pkg_dir: Path) -> None:
+    """The package's C sources and headers are compiled on this PC: an include of an absolute path, one that
+    climbs out with '..', a computed (macro) include, `#embed` or `.incbin` could pull a local file (keys,
+    /etc/shadow) into the firmware or into the compiler's error output, which the agent reports to the server.
+    Refused before anything is compiled."""
+    for f in pkg_dir.rglob("*"):
+        if f.suffix.lower() not in (".c", ".h", ".s", ".inc", ".cc", ".cpp", ".hpp") or not f.is_file():
+            continue
+        text = f.read_bytes()
+        bad = _INCBIN.search(text)
+        for m in _INCLUDE.finditer(text):
+            if bad:
+                break
+            arg = m.group(1).strip()
+            q = re.match(rb'^(?:"([^"]*)"|<([^>]*)>)', arg)
+            inc = (q.group(1) if q.group(1) is not None else q.group(2)) if q else None
+            if m.group(0).lstrip().lstrip(b"#").lstrip().startswith(b"embed") or inc is None \
+                    or inc.startswith(b"/") or b".." in inc.split(b"/") or b"\\" in inc:
+                bad = m
+        if bad:
+            raise AgentError(f"package source {f.name} reaches outside the package "
+                             f"({bad.group(0)[:80].decode(errors='replace').strip()!r}); refused")
+
 
 class Agent:
     def __init__(self, server: str, token: str, boards: list[dict], work: Path = Path("agent_work"),
@@ -181,16 +268,23 @@ class Agent:
     def token(self) -> str:
         return self.keeper.token
 
-    def _req(self, method: str, path: str, body: dict | None = None, raw: bool = False, rotate: bool = True):
+    def _req(self, method: str, path: str, body: dict | None = None, raw: bool = False, rotate: bool = True,
+             with_headers: bool = False, limit: int | None = None):
+        """One call to the server. The answer is read up to `limit` bytes (MAX_ANSWER_BYTES for JSON,
+        MAX_PACKAGE_BYTES for a package): a server that answers without end cannot exhaust the lab PC's memory."""
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.server + path, data=data, method=method,
                                      headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+        cap = limit or (MAX_PACKAGE_BYTES if raw else MAX_ANSWER_BYTES)
         with urllib.request.urlopen(req, timeout=120) as r:      # noqa: S310 - operator-configured server URL
-            out = r.read() if raw else json.loads(r.read() or b"{}")
+            blob = r.read(cap + 1)
+            if len(blob) > cap:
+                raise AgentError(f"the server's answer to {path} is larger than {cap} bytes")
+            out = blob if raw else json.loads(blob or b"{}")
             headers = r.headers
         if rotate:                          # expiry headers: rotate before the token expires (token file), or warn
             self.keeper.seen(headers, lambda: self._req("POST", "/api/agent/token/rotate", {}, rotate=False))
-        return out
+        return (out, headers) if with_headers else out
 
     def register(self):
         info = [{k: v for k, v in b.items() if k not in ("power",)} | {"emulated": self.drivers[b["id"]].emulated}
@@ -199,82 +293,123 @@ class Agent:
 
     def poll_once(self) -> bool:
         health = {bid: d.health() for bid, d in self.drivers.items()}
-        run = self._req("POST", "/api/agent/poll", {"health": health}).get("run")
+        ans = self._req("POST", "/api/agent/poll", {"health": health})
+        run = ans.get("run") if isinstance(ans, dict) else None
         if run:
             self.execute(run)
         return bool(run)
 
+    @staticmethod
+    def _backoff(delay: float) -> float:
+        """Sleep `delay` (+ up to 25 % jitter, so a lab of agents does not retry in step); the next delay doubles
+        up to 60 s."""
+        time.sleep(delay * (1 + random.random() / 4))
+        return min(delay * 2, 60)
+
     def loop(self):
-        """Never exits on network errors: backs off (2 s .. 60 s) and keeps polling."""
+        """Never exits and never spins: on any error (network, an HTTP error, a garbled answer) it backs off
+        (2 s .. 60 s, with jitter) and keeps polling."""
         delay = 2
         while True:
             try:
                 print("registered", self.register())
                 break
-            except OSError as e:
-                print(f"register failed ({e}); retrying in {delay} s")
-                time.sleep(delay)
-                delay = min(delay * 2, 60)
+            except Exception as e:                 # noqa: BLE001 - a lab agent must outlive a bad server answer
+                print(f"register failed ({type(e).__name__}: {e}); retrying in about {delay} s")
+                delay = self._backoff(delay)
         delay = 2
         while True:
             try:
                 if not self.poll_once():
                     time.sleep(2)
                 delay = 2
-            except OSError as e:
-                print(f"poll failed ({e}); retrying in {delay} s")
-                time.sleep(delay)
-                delay = min(delay * 2, 60)
+            except Exception as e:                 # noqa: BLE001
+                print(f"poll failed ({type(e).__name__}: {e}); retrying in about {delay} s")
+                delay = self._backoff(delay)
 
     def _post_result(self, rid: str, body: dict):
+        """Post a run's result; network errors and 5xx are retried (5 attempts), a 4xx answer is final (the run is
+        no longer ours: cancelled, reaped, or the result was refused)."""
         for attempt in range(5):
             try:
                 return self._req("POST", f"/api/agent/runs/{rid}/result", body)
-            except OSError as e:
+            except urllib.error.HTTPError as e:
+                if 400 <= e.code < 500:
+                    print(f"result for {rid} refused ({e.code}); not retried")
+                    return None
                 print(f"result post failed ({e}); attempt {attempt + 1}/5")
-                time.sleep(2 ** attempt)
+            except (OSError, ValueError) as e:
+                print(f"result post failed ({e}); attempt {attempt + 1}/5")
+            time.sleep(2 ** attempt)
         return None
 
-    def _heartbeat_while(self, done):
-        """Keep the boards online on the server during a long build/flash/run."""
-        while not done.wait(10):
+    def _heartbeat_while(self, done, rid: str | None = None, cancelled=None):
+        """Keep the boards online on the server during a long build/flash/run, and learn when the run is no longer
+        ours (cancelled by its owner, reaped, board reset): `cancelled` is set and the run stops at its next step."""
+        while not done.wait(HEARTBEAT_S):
             try:
-                self._req("POST", "/api/agent/poll", {"health": {}, "heartbeat_only": True})
-            except OSError:
+                ans = self._req("POST", "/api/agent/poll", {"health": {}, "heartbeat_only": True,
+                                                            **({"run_id": rid} if rid else {})})
+                if cancelled is not None and isinstance(ans, dict) and ans.get("cancelled"):
+                    cancelled.set()
+            except Exception:                      # noqa: BLE001 - best effort
                 pass
+
+    def _fetch_package(self, rid: str, work: Path) -> Path:
+        """Download, verify (SHA-256 from the server) and unpack the run's package into `work`; refuses archives
+        with unsafe entries (absolute, '..', links, too many or too large files) and package sources that reach
+        outside the package (see check_package_sources)."""
+        import hashlib
+        pkg, headers = self._req("GET", f"/api/agent/runs/{rid}/package", raw=True, with_headers=True)
+        want = (headers.get("X-SAI-Package-SHA256") or "").strip().lower()
+        if not want:
+            raise AgentError("the server sent the package without its SHA-256; refusing to flash it")
+        if hashlib.sha256(pkg).hexdigest() != want:
+            raise AgentError("package checksum mismatch (truncated or altered download); not flashed")
+        safe_extract(pkg, work)
+        check_package_sources(work / "sai_package")
+        return work / "sai_package"
 
     def execute(self, run: dict):
         import shutil
         import threading
-        rid, board = run["id"], run["board_id"]
-        drv = self.drivers.get(board)
+        rid, board = run.get("id"), run.get("board_id")
+        if not (isinstance(rid, str) and SAFE_ID.fullmatch(rid)):     # it names a directory and a URL path here
+            print(f"ignored a run with an unsafe id {str(rid)[:80]!r}")
+            return
+        drv = self.drivers.get(board) if isinstance(board, str) else None
         if drv is None:
-            self._post_result(rid, {"ok": False, "error": f"board {board} is not configured on this agent"})
+            self._post_result(rid, {"ok": False, "error": f"board {str(board)[:64]} is not configured on this agent"})
             return
         work = self.work / rid
-        done = threading.Event()
-        threading.Thread(target=self._heartbeat_while, args=(done,), daemon=True).start()
+        done, cancelled = threading.Event(), threading.Event()
+        threading.Thread(target=self._heartbeat_while, args=(done, rid, cancelled), daemon=True).start()
+
+        def step():                               # a cancelled run stops between steps (download, build, flash)
+            if cancelled.is_set():
+                raise RunCancelled(f"run {rid} was cancelled on the server")
         try:
-            pkg = self._req("GET", f"/api/agent/runs/{rid}/package", raw=True)
-            zf = zipfile.ZipFile(io.BytesIO(pkg))
-            if sum(i.file_size for i in zf.infolist()) > 512 * 1024 * 1024:
-                raise hil.HilError("package too large")
-            zf.extractall(work)                   # extractall strips absolute paths and '..' components
+            pkg_dir = self._fetch_package(rid, work)
+            step()
             req = run.get("request") or {}
             if req.get("frontend"):               # raw windows -> the package's own front end -> model
-                fv = json.loads((work / "sai_package" / "hil_fe_vectors.json").read_text())
+                fv = json.loads((pkg_dir / "hil_fe_vectors.json").read_text())
                 raw = np.array(fv["raw"], np.int16 if fv["int16"] else np.float32)
-                fw = hil.build_frontend(work / "sai_package", work / "sai_package" / "app", drv.cfg["port"], raw,
+                fw = hil.build_frontend(pkg_dir, pkg_dir / "app", drv.cfg["port"], raw,
                                         bool(fv["int16"]), bool(fv["stream"]), work / "fw")
             else:
-                vec = np.array(json.loads((work / "sai_package" / "hil_vectors.json").read_text()), np.int8)
-                fw = hil.build(work / "sai_package", drv.cfg["port"], vec, work / "fw")
+                vec = np.array(json.loads((pkg_dir / "hil_vectors.json").read_text()), np.int8)
+                fw = hil.build(pkg_dir, drv.cfg["port"], vec, work / "fw")
+            step()
+            drv.cancelled = cancelled
             try:
                 res = drv.run(fw["elf"])
             except hil.HilError:
+                step()
                 if not drv.power_cycle():
                     raise
                 res = drv.run(fw["elf"])
+            step()
             clock = hil.PORTS[drv.cfg["port"]]["clock_hz"]
             cfg_clock = res.get("config", {}).get("clock")
             if cfg_clock and cfg_clock.isdigit():
@@ -289,10 +424,13 @@ class Agent:
                 "config": res.get("config", {}),
                 "firmware": f"sai-hil-harness 1 ({drv.cfg['port']}, text {fw['text']} B)",
                 "log": [f"agent driver {type(drv).__name__}"]})
+        except RunCancelled as e:                # the server no longer wants it: nothing to post
+            print(str(e))
         except Exception as e:                   # report, never crash the agent
             self._post_result(rid, {"ok": False, "error": str(e)[-800:], "board": board, "emulated": drv.emulated})
         finally:
             done.set()
+            drv.cancelled = None
             shutil.rmtree(work, ignore_errors=True)
 
 
