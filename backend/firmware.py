@@ -34,9 +34,30 @@ def _c_str(text: str) -> str:
             out.extend(f"\\x{b:02x}\"\"" for b in ch.encode())
     return '"' + "".join(out) + '"'
 
+def _c_comment(text, limit: int = 120) -> str:
+    """Text for inside a C block comment: one line, printable ASCII, no comment delimiters (a template name or label
+    can never close the comment and inject code into the generated firmware)."""
+    t = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in str(text))
+    while "*/" in t or "/*" in t:
+        t = t.replace("*/", "* /").replace("/*", "/ *")
+    return t[:limit]
+
+
+def _finite(name: str, vals) -> None:
+    import math
+    for v in vals:
+        if not isinstance(v, (int, float, np.floating, np.integer)) or not math.isfinite(float(v)):
+            raise ValueError(f"cannot generate sai_app.h: {name} has a non-finite value ({v!r})")
+
+
 def _app_header(pre: dict, tpl: dict, deployable: bool = True) -> str:
     mean, std = pre["mean"], pre["std"]
     s, z = pre["input"]["scale"], pre["input"]["zero_point"]
+    _finite("the input normalisation", [*mean, *std, s, z, pre["output"]["scale"], pre["output"]["zero_point"]])
+    if len(mean) != len(std) or not mean:
+        raise ValueError("cannot generate sai_app.h: per-channel mean and std differ in length or are empty")
+    if s == 0 or any(sd == 0 for sd in std):
+        raise ValueError("cannot generate sai_app.h: a zero input scale or channel std (constant channel?)")
     a = [1.0 / (sd * s) for sd in std]
     b = [-m / (sd * s) + z for m, sd in zip(mean, std)]
     q16 = lambda v: int(round(v * 65536))  # noqa: E731
@@ -79,10 +100,12 @@ def _app_header(pre: dict, tpl: dict, deployable: bool = True) -> str:
                   "    return best;", "}"]
     elif pre["task"] == "regression":
         m, sd = pre["y_stats"]
-        lines += ["", f"/* {tpl['labels'][0]} = ((q - zp) * scale) * {sd:.6g} + {m:.6g} */",
+        _finite("the target statistics", [m, sd])
+        lines += ["", f"/* {_c_comment(tpl['labels'][0])} = ((q - zp) * scale) * {sd:.6g} + {m:.6g} */",
                   "static inline float sai_app_decode(int8_t q) {",
                   f"    return ((float)(q - SAI_APP_OUT_ZP) * SAI_APP_OUT_SCALE) * {_cf(sd)} + {_cf(m)};", "}"]
     else:
+        _finite("the anomaly threshold", [pre["threshold"]])
         lines += ["", f"#define SAI_APP_ANOMALY_THRESHOLD {_cf(pre['threshold'])}",
                   "/* score = mean((deq(out) - normalized input)^2); anomaly when score > threshold. */"]
     lines += ["", "#endif", ""]
@@ -92,7 +115,7 @@ def _example_main(pre: dict, tpl: dict) -> str:
     fe = pre.get("frontend")
     if fe:
         return _example_main_frontend(pre, tpl, fe)
-    return f"""/* Minimal integration of the generated model ({tpl['name']}). Link lib/libsai_model.a (or the sources
+    return f"""/* Minimal integration of the generated model ({_c_comment(tpl['name'])}). Link lib/libsai_model.a (or the sources
    in model/) and call sai_infer() once per window. No heap; the workspace is a static array. */
 #include <stddef.h>
 #include <stdint.h>
@@ -135,7 +158,7 @@ def _example_main_frontend(pre: dict, tpl: dict, fe: dict) -> str:
     mr_stream = features.is_stream_minirocket(fe)
     stream = (i16 and fe["type"] == "logband_stft") or mr_stream
     raw_t = "const int16_t" if i16 else "float" if (fe["type"] in features.KERNEL_TYPES and fe.get("norm")) else "const float"
-    head = f"""/* {tpl['name']}: {'int16 sensor samples' if i16 else 'raw signal'} -> SAI feature front end (same C as training) -> model.
+    head = f"""/* {_c_comment(tpl['name'])}: {'int16 sensor samples' if i16 else 'raw signal'} -> SAI feature front end (same C as training) -> model.
    No heap.{' Sensor value = count * SAI_FRONTEND_INPUT_SCALE; feed the ADC counts at that scale.' if i16 else ''}
    Entry points: sai_setup(); {'sai_push(sample) per sample' if stream else 'sai_infer(window)'}; or, to time the stages
    apart, {'sai_frontend_push(sample)' if stream else 'sai_frontend(window)'} then sai_model_run(). */
