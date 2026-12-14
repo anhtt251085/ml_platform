@@ -285,6 +285,24 @@ def totals(org_id: str, period: str) -> dict:
     return out
 
 
+def totals_many(org_ids, period: str) -> dict:
+    """org_id -> totals(org_id, period) for many organisations in one query (round 22: the platform-admin usage page
+    asked once per organisation, twice with the quota state)."""
+    ids = list(dict.fromkeys(org_ids))
+    out = {o: {m: {"value": 0.0, "events": 0, "by_dim": {}} for m in METERS} for o in ids}
+    with db.conn() as c:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            for r in c.execute("SELECT org_id, meter, dim, SUM(value), COUNT(*) FROM usage_events WHERE period=? AND"
+                               f" org_id IN ({','.join('?' * len(chunk))}) GROUP BY org_id, meter, dim",
+                               (period, *chunk)):
+                m = out[r[0]].setdefault(r[1], {"value": 0.0, "events": 0, "by_dim": {}})
+                m["value"] += r[3] or 0.0
+                m["events"] += r[4]
+                m["by_dim"][r[2] or ""] = m["by_dim"].get(r[2] or "", 0.0) + (r[3] or 0.0)
+    return out
+
+
 def used(org_id: str, period: str, meter: str, dim: str | None = None) -> float:
     q, args = "SELECT COALESCE(SUM(value), 0) FROM usage_events WHERE org_id=? AND period=? AND meter=?", \
         [org_id, period, meter]
@@ -315,12 +333,15 @@ def by_project(org_id: str, period: str) -> list[dict]:
                            " GROUP BY project_id, meter", (org_id, period)):
             p = out.setdefault(r[0], {"project_id": r[0], "name": None, "meters": {}})
             p["meters"][r[1]] = r[2] or 0.0
+        ids = [pid for pid in out if pid]
+        names: dict = {}
+        for i in range(0, len(ids), 500):      # one query per 500 projects, not one per project (round 22)
+            chunk = ids[i:i + 500]
+            names.update((r[0], r[1]) for r in c.execute(
+                f"SELECT id, name FROM projects WHERE id IN ({','.join('?' * len(chunk))})", chunk))
         for p in out.values():
-            if p["project_id"]:
-                n = c.execute("SELECT name FROM projects WHERE id=?", (p["project_id"],)).fetchone()
-                p["name"] = n[0] if n else None
-            else:
-                p["name"] = "Not tied to a project (storage, studies, checks)"
+            p["name"] = names.get(p["project_id"]) if p["project_id"] else \
+                "Not tied to a project (storage, studies, checks)"
     return sorted(out.values(), key=lambda p: -p["meters"].get("job_cpu_seconds", 0.0))
 
 
