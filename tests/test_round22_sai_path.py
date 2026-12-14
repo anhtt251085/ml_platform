@@ -135,11 +135,55 @@ def test_file_size_cap_stops_a_runaway_writer(fake, monkeypatch, tmp_path):
     assert "exited" in str(e.value)
 
 
-def test_memory_cap_applies_to_the_compiler(fake, monkeypatch):
-    monkeypatch.setattr(sai_engine, "MEMORY_MB", 400)
-    fake(f'exec {sys.executable} -c "b = bytearray(2 * 1024 ** 3); print(len(b))"')
-    with pytest.raises(sai_engine.SaiFailure, match="MemoryError"):
+_GROW = ("import time\nkeep = []\nfor _ in range(60):\n    keep.append(b'x' * (20 << 20))\n    time.sleep(0.05)\n"
+         "time.sleep(30)\n")
+_RESERVE = ("import mmap\nm = mmap.mmap(-1, 1 << 40, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | mmap.MAP_NORESERVE)\n"
+            "m[0:1] = b'x'\nprint('reserved')\n")
+
+
+def test_memory_cap_applies_to_the_compiler_and_its_children(fake, monkeypatch, tmp_path):
+    """The SAI tools' cap is the resident memory of the whole process group: a child (here a grandchild of the
+    worker, as an ASan harness is) that keeps allocating is stopped with a typed error."""
+    monkeypatch.setattr(sai_engine, "MEMORY_MB", 300)
+    (tmp_path / "grow.py").write_text(_GROW)
+    fake(f"{sys.executable} {tmp_path / 'grow.py'}\necho done")          # not exec: python is a child of sh
+    t0 = time.monotonic()
+    with pytest.raises(sai_engine.SaiFailure, match="more than 300 MB") as e:
         sai_engine.run(["compile", "x"], timeout=60)
+    assert e.value.detail["code"] == "sai.memory" and e.value.detail["rss_mb"] > 300
+    assert time.monotonic() - t0 < 20
+
+
+def test_sai_tools_may_reserve_address_space_like_addresssanitizer(fake, monkeypatch, tmp_path):
+    """The SAI tools build and run AddressSanitizer harnesses of the C they generate; ASan reserves ~16 TB of address
+    space at start-up, so an RLIMIT_AS on them made every sanitizer check fail (round 22 SAI suite)."""
+    monkeypatch.setattr(sai_engine, "MEMORY_MB", 300)
+    (tmp_path / "reserve.py").write_text(_RESERVE)
+    fake(f"exec {sys.executable} {tmp_path / 'reserve.py'}")
+    proc = sai_engine.run_bounded([str(config.SAI_BIN)], 60, watch_rss=True)
+    assert proc.returncode == 0 and "reserved" in proc.stdout, proc.stderr
+
+
+def test_plain_host_programs_keep_the_address_space_cap(monkeypatch, tmp_path):
+    monkeypatch.setattr(sai_engine, "MEMORY_MB", 300)
+    (tmp_path / "reserve.py").write_text(_RESERVE)
+    proc = sai_engine.run_bounded([sys.executable, str(tmp_path / "reserve.py")], 60)
+    assert proc.returncode != 0 and "reserved" not in proc.stdout
+
+
+def test_group_rss_counts_every_process_of_the_group():
+    p = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time\n"
+                          "c = subprocess.Popen([sys.executable, '-c', 'b = b\"x\" * (80 << 20); import time; "
+                          "time.sleep(30)'])\ntime.sleep(30)"], start_new_session=True)
+    try:
+        end, rss = time.time() + 15, 0
+        while time.time() < end and rss < 80 << 20:
+            rss = sai_engine.group_rss(p.pid)
+            time.sleep(0.1)
+        assert rss >= 80 << 20, rss
+    finally:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
 
 
 def test_huge_output_is_refused_not_loaded(fake, monkeypatch):

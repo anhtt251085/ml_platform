@@ -77,7 +77,8 @@ def run(cmd: list[str], cwd: Path, timeout: int = 1800) -> subprocess.CompletedP
     try:
         return sai_engine.run_bounded([LAUNCHER, *cmd], timeout, what=f"sai-multimodel {cmd[0] if cmd else ''}",
                                       cwd=Path(cwd).absolute(),
-                                      slot=bool(cmd) and cmd[0] in ("eval-bundle", "compile"))
+                                      slot=bool(cmd) and cmd[0] in ("eval-bundle", "compile"),
+                                      watch_rss=True)        # it runs AddressSanitizer harnesses
     finally:
         if cmd and cmd[0] in ("eval-bundle", "compile"):     # usage meter: a SAI build of the running job
             from . import metering

@@ -76,7 +76,8 @@ def compile(model: Path, target: str, out: Path, data: Path, test: Path | None, 
         cmd += ["--ram-limit", str(max(0, int(ram_limit)))]
     t0 = time.monotonic()
     try:                                       # bounded: own process group, caps, private cwd / TMPDIR, a slot
-        p = sai_engine.run_bounded(cmd, timeout, what=f"sai_front on {target}", slot=True)
+        p = sai_engine.run_bounded(cmd, timeout, what=f"sai_front on {target}", slot=True,
+                                    watch_rss=True)          # it runs an AddressSanitizer harness
     finally:                                   # usage meter: a SAI compile of the running job
         from . import metering
         metering.note_compile(time.monotonic() - t0)

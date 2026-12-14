@@ -91,7 +91,10 @@ the workers (priority above training), never in the API request; the run stays `
 
 - Every SAI compiler / front-end run and the host build + run of XModels libraries go through
   `sai_engine.run_bounded`: own process group (the whole group is killed on timeout, on job cancel within ~1 s, and
-  on exit), `SAI_COMPILE_MEMORY_MB` (8192; address-space cap, 0 = none), `SAI_COMPILE_FILE_MB` (1024; largest file
+  on exit), `SAI_COMPILE_MEMORY_MB` (8192, 0 = none; for the SAI tools themselves (`sai`, `sai_front`,
+  `sai-multimodel`) the resident memory of the whole process group, sampled every 0.5 s and killed above the cap,
+  because they run AddressSanitizer harnesses that cannot start under an address-space limit; for plain host
+  programs an address-space cap), `SAI_COMPILE_FILE_MB` (1024; largest file
   a run may write), no core dumps, a CPU-time backstop, output in files (stdout above 64 MB is refused), and a
   private working directory and `TMPDIR` under `$SAI_PLATFORM_DATA/tmp/proc-*` removed afterwards.
 - `SAI_MAX_PARALLEL` (default min(4, CPUs)) compile / explore / estimate / verify / certify processes run at once per

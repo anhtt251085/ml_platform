@@ -114,6 +114,7 @@ MAX_MODEL_BYTES = _env_int("SAI_MAX_MODEL_MB", 256) * 2 ** 20  # a model the com
 MAX_OUTPUT_BYTES = 64 * 2 ** 20                               # JSON report read back from a compiler process
 POLL = 0.2
 CANCEL_POLL = 1.0
+RSS_POLL = 0.5                 # watch_rss: how often the process group's resident memory is sampled
 GRACE = 3.0
 # commands that hold a compile slot (the cheap metadata ones never wait behind builds)
 SLOTTED = {"compile", "explore", "estimate", "verify", "certify"}
@@ -206,11 +207,11 @@ def compile_slot(cancelled=None, wait: float | None = None):
         time.sleep(POLL)
 
 
-def _limits(memory_mb: int, file_mb: int, cpu_s: int | None):
+def _limits(memory_mb: int, file_mb: int, cpu_s: int | None, address_space: bool = True):
     def apply():                                # runs in the child between fork and exec: setrlimit only
         import resource
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        if memory_mb and memory_mb > 0:
+        if address_space and memory_mb and memory_mb > 0:
             b = int(memory_mb) * 2 ** 20
             resource.setrlimit(resource.RLIMIT_AS, (b, b))
         if file_mb and file_mb > 0:
@@ -219,6 +220,33 @@ def _limits(memory_mb: int, file_mb: int, cpu_s: int | None):
         if cpu_s:                                # backstop for an orphan whose worker died: it cannot spin forever
             resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 30))
     return apply
+
+
+_PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def group_rss(pgid: int) -> int:
+    """Resident bytes of every process in a process group (Linux /proc; 0 where /proc is not there)."""
+    total = 0
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return 0
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                st = f.read()
+        except OSError:                          # exited meanwhile, or not ours to read
+            continue
+        fields = st[st.rfind(b")") + 2:].split()
+        try:                                     # after "pid (comm) ": state ppid pgrp ... rss is the 22nd
+            if int(fields[2]) == pgid:
+                total += int(fields[21]) * _PAGE
+        except (IndexError, ValueError):
+            continue
+    return total
 
 
 def _exited(p) -> bool:
@@ -262,9 +290,13 @@ _SECRET_ENV = re.compile(r"SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY|CRED
 def run_bounded(cmd: list[str], timeout: float, *, what: str = "sai", env: dict | None = None,
                 cwd: Path | None = None, slot: bool = False, memory_mb: int | None = None,
                 file_mb: int | None = None, stdin_path: Path | None = None,
-                max_stdout: int | None = None, cancelled=None) -> subprocess.CompletedProcess:
+                max_stdout: int | None = None, cancelled=None, watch_rss: bool = False) -> subprocess.CompletedProcess:
     """Run one command under the platform's limits (see above). Returns CompletedProcess(stdout, stderr text);
-    raises SaiUnavailable (cannot start), SaiFailure (timeout, output too large, slot wait), Cancelled."""
+    raises SaiUnavailable (cannot start), SaiFailure (timeout, output too large, out of memory, slot wait), Cancelled.
+
+    watch_rss: the memory cap is the resident memory of the whole process group, sampled while it runs, instead of an
+    address-space rlimit. The SAI tools need it: they build and run AddressSanitizer harnesses of the C they generate,
+    and ASan reserves ~16 TB of address space at start-up (it cannot run under any RLIMIT_AS)."""
     cancelled = cancelled or _job_cancelled
     max_stdout = MAX_OUTPUT_BYTES if max_stdout is None else max_stdout
     if cancelled():
@@ -285,7 +317,8 @@ def run_bounded(cmd: list[str], timeout: float, *, what: str = "sai", env: dict 
                 try:
                     p = subprocess.Popen(cmd, stdin=inp, stdout=out, stderr=err, env=env,
                                          cwd=str(cwd or priv), start_new_session=True,
-                                         preexec_fn=_limits(mem, fmb, int(timeout * max(4, os.cpu_count() or 1)) + 60))
+                                         preexec_fn=_limits(mem, fmb, int(timeout * max(4, os.cpu_count() or 1)) + 60,
+                                                            address_space=not watch_rss))
                 except OSError as e:
                     raise SaiUnavailable(f"{what} could not be started on this server "
                                          f"({type(e).__name__}: {e.strerror or e})", {"code": "sai.unavailable"}) \
@@ -298,6 +331,8 @@ def run_bounded(cmd: list[str], timeout: float, *, what: str = "sai", env: dict 
                     slot_f.flush()
             why = None
             next_cancel = time.monotonic() + CANCEL_POLL
+            rss_cap = int(mem) * 2 ** 20 if watch_rss and mem and mem > 0 else 0
+            next_rss, peak = time.monotonic() + RSS_POLL, 0
             try:
                 while not _exited(p):
                     now = time.monotonic()
@@ -309,11 +344,20 @@ def run_bounded(cmd: list[str], timeout: float, *, what: str = "sai", env: dict 
                             why = "cancel"
                             break
                         next_cancel = now + CANCEL_POLL
+                    if rss_cap and now >= next_rss:
+                        peak = group_rss(p.pid)
+                        if peak > rss_cap:
+                            why = "memory"
+                            break
+                        next_rss = now + RSS_POLL
                     time.sleep(POLL)
             finally:                              # also when this thread is interrupted: leave nothing running
                 _kill_group(p)
         if why == "cancel":
             raise Cancelled("cancelled")
+        if why == "memory":
+            raise SaiFailure(f"{what} used more than {mem} MB of memory (stopped)",
+                             {"code": "sai.memory", "memory_mb": mem, "rss_mb": peak >> 20})
         if why == "timeout":
             raise SaiFailure(f"{what} timed out after {timeout:g} s (stopped)", {"code": "sai.timeout",
                                                                               "timeout": timeout})
@@ -444,7 +488,7 @@ def run(args: list[str], timeout: int = 300) -> dict:
     t0 = time.monotonic()
     try:
         proc = run_bounded([config.SAI_BIN, *args, "--format", "json"], timeout, what=f"sai {args[0] if args else ''}",
-                           slot=bool(args) and args[0] in SLOTTED)
+                           slot=bool(args) and args[0] in SLOTTED, watch_rss=True)
     finally:
         if args and args[0] == "compile":  # usage meter: compiles of the running job (failed ones too)
             from . import metering
