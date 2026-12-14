@@ -367,6 +367,8 @@ def run_train(ctx: Ctx, p: dict):
         try:                                 # raw windows for board runs of front end + model (measured apart)
             n_fe = _frontend_hil_vectors(ctx, meta, pre, idx)
             ctx.log(f"front-end board vectors: {n_fe} raw test windows (front end + model run on the board)")
+        except InterruptedError:             # a cancel (sai_engine.Cancelled) during the C front end: stop the job
+            raise
         except Exception as e:               # noqa: BLE001 - boards still run the model alone
             ctx.log(f"warning: front-end board vectors skipped: {e}")
     report = {
@@ -417,8 +419,10 @@ def run_train(ctx: Ctx, p: dict):
     ctx.stage("device")
     try:
         report["device"] = _device_eval(ctx, meta, pre, idx, xq, oq, chosen, task, y, labels, y_stats, v, xt, exact)
+    except InterruptedError:                  # a cancel while QEMU / the harness build ran: the job is cancelled
+        raise
     except Exception as e:                    # noqa: BLE001 - the package is done; the check reports, never fails it
-        report["device"] = {"status": "error", "reason": str(e)[-500:]}
+        report["device"] = {"status": "error", "reason": sai_engine.scrub(str(e))[-500:]}
     dv = report["device"]
     if dv.get("status") == "ok":
         ctx.log(f"firmware on {dv['port']} ({dv['mode']}): {dv['n']} test windows, {dv['agreement'] * 100:.1f} % "
@@ -1007,7 +1011,8 @@ def run_multimodel(ctx: Ctx, p: dict):
     r = multimodel.run(["eval-bundle", "workload.yaml", "--target", target, "--output", str(out)], wl)
     if r.returncode or not (out / "eval-bundle.json").exists():
         msg = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
-        raise ValueError(f"sai-multimodel eval-bundle failed (exit {r.returncode}): " + (msg[-1] if msg else ""))
+        raise ValueError(sai_engine.scrub(f"sai-multimodel eval-bundle failed (exit {r.returncode}): "
+                                          + (msg[-1] if msg else "")))
     bundle = json.loads((out / "eval-bundle.json").read_text())
     summ = multimodel.summarize(bundle, models, target, budgets)
     for m in summ["models"]:
@@ -1054,6 +1059,8 @@ def run_archverify(ctx: Ctx, p: dict):
             raise InterruptedError("cancelled")
         try:
             res[a["id"]] = archlib.verify(a, targets, ctx.dir, log=ctx.log)
+        except InterruptedError:          # a cancel while SAI ran (sai_engine.Cancelled) stops the job
+            raise
         except Exception as e:            # one bad entry must not stop the others; it is reported
             failed.append({"id": a["id"], "error": str(e)})
             ctx.log(f"warning: {a['id']}: {e}")

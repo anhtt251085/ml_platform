@@ -21,6 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import sai_engine
+
 ROOT = Path(__file__).resolve().parents[1]
 H = ROOT / "harness"
 
@@ -61,6 +63,34 @@ class HilError(RuntimeError):
     pass
 
 
+# ---- bounded toolchain / emulator processes (round 22) ------------------------------------------------------------
+# Every gcc, `size`, host program and QEMU run goes through sai_engine.run_bounded: own process group killed on
+# timeout / job cancel / exit, memory + file-size caps, private cwd and TMPDIR, output in files. QEMU runs also hold
+# one of the machine-wide compile slots (SAI_MAX_PARALLEL) and their UART output is capped: firmware that prints
+# forever is stopped at QEMU_MAX_OUTPUT_MB instead of growing memory or disk.
+BUILD_TIMEOUT = 300
+SIZE_TIMEOUT = 60
+QEMU_MAX_OUTPUT_MB = int(os.environ.get("SAI_QEMU_MAX_OUTPUT_MB") or 16)
+
+
+def _err(msg: str) -> HilError:
+    """A HilError as a customer may see it (no server paths, no gcc source excerpts, bounded length)."""
+    return HilError(sai_engine.scrub(msg))
+
+
+def _run(cmd: list, timeout: float, what: str, **kw) -> subprocess.CompletedProcess:
+    """run_bounded for the HIL toolchain: a timeout, a start failure or too much output is a HilError; a job cancel
+    stays sai_engine.Cancelled (an InterruptedError)."""
+    try:
+        return sai_engine.run_bounded([str(c) for c in cmd], timeout, what=what, **kw)
+    except sai_engine.SaiFailure as e:
+        raise _err(str(e)) from None
+
+
+def _abs(p) -> Path:
+    return Path(p).absolute()
+
+
 def cc_for(port: str) -> str:
     return "arm-none-eabi-gcc" if PORTS[port]["isa"] == "arm" else _rv_cc()
 
@@ -85,6 +115,7 @@ def write_vectors(path: Path, x: np.ndarray):
 def build(sai_build: Path, port: str, vectors: np.ndarray, out: Path, timing: bool = True) -> dict:
     """Compile the harness + port + startup and link the build's lib/libsai_model.a. Returns elf path and sizes."""
     p = PORTS[port]
+    sai_build, out = _abs(sai_build), _abs(out)
     out.mkdir(parents=True, exist_ok=True)
     write_vectors(out / "hil_vectors.h", vectors)
     elf = out / f"sai_hil_{port}.elf"
@@ -94,9 +125,9 @@ def build(sai_build: Path, port: str, vectors: np.ndarray, out: Path, timing: bo
            str(sai_build / "model"), "-I", str(H), *map(str, srcs),
            str(sai_build / "lib" / "libsai_model.a"), "-nostartfiles", "--specs=nano.specs", "--specs=nosys.specs",
            "-Wl,--gc-sections", "-T", str(H / "ld" / f"{port.replace('-', '_')}.ld"), "-lm", "-lgcc", "-o", str(elf)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    proc = _run(cmd, BUILD_TIMEOUT, f"harness build for {port}")
     if proc.returncode:
-        raise HilError(f"harness build for {port} failed: {proc.stderr[-1500:]}")
+        raise _err(f"harness build for {port} failed: {proc.stderr[-1500:]}")
     size_tool = cc[:-3] + "size" if cc.endswith("gcc") else "size"
     sz = _size(size_tool, elf)
     text = data = bss = None
@@ -126,6 +157,7 @@ def build_frontend(sai_build: Path, app_dir: Path, port: str, raw: np.ndarray, i
     """The front-end harness: harness/sai_fe_hil.c + the package's own example firmware (app_dir: main_example.c,
     sai_app.h, frontend/ with sai_frontend_config.h and the sai_features sources) + the build's libsai_model.a."""
     p = PORTS[port]
+    sai_build, app_dir, out = _abs(sai_build), _abs(app_dir), _abs(out)
     out.mkdir(parents=True, exist_ok=True)
     write_fe_vectors(out / "hil_fe_vectors.h", raw, int16, stream)
     elf = out / f"sai_fe_hil_{port}.elf"
@@ -140,10 +172,10 @@ def build_frontend(sai_build: Path, app_dir: Path, port: str, raw: np.ndarray, i
         flags = [f for f in p["flags"] if not f.startswith(("-march", "-mabi"))] + p["app_flags"]
         for src in app_srcs:
             o = out / (src.stem + ".o")
-            r = subprocess.run([cc, *flags, "-ffp-contract=off", *inc, "-c", str(src), "-o", str(o)],
-                               capture_output=True, text=True, timeout=300)
+            r = _run([cc, *flags, "-ffp-contract=off", *inc, "-c", str(src), "-o", str(o)], BUILD_TIMEOUT,
+                     f"front-end build for {port}")
             if r.returncode:
-                raise HilError(f"front-end build for {port} failed: {r.stderr[-1500:]}")
+                raise _err(f"front-end build for {port} failed: {r.stderr[-1500:]}")
             objs.append(str(o))
         app_srcs = []
     srcs = [H / "sai_fe_hil.c", *app_srcs, H / "ports" / f"{pf}.c", H / p["startup"]]
@@ -151,9 +183,9 @@ def build_frontend(sai_build: Path, app_dir: Path, port: str, raw: np.ndarray, i
            *map(str, srcs), *objs,
            str(sai_build / "lib" / "libsai_model.a"), "-nostartfiles", "--specs=nano.specs", "--specs=nosys.specs",
            "-Wl,--gc-sections", "-T", str(H / "ld" / f"{pf}.ld"), "-lm", "-lgcc", "-o", str(elf)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    proc = _run(cmd, BUILD_TIMEOUT, f"front-end harness build for {port}")
     if proc.returncode:
-        raise HilError(f"front-end harness build for {port} failed: {proc.stderr[-1500:]}")
+        raise _err(f"front-end harness build for {port} failed: {proc.stderr[-1500:]}")
     size_tool = cc[:-3] + "size" if cc.endswith("gcc") else "size"
     sz = _size(size_tool, elf)
     text = data = bss = None
@@ -166,8 +198,8 @@ def build_frontend(sai_build: Path, app_dir: Path, port: str, raw: np.ndarray, i
 def _size(size_tool: str, elf) -> subprocess.CompletedProcess:
     """`size` of the firmware, bounded (a hung tool never stalls the agent or the build job)."""
     try:
-        return subprocess.run([size_tool, str(elf)], capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+        return sai_engine.run_bounded([size_tool, str(_abs(elf))], SIZE_TIMEOUT, what="size", max_stdout=1 << 20)
+    except sai_engine.SaiFailure:          # not installed, hung (killed), absurd output: sizes unknown
         return subprocess.CompletedProcess([size_tool], 1, "", "")
 
 
@@ -223,22 +255,29 @@ def parse(stdout: str) -> dict:
 
 
 def run_emulated(elf: str, port: str, timeout: int = 120) -> dict:
+    """The firmware under QEMU, bounded: a compile slot, the timeout, job cancel (Cancelled), the whole QEMU process
+    group killed afterwards, UART output capped at QEMU_MAX_OUTPUT_MB. Errors are HilError, scrubbed."""
     p = PORTS[port]
     if not p["emulator"]:
         raise HilError(f"{port} is a physical board; a lab agent flashes it")
-    stderr = ""
+    cap = max(1, QEMU_MAX_OUTPUT_MB)
     try:
-        proc = subprocess.run([*p["emulator"], elf], capture_output=True, text=True, timeout=timeout,
-                              stdin=subprocess.DEVNULL)
-        stdout, stderr = proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired as e:
-        stdout = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        stderr = f"timeout after {timeout} s"
+        proc = sai_engine.run_bounded([*p["emulator"], str(_abs(elf))], timeout, what=f"QEMU ({port})", slot=True,
+                                      file_mb=cap, max_stdout=cap * 2 ** 20 - 1)
+    except sai_engine.SaiFailure as e:
+        code = (e.detail or {}).get("code")
+        if code == "sai.timeout":
+            raise HilError(f"{port}: harness did not finish (timeout after {timeout:g} s; QEMU stopped)") from None
+        if code == "sai.output_too_large":
+            raise HilError(f"{port}: the firmware printed more than {cap} MB without finishing (QEMU stopped)") \
+                from None
+        raise _err(f"{port}: {e}") from None
+    stdout, stderr = proc.stdout, proc.stderr
     res = parse(stdout)
     res["uart"] = stdout[-6000:]
     if res["status"] != "ok":
-        raise HilError(f"{port}: harness did not finish ({res['status']}); output tail: {stdout[-300:]!r}; "
-                       f"qemu: {stderr.strip()[-300:]!r}")
+        raise _err(f"{port}: harness did not finish ({res['status']}); output tail: {stdout[-300:]!r}; "
+                   f"qemu: {stderr.strip()[-300:]!r}")
     return res
 
 
@@ -282,14 +321,15 @@ def forecaster_expected(c_dir: Path, work: Path) -> list:
     cc = _sh.which("cc") or _sh.which("gcc")
     if not cc:
         raise HilError("no host C compiler to compute the expected forecast")
+    c_dir, work = _abs(c_dir), _abs(work)
     work.mkdir(parents=True, exist_ok=True)
     (work / "host_fc.c").write_text(FC_HOST)
     exe = work / "host_fc"
-    p = subprocess.run([cc, "-O2", "-std=c11", "-ffp-contract=off", "-I", str(c_dir), str(work / "host_fc.c"),
-                        str(c_dir / "sai_forecast.c"), "-o", str(exe)], capture_output=True, text=True, timeout=300)
+    p = _run([cc, "-O2", "-std=c11", "-ffp-contract=off", "-I", str(c_dir), str(work / "host_fc.c"),
+              str(c_dir / "sai_forecast.c"), "-o", str(exe)], BUILD_TIMEOUT, "host forecaster build")
     if p.returncode:
-        raise HilError("host forecaster build failed: " + p.stderr[-800:])
-    r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+        raise _err("host forecaster build failed: " + p.stderr[-800:])
+    r = _run([str(exe)], 120, "host forecaster run", max_stdout=4 << 20)
     if r.returncode:
         raise HilError("host forecaster run failed")
     return [[int(v) for v in r.stdout.split()]]
@@ -299,6 +339,7 @@ def build_forecaster(c_dir: Path, port: str, out: Path) -> dict:
     """The forecaster harness (harness/sai_fc_hil.c) + the exported C (c_dir: sai_forecast.c/.h,
     sai_forecast_model.h, test_vectors.h) for one board port."""
     p = PORTS[port]
+    c_dir, out = _abs(c_dir), _abs(out)
     out.mkdir(parents=True, exist_ok=True)
     elf = out / f"sai_fc_hil_{port}.elf"
     cc = cc_for(port)
@@ -309,9 +350,9 @@ def build_forecaster(c_dir: Path, port: str, out: Path) -> dict:
     cmd = [cc, *flags, "-ffp-contract=off", "-I", str(c_dir), "-I", str(H), *map(str, srcs), "-nostartfiles",
            "--specs=nano.specs", "--specs=nosys.specs", "-Wl,--gc-sections", "-T", str(H / "ld" / f"{pf}.ld"),
            "-lm", "-lgcc", "-o", str(elf)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    proc = _run(cmd, BUILD_TIMEOUT, f"forecaster harness build for {port}")
     if proc.returncode:
-        raise HilError(f"forecaster harness build for {port} failed: {proc.stderr[-1500:]}")
+        raise _err(f"forecaster harness build for {port} failed: {proc.stderr[-1500:]}")
     size_tool = cc[:-3] + "size" if cc.endswith("gcc") else "size"
     sz = _size(size_tool, elf)
     text = data = bss = None

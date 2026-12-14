@@ -107,6 +107,16 @@ the workers (priority above training), never in the API request; the run stays `
   the server log (`backend.sai_engine`, WARNING).
 - SAI not installed: `SaiUnavailable` ("the SAI compiler is not installed on this server ..."); `/api/system` still
   answers (`sai: unknown`).
+- The same bounds apply to the HIL toolchain and QEMU (`backend/hil.py`: harness gcc builds, `size`, the host
+  forecaster build and run), the bit-exact host runner (`exact_eval`), the C front-end / preprocessing library
+  builds and `code_bytes` (`features`, `preprocess`) and the multi-model plugin (`multimodel.run`, in its workload
+  directory). QEMU runs and multi-model `eval-bundle` / `compile` hold a compile slot, so they count against
+  `SAI_MAX_PARALLEL`; QEMU's UART output is capped at `SAI_QEMU_MAX_OUTPUT_MB` (16): firmware that prints forever
+  is stopped there ("printed more than N MB"), not at the timeout. HIL errors shown to customers are scrubbed.
+- Uploaded models (`/api/explorer/analyze`) get the model check at upload (400 "the uploaded model is not a valid
+  ONNX file", nothing kept); the operator-gap log checks a model the same way before `onnx.load`.
+- A job cancel during any of these runs is a `sai_engine.Cancelled` (an `InterruptedError`): the package job's
+  device check and front-end vectors and the archverify loop re-raise it instead of reporting it as an error.
 
 ## Keys with several machines
 
