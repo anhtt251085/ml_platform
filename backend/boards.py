@@ -25,14 +25,43 @@ from . import config, db, sai_engine
 STALE_S = 30
 
 
+MAX_BOARDS_PER_AGENT = 64
+MAX_INFO_BYTES = 4096          # a board's registration description / one health report, as JSON
+
+
+class AgentInputError(ValueError):
+    """An agent sent a structurally invalid body (answered 400 with this message)."""
+
+
+def _small_json(v, limit: int = MAX_INFO_BYTES, what: str = "value") -> dict:
+    """A JSON object an agent reports, kept only when it is a dict of at most `limit` bytes (never truncated
+    mid-text: truncated JSON would break every later read of the row)."""
+    if not isinstance(v, dict):
+        raise AgentInputError(f"{what} must be a JSON object")
+    try:
+        txt = json.dumps(v, default=str)
+    except (TypeError, ValueError):
+        raise AgentInputError(f"{what} is not serialisable") from None
+    if len(txt) > limit:
+        raise AgentInputError(f"{what} is larger than {limit} bytes")
+    return v
+
+
 def register(agent_id: str, boards: list[dict], simulated: bool = False) -> list[dict]:
+    if not isinstance(boards, list):
+        raise AgentInputError("boards must be a list of board objects")
+    if len(boards) > MAX_BOARDS_PER_AGENT:
+        raise AgentInputError(f"at most {MAX_BOARDS_PER_AGENT} boards per agent")
     out = []
     with db.conn() as c:
         for b in boards:
+            if not isinstance(b, dict):
+                raise AgentInputError("each board must be a JSON object")
             if b.get("target") not in sai_engine.TARGETS:
                 continue
             bid = str(b.get("id") or f"{agent_id}:{b.get('serial', uuid.uuid4().hex[:6])}")[:64]
-            info = db.j({k: v for k, v in b.items() if k not in ("id", "name", "target")})
+            info = db.j(_small_json({k: v for k, v in b.items() if k not in ("id", "name", "target")},
+                                    what=f"board {bid}"))
             own = c.execute("SELECT agent_id FROM boards WHERE id=?", (bid,)).fetchone()
             if own and own[0] != agent_id:
                 out.append({"id": bid, "error": "board id belongs to another agent"})
@@ -56,10 +85,60 @@ def board_agent(board_id: str | None) -> str | None:
 
 def heartbeat(agent_id: str, health: dict | None = None):
     """health: {board_id: {"probe": "ok"|..., "temp_c": .., "note": ..}} reported by the agent each poll."""
+    health = health or {}
+    if not isinstance(health, dict) or len(health) > MAX_BOARDS_PER_AGENT:
+        raise AgentInputError(f"health must be an object of at most {MAX_BOARDS_PER_AGENT} boards")
+    health = {str(bid)[:64]: _small_json(h if h is not None else {}, 1024, f"health of {str(bid)[:64]}")
+              for bid, h in health.items()}
     with db.conn() as c:
         c.execute("UPDATE boards SET last_seen=? WHERE agent_id=?", (db.now(), agent_id))
-        for bid, h in (health or {}).items():
+        for bid, h in health.items():
             c.execute("UPDATE boards SET health=? WHERE id=? AND agent_id=?", (db.j(h), bid, agent_id))
+
+
+# A run whose agent restarted (or lost the claim's answer) is handed out again this many times in all, then fails.
+MAX_LEASES = 2
+
+
+def _requeue_or_fail(c, run: dict, why: str) -> str:
+    """A running run its agent no longer holds: queued again for any (or its pinned) board while leases remain,
+    else failed with `why`. Conditional on the run still running on that board. Returns the new status or ''."""
+    req = db.uj(run["request"], {}) if isinstance(run.get("request"), str) else dict(run.get("request") or {})
+    lease = req.get("_lease") or {}
+    now = db.now()
+    if int(lease.get("n", 1)) < MAX_LEASES:
+        req["_lease"] = {**lease, "lost": int(lease.get("lost", 0)) + 1}
+        n = c.execute("UPDATE hil_runs SET status='queued', board_id=?, request=?, updated=?, started=NULL"
+                      " WHERE id=? AND status='running' AND board_id=?",
+                      (None if lease.get("any_board") else run["board_id"], db.j(req), now, run["id"],
+                       run["board_id"])).rowcount
+        status = "queued"
+    else:
+        n = c.execute("UPDATE hil_runs SET status='failed', result=?, updated=? WHERE id=? AND status='running'"
+                      " AND board_id=?", (db.j({"ok": False, "error": why[:1000]}), now, run["id"],
+                                          run["board_id"])).rowcount
+        status = "failed"
+    if n:
+        c.execute("UPDATE boards SET status='idle' WHERE id=? AND status='busy'", (run["board_id"],))
+    return status if n else ""
+
+
+def release_orphans(agent_id: str, board_ids) -> list[str]:
+    """An agent polls for work only when it is idle (it runs one run at a time): a run still 'running' on one of the
+    boards it reports in that poll is one it no longer holds (the agent restarted mid-run, or the answer of the
+    claim was lost). Such a run is re-leased (queued again) once, then failed; its board is freed at once instead of
+    after the 30 min lease. Returns the run ids released."""
+    ids = [str(b)[:64] for b in board_ids][:MAX_BOARDS_PER_AGENT]
+    if not ids:
+        return []
+    out = []
+    with db.conn() as c:
+        q = ("SELECT r.id, r.board_id, r.request FROM hil_runs r JOIN boards b ON b.id = r.board_id WHERE"
+             " r.status='running' AND b.agent_id=? AND r.board_id IN (" + ",".join("?" * len(ids)) + ")")
+        for r in [db.row(x) for x in c.execute(q, (agent_id, *ids))]:
+            if _requeue_or_fail(c, r, "the agent lost the run twice (it restarted mid-run?)"):
+                out.append(r["id"])
+    return out
 
 
 OPEN = ("preparing", "queued", "running")
@@ -107,9 +186,13 @@ def reap_runs():
         stale = [db.row(r) for r in c.execute("SELECT id, board_id FROM hil_runs WHERE status='running' AND updated<?",
                                               (cutoff,))]
         for r in stale:
-            c.execute("UPDATE hil_runs SET status='failed', result=?, updated=? WHERE id=?",
-                      (db.j({"ok": False, "error": f"no result within {RUN_LEASE_S // 60} min (agent lost?)"}), db.now(), r["id"]))
-            c.execute("UPDATE boards SET status='idle' WHERE id=? AND status='busy'", (r["board_id"],))
+            n = c.execute("UPDATE hil_runs SET status='failed', result=?, updated=? WHERE id=? AND status='running'",
+                          (db.j({"ok": False, "error": f"no result within {RUN_LEASE_S // 60} min (agent lost or board"
+                                 " hung)"}), db.now(), r["id"])).rowcount
+            if n:   # a board that hangs counts toward quarantine like a failed run
+                c.execute("UPDATE boards SET fail_count=COALESCE(fail_count,0)+1, status=CASE WHEN"
+                          " COALESCE(fail_count,0)+1>=? THEN 'quarantined' ELSE 'idle' END WHERE id=? AND status='busy'",
+                          (QUARANTINE_AFTER, r["board_id"]))
     _reap_preparing()
 
 
@@ -223,7 +306,7 @@ def board_kind(b: dict | None) -> str | None:
 
 # request fields only the server needs: the expected outputs (an agent must not see the answer it is checked
 # against) and server paths
-SERVER_ONLY = ("expected_outputs", "build_dir", "model_path", "forecaster_dir", "vectors_dir", "prep_job")
+SERVER_ONLY = ("expected_outputs", "build_dir", "model_path", "forecaster_dir", "vectors_dir", "prep_job", "_lease")
 
 
 def run_files_dir(run: dict) -> Path:
@@ -275,34 +358,44 @@ def claim(agent_id: str) -> dict | None:
     Boards are platform-wide (no org owner), so any org's run may go to the platform's own lab; a partner-hosted
     agent (agents.partner set) only gets runs that explicitly target one of its boards (board_id set), never an
     "any board" run of a customer. The UPDATE is conditional on the run still being queued: two agents polling at
-    once cannot both take it (the loser tries its next candidate)."""
+    once cannot both take it (the loser tries its next candidate).
+
+    Fair share across tenants: among the queued runs a board can take, the organisation with the fewest runs on
+    boards right now goes first, then the oldest run; one tenant's backlog cannot starve the others."""
     reap_runs()
     with db.conn() as c:
         partner = _agent_partner(c, agent_id)
         boards = [db.row(b) for b in c.execute("SELECT * FROM boards WHERE agent_id=? AND status='idle'", (agent_id,))]
+        fair = (" ORDER BY (SELECT COUNT(*) FROM hil_runs o WHERE o.status='running' AND o.org_id = hil_runs.org_id),"
+                " created LIMIT 200")
         for b in boards:
             kind = board_kind(b)
-            q = ("SELECT * FROM hil_runs WHERE status='queued' AND target=? AND board_id=? ORDER BY created LIMIT 20"
+            q = ("SELECT * FROM hil_runs WHERE status='queued' AND target=? AND board_id=?" + fair
                  if partner else
                  "SELECT * FROM hil_runs WHERE status='queued' AND target=? AND (board_id IS NULL OR"
-                 " board_id=?) ORDER BY created LIMIT 20")
+                 " board_id=?)" + fair)
             for cand in c.execute(q, (b["target"], b["id"])).fetchall():
-                allowed = db.uj(cand["request"], {}).get("allowed_kinds")
+                creq = db.uj(cand["request"], {})
+                allowed = creq.get("allowed_kinds")
                 if allowed and kind not in allowed:
                     continue
                 now = db.now()
-                cur = c.execute("UPDATE hil_runs SET status='running', board_id=?, updated=?, started=? WHERE id=?"
-                                " AND status='queued'", (b["id"], now, now, cand["id"]))
+                lease = creq.get("_lease") or {}
+                creq["_lease"] = {"n": int(lease.get("n", 0)) + 1, "lost": int(lease.get("lost", 0)),
+                                  "any_board": bool(lease["any_board"]) if "any_board" in lease
+                                  else cand["board_id"] is None}
+                cur = c.execute("UPDATE hil_runs SET status='running', board_id=?, updated=?, started=?, request=?"
+                                " WHERE id=? AND status='queued'", (b["id"], now, now, db.j(creq), cand["id"]))
                 if cur.rowcount != 1:            # taken by another agent meanwhile
                     continue
                 bc = c.execute("UPDATE boards SET status='busy' WHERE id=? AND status='idle'", (b["id"],))
                 if bc.rowcount != 1:             # the board left 'idle' meanwhile (reset, quarantine): give it back
-                    c.execute("UPDATE hil_runs SET status='queued', board_id=?, updated=? WHERE id=?",
-                              (cand["board_id"], now, cand["id"]))
+                    c.execute("UPDATE hil_runs SET status='queued', board_id=?, updated=?, request=? WHERE id=?",
+                              (cand["board_id"], now, cand["request"], cand["id"]))
                     break
                 run = db.row(cand)
                 run["board_id"], run["status"], run["updated"], run["started"] = b["id"], "running", now, now
-                run["request"] = db.uj(run["request"], {})
+                run["request"] = creq
                 return run
     return None
 
@@ -316,23 +409,69 @@ RESULT_KEYS = {"ok": bool, "simulated": bool, "emulated": bool, "outputs": list,
                "n_vectors": int, "firmware": str, "log": list, "error": str, "config": dict}
 
 
+MAX_OUTPUT_VECTORS = 4096
+MAX_OUTPUT_VALUES = 1 << 20          # all outputs of one result (int8 values)
+MAX_COUNT = 1 << 53                  # cycles and the like: never negative, never beyond an exact float
+
+
+def _clean_outputs(v) -> list | None:
+    """[[int8, ...], ...] or None: anything else (nested deeper, not integers, out of int8 range, too many) is
+    dropped, so the bit-exact check fails instead of the server."""
+    if not isinstance(v, list) or len(v) > MAX_OUTPUT_VECTORS:
+        return None
+    out, total = [], 0
+    for row in v:
+        if not isinstance(row, list):
+            return None
+        total += len(row)
+        if total > MAX_OUTPUT_VALUES:
+            return None
+        if not all(type(x) is int and -128 <= x <= 127 for x in row):
+            return None
+        out.append(row)
+    return out
+
+
 def _clean(result: dict) -> dict:
-    """Keep known fields with the right types (agents are not trusted with free-form JSON)."""
+    """Keep known fields with the right types (agents are not trusted with free-form JSON): bounded sizes, finite
+    non-negative counts (no inf/NaN, no integer too large for the database), int8 outputs, scrubbed text."""
+    import math
+    from .jobqueue import _scrub
     out = {}
+    if not isinstance(result, dict):
+        return out
     for k, typ in RESULT_KEYS.items():
         v = result.get(k)
         if v is None:
             continue
         try:
-            if typ is list:
-                out[k] = list(v)[:4096] if k == "outputs" else [str(x)[:300] for x in list(v)[:50]]
+            if k == "outputs":
+                o = _clean_outputs(v)
+                if o is not None:
+                    out[k] = o
+            elif typ is list:
+                if isinstance(v, list):
+                    out[k] = [_scrub(str(x))[:300] for x in v[:50]]
             elif typ is dict:
-                out[k] = {str(a)[:40]: str(b)[:80] for a, b in dict(v).items()}
+                if isinstance(v, dict):
+                    out[k] = {str(a)[:40]: str(b)[:80] for a, b in list(v.items())[:50]}
             elif typ is str:
-                out[k] = str(v)[:2000]
-            else:
-                out[k] = typ(v)
-        except (TypeError, ValueError):
+                out[k] = _scrub(str(v))[:2000]
+            elif typ is bool:
+                if isinstance(v, bool):
+                    out[k] = v
+            elif typ is int:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                    continue
+                if 0 <= v <= MAX_COUNT:
+                    out[k] = int(v)
+            elif typ is float:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    continue
+                f = float(v)
+                if math.isfinite(f) and abs(f) <= 1e15:
+                    out[k] = f
+        except (TypeError, ValueError, OverflowError):
             continue
     return out
 
@@ -345,6 +484,8 @@ def complete(rid: str, result: dict, agent_id: str | None = None):
         raise KeyError(rid)
     if agent_id is not None and (run["status"] != "running" or board_agent(run["board_id"]) != agent_id):
         raise PermissionError("this run is not running on one of your boards")
+    if run["status"] not in ("queued", "running"):    # in-process labs: a late result after a cancel, reap or reset
+        return run
     result = _clean(result)
     # what kind of board ran this comes from the lab's registration (boards row), never from the agent's result
     with db.conn() as c:
@@ -363,7 +504,16 @@ def complete(rid: str, result: dict, agent_id: str | None = None):
     status = "succeeded" if result.get("ok", True) and result.get("outputs_match", expected is None) else "failed"
     ended = db.now()
     with db.conn() as c:
-        c.execute("UPDATE hil_runs SET status=?, result=?, updated=? WHERE id=?", (status, db.j(result), ended, rid))
+        # conditional on the run still being where we read it: a replayed or concurrent duplicate result, or one
+        # that arrives after a cancel / reap / re-lease, changes nothing (no double quarantine count, calibration
+        # point or billed minutes)
+        n = c.execute("UPDATE hil_runs SET status=?, result=?, updated=? WHERE id=? AND status=? AND"
+                      " COALESCE(board_id, '')=?", (status, db.j(result), ended, rid, run["status"],
+                                                   run["board_id"] or "")).rowcount
+        if n != 1:
+            if agent_id is not None:
+                raise PermissionError("this run is not running on one of your boards")
+            return get_run(rid)
         if status == "succeeded":
             c.execute("UPDATE boards SET status='idle', fail_count=0 WHERE id=?", (run["board_id"],))
         else:   # a board that fails QUARANTINE_AFTER runs in a row leaves service until the lab resets it
@@ -393,6 +543,44 @@ def complete(rid: str, result: dict, agent_id: str | None = None):
         from . import metering
         metering.board_run_ended(run, kind, ended)
     return get_run(rid)
+
+
+def cancel_run(rid: str, reason: str = "cancelled by the user") -> dict:
+    """Cancel a board run at any point: a 'preparing' run cancels its build job; a 'running' one frees its board at
+    once (the agent runs one run at a time and claims nothing before it is done) and its agent is told on its next
+    heartbeat (`cancelled` in the poll answer), stops at its next step and its late result is refused.
+    Board time up to the cancel is billed. A finished run is left as it is."""
+    run = get_run(rid)
+    if not run:
+        raise KeyError(rid)
+    if run["status"] not in OPEN:
+        return run
+    now = db.now()
+    with db.conn() as c:
+        n = c.execute("UPDATE hil_runs SET status='cancelled', result=?, updated=? WHERE id=? AND status=?",
+                      (db.j({"ok": False, "error": reason[:300]}), now, rid, run["status"])).rowcount
+        if not n:                       # it moved on meanwhile (result, reap): show where it is now
+            return get_run(rid)
+        if run["status"] == "running":
+            c.execute("UPDATE boards SET status='idle' WHERE id=? AND status='busy'", (run["board_id"],))
+        jid = (run.get("request") or {}).get("prep_job")
+        if run["status"] == "preparing" and jid:
+            c.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (jid,))
+            c.execute("UPDATE jobs SET status='cancelled', error='board run cancelled' WHERE id=? AND status='queued'",
+                      (jid,))
+    if run["status"] == "running":
+        from . import metering
+        with db.conn() as c:
+            kind = board_kind(db.row(c.execute("SELECT * FROM boards WHERE id=?", (run["board_id"],)).fetchone()))
+        metering.board_run_ended(run, kind, now)
+    return get_run(rid)
+
+
+def still_held(rid: str, agent_id: str) -> bool:
+    """Whether the agent still holds this run (running on one of its boards): the heartbeat answer of an agent
+    busy with it; False tells the agent to stop (cancelled, reaped, reset)."""
+    run = get_run(str(rid)[:64])
+    return bool(run and run["status"] == "running" and board_agent(run["board_id"]) == agent_id)
 
 
 def measurements() -> dict:

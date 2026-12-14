@@ -78,9 +78,32 @@ def vpc_token_rotate(w: dict = Depends(_vpc_worker)):
     return {**r, "token": token}
 
 
+def _scalar(v, n: int = 200):
+    """A value a worker reports, as something small that always serialises: numbers and booleans as they are,
+    anything else as text of at most n characters (vpc.py stores a JSON prefix: it must never be cut mid-text)."""
+    import math
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, int):
+        return v if abs(v) < 1 << 53 else None
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    return str(v)[:n]
+
+
+def _worker_info(info) -> dict:
+    """The worker's self-description (host, versions, connection names): at most 20 keys of small values."""
+    if not isinstance(info, dict):
+        return {}
+    out = {}
+    for k, v in list(info.items())[:20]:
+        out[str(k)[:40]] = [_scalar(x, 60) for x in v[:20]] if isinstance(v, list) else _scalar(v, 120)
+    return out
+
+
 @app.post("/api/vpc/claim")
 def vpc_claim(body: dict | None = None, w: dict = Depends(_vpc_worker)):
-    vpc.heartbeat(w["id"], (body or {}).get("info") or {})
+    vpc.heartbeat(w["id"], _worker_info((body or {}).get("info")))
     t = vpc.claim(w)
     if not t:
         return Response(status_code=204)
@@ -114,11 +137,14 @@ def vpc_complete(tid: str, body: dict, w: dict = Depends(_vpc_worker)):
                    (None if res is not None else "the worker returned no usable report"))
         return {"ok": True}
     if res and "items" in res:
-        res = {"items": [{"key": str(i.get("key"))[:500], "size": i.get("size"), "modified": i.get("modified")}
-                         for i in res["items"][:connectors.MAX_LIST]]}
+        items = res["items"] if isinstance(res["items"], list) else []
+        res = {"items": [{"key": str(i.get("key"))[:500], "size": _scalar(i.get("size")),
+                          "modified": _scalar(i.get("modified"), 40)}
+                         for i in items[:connectors.MAX_LIST] if isinstance(i, dict)]}
     elif res:
         res = {"ok": bool(res.get("ok")), "detail": str(res.get("detail", ""))[:300]}
-    vpc.finish(tid, bool(body.get("ok")), res, body.get("error"))
+    err = body.get("error")
+    vpc.finish(tid, bool(body.get("ok")), res, None if err is None else str(err)[:1000])
     return {"ok": True}
 
 
@@ -167,6 +193,15 @@ async def vpc_file(tid: str, request: Request, x_filename: str = Header("import.
             if isinstance(e, HTTPException):
                 raise
             raise HTTPException(400, msg) from None
+    except HTTPException:
+        raise
+    except Exception as e:                    # noqa: BLE001 - the task ends failed, never stays 'running'
+        import logging
+        from ..jobqueue import _scrub
+        logging.getLogger("sai.vpc").exception("vpc import %s failed", tid)
+        msg = _scrub(f"import failed: {type(e).__name__}: {e}")[:500]
+        vpc.finish(tid, False, error=msg)
+        raise HTTPException(400, msg) from None
     finally:
         if not queued:
             staged.unlink(missing_ok=True)
@@ -178,7 +213,7 @@ async def vpc_file(tid: str, request: Request, x_filename: str = Header("import.
 def vpc_progress(tid: str, body: dict, w: dict = Depends(_vpc_worker)):
     _worker_task(tid, w)
     keep = ("trials", "completed", "last_candidate", "last_status", "stage")
-    vpc.progress(tid, {k: body.get(k) for k in keep if k in body})
+    vpc.progress(tid, {k: _scalar(body.get(k), 120) for k in keep if k in body})
     return {"ok": True}
 
 

@@ -193,6 +193,13 @@ Environment=PATH=$VENV/bin:/usr/local/bin:/usr/bin:/bin:/opt/SEGGER/JLink
 ExecStart=$PY $AGENT run --boards $BOARDS_JSON
 Restart=always
 RestartSec=10
+# the agent handles packages from a network peer: no privilege gain, a private /tmp, a read-only system (the work
+# folder and the token folder, which rotation rewrites, stay writable)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ReadWritePaths=$PREFIX/agent_work $(dirname "$TOKEN_FILE")
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

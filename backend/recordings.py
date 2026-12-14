@@ -33,6 +33,11 @@ from . import config, data, db
 
 MAX_VALUES = 50_000_000            # per recording (200 MB of float32)
 MAX_PUSH_ROWS = 200_000
+MAX_SPANS = 20_000                 # labelled spans of one recording
+MAX_SPANS_PER_CALL = 5_000
+MAX_LABELS = 1_000
+MAX_DATASET_VALUES = 100_000_000   # values of a dataset cut from recordings (400 MB of float32)
+MAX_WINDOW = 1_000_000
 LABEL_RE_MAX = 40
 
 
@@ -151,8 +156,11 @@ def from_csv(raw: bytes, org_id: str, user_id: str | None, name: str, sample_rat
     """Numeric columns become channels; a time column gives the sample rate; a label column (optional) becomes
     spans (runs of the same non-empty label)."""
     text = raw.decode("utf-8-sig", errors="replace")
-    rows = list(csv.reader(io.StringIO(text)))
-    rows = [r for r in rows if r and not r[0].startswith("#")]
+    try:
+        rows = [r for r in csv.reader(io.StringIO(text)) if r and not r[0].startswith("#")]
+    except csv.Error as e:                    # a field over the csv module's limit, a NUL byte, a bad quote
+        raise data.DataError(f"the CSV cannot be read: {e}") from None
+    del text
     if len(rows) < 3:
         raise data.DataError("CSV has no data rows")
     header = [h.strip() for h in rows[0]]
@@ -171,6 +179,10 @@ def from_csv(raw: bytes, org_id: str, user_id: str | None, name: str, sample_rat
             pass
     if not chans:
         raise data.DataError("no numeric channel columns")
+    if len(chans) > 64:
+        raise data.DataError(f"{len(chans)} numeric columns: a recording has 1-64 channels")
+    if (len(rows) - 1) * len(chans) > MAX_VALUES:
+        raise data.DataError(f"recording too large ({(len(rows) - 1) * len(chans)} values; limit {MAX_VALUES})")
     arr = np.zeros((len(rows) - 1, len(chans)), np.float32)
     labs, times = [], []
     for r, row in enumerate(rows[1:]):
@@ -187,8 +199,14 @@ def from_csv(raw: bytes, org_id: str, user_id: str | None, name: str, sample_rat
             sample_rate = 1.0 / dt
     if not sample_rate:
         raise data.DataError("give the sample rate (no time column to infer it from)")
+    if not np.isfinite(arr).all():            # checked before the recording exists: no row without its signal
+        raise data.DataError("the recording has NaN or infinite values")
     rec = create(org_id, user_id, name, [header[i] for i in chans], float(sample_rate), source, licence, template_id)
-    store_array(rec, arr)
+    try:
+        store_array(rec, arr)
+    except BaseException:
+        delete(rec["id"])
+        raise
     spans, start = [], 0
     for i in range(1, len(labs) + 1):
         if i == len(labs) or labs[i] != labs[start]:
@@ -254,7 +272,11 @@ def set_spans(rid: str, spans: list[dict], replace: bool = True) -> dict:
     rec = get(rid)
     n = samples(rec)
     cur = [] if replace else list(rec.get("spans", []))
+    if not isinstance(spans, list) or len(spans) > MAX_SPANS_PER_CALL:
+        raise data.DataError(f"at most {MAX_SPANS_PER_CALL} spans per request")
     for s in spans:
+        if not isinstance(s, dict):
+            raise data.DataError("each span is an object {start, end, label}")
         try:
             a, b = int(s["start"]), int(s["end"])
         except (KeyError, TypeError, ValueError):
@@ -263,7 +285,9 @@ def set_spans(rid: str, spans: list[dict], replace: bool = True) -> dict:
         if b <= a:
             continue
         lab = _labels_ok(s["label"]) if s.get("label") else ""
-        cur = _merge(cur, {"start": a, "end": b, "label": lab, **({"by": s["by"]} if s.get("by") else {})})
+        cur = _merge(cur, {"start": a, "end": b, "label": lab, **({"by": str(s["by"])[:64]} if s.get("by") else {})})
+        if len(cur) > MAX_SPANS:
+            raise data.DataError(f"a recording holds at most {MAX_SPANS} labelled spans")
     rec["spans"] = cur
     labels = list(rec.get("labels") or [])
     for s in cur:
@@ -276,6 +300,8 @@ def set_spans(rid: str, spans: list[dict], replace: bool = True) -> dict:
 
 def set_labels(rid: str, labels: list[str]) -> dict:
     rec = get(rid)
+    if len(labels) > MAX_LABELS:
+        raise data.DataError(f"at most {MAX_LABELS} labels")
     labels = [_labels_ok(x) for x in labels]
     if len(set(labels)) != len(labels):
         raise data.DataError("labels must be unique")
@@ -341,7 +367,36 @@ def parse_push(body: bytes, content_type: str, C: int) -> np.ndarray:
     return arr
 
 
-def push(rec: dict, arr: np.ndarray) -> int:
+class _PartLock:
+    """The capture's append lock (flock on its .part file): pushes, the seq check and stop_capture's conversion
+    take it, so a push that races a stop is refused instead of appending to a file that was already converted."""
+
+    def __init__(self, rid: str):
+        self.rid = rid
+
+    def __enter__(self):
+        import fcntl
+        self.f = open(_part(self.rid), "ab")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self.f
+
+    def __exit__(self, *exc):
+        import fcntl
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+        finally:
+            self.f.close()
+
+
+def _append(rec: dict, arr: np.ndarray) -> int:
+    """Append under the part lock: the capture must still be running (checked in the database, now)."""
+    with db.conn() as c:
+        st = c.execute("SELECT status FROM recordings WHERE id=?", (rec["id"],)).fetchone()
+    if not st or st[0] != "capturing":
+        p = _part(rec["id"])                  # the lock re-created an empty .part after the stop: remove it
+        if p.exists() and p.stat().st_size == 0:
+            p.unlink(missing_ok=True)
+        raise data.DataError("this capture has been stopped")
     C = len(rec["channels"])
     if (samples(rec) + len(arr)) * C > MAX_VALUES:
         raise data.DataError("capture is full; stop it and start a new one")
@@ -350,24 +405,24 @@ def push(rec: dict, arr: np.ndarray) -> int:
     return samples(rec)
 
 
+def push(rec: dict, arr: np.ndarray) -> int:
+    with _PartLock(rec["id"]):
+        return _append(rec, arr)
+
+
 def push_seq(rec: dict, arr: np.ndarray, session: str, seq: int) -> tuple[int, bool]:
     """Idempotent push for clients that retry (tools/capture_client.py): a batch whose (session, seq) was already
     appended is dropped. Returns (samples, appended). The check and the append hold one file lock."""
-    import fcntl
     if not (session and len(session) <= 64 and session.replace("-", "").isalnum()) or seq < 0:
         raise data.DataError("X-Capture-Session must be 1-64 letters / digits and X-Capture-Seq >= 0")
     seqf = _part(rec["id"]).with_suffix(".seq")
-    with open(_part(rec["id"]), "ab") as lockf:
-        fcntl.flock(lockf, fcntl.LOCK_EX)
-        try:
-            last = json.loads(seqf.read_text()) if seqf.exists() else {}
-            if seq <= last.get(session, -1):
-                return samples(rec), False
-            n = push(rec, arr)
-            seqf.write_text(json.dumps({**last, session: seq}))
-            return n, True
-        finally:
-            fcntl.flock(lockf, fcntl.LOCK_UN)
+    with _PartLock(rec["id"]):
+        last = json.loads(seqf.read_text()) if seqf.exists() else {}
+        if seq <= last.get(session, -1):
+            return samples(rec), False
+        n = _append(rec, arr)
+        seqf.write_text(json.dumps({**last, session: seq}))
+        return n, True
 
 
 def mark(rid: str, label: str | None) -> dict:
@@ -391,19 +446,20 @@ def stop_capture(rid: str) -> dict:
     if rec["status"] != "capturing":
         return rec
     rec = mark(rid, None)
-    arr = np.array(signal(rec))
-    np.save(_npy(rid), arr)
-    _part(rid).unlink(missing_ok=True)
-    _part(rid).with_suffix(".seq").unlink(missing_ok=True)
-    rec.pop("live", None)
-    _save_meta(rid, rec, status="ready")
+    with _PartLock(rid):                     # no push appends between the conversion and the status change
+        arr = np.array(signal(rec))
+        np.save(_npy(rid), arr)
+        rec.pop("live", None)
+        _save_meta(rid, rec, status="ready")
+        _part(rid).unlink(missing_ok=True)
+        _part(rid).with_suffix(".seq").unlink(missing_ok=True)
     with db.conn() as c:
         c.execute("UPDATE recordings SET token_hash=NULL WHERE id=?", (rid,))
     return get(rid)
 
 
 def delete(rid: str):
-    for p in (_npy(rid), _part(rid)):
+    for p in (_npy(rid), _part(rid), _part(rid).with_suffix(".seq")):
         p.unlink(missing_ok=True)
     with db.conn() as c:
         c.execute("DELETE FROM recordings WHERE id=?", (rid,))
@@ -482,12 +538,20 @@ def to_dataset(recs: list[dict], template: dict, name: str, window: int | None =
         raise data.DataError("recordings make time-series datasets")
     fe = template.get("frontend")
     T = int(window or (fe or {}).get("raw_length") or template.get("window") or inp["width"])
-    hop = int(hop or template.get("hop") or T // 2)
+    if not 1 <= T <= MAX_WINDOW:
+        raise data.DataError(f"window must be between 1 and {MAX_WINDOW} samples")
+    hop = int(hop or template.get("hop") or max(1, T // 2))
     if not 1 <= hop <= 10 * T:
         raise data.DataError("hop must be between 1 and 10 windows")
     chans = {tuple(r["channels"]) for r in recs}
     if len(chans) != 1:
         raise data.DataError("all recordings must have the same channels")
+    # bounded before anything is cut: a tiny hop over long recordings would need more memory than the server has
+    C = len(next(iter(chans)))
+    most = sum(max(0, (samples(r) - T) // hop + 1) for r in recs) * T * C
+    if most > MAX_DATASET_VALUES:
+        raise data.DataError(f"these recordings with window {T} and hop {hop} would make up to {most:,} values "
+                             f"(limit {MAX_DATASET_VALUES:,}): use a larger hop or fewer recordings")
     labels = list(labels or template.get("labels") or [])
     if template["task"] == "anomaly":
         labels = ["normal", "anomaly"]

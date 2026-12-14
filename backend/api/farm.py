@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import numpy as np
 from .. import auth, boards, commercial, config, features, pipeline, ratelimit, sai_engine
-from ..web import _bad, _busy, _one_start, _job, app
+from ..web import _bad, _busy, _one_start, _job, _own, app
 from .automl import _file
 
 # ---- board farm --------------------------------------------------------------------------------------------------
@@ -56,18 +56,39 @@ def board_runs(job_id: str | None = None, u: dict = Depends(auth.current)):
     return boards.list_runs(job_id, org_id=auth.scope(u))
 
 
+@app.post("/api/boards/runs/{rid}/cancel")
+def board_run_cancel(rid: str, u: dict = Depends(auth.current)):
+    """Cancel a board run of one's organisation while it prepares, waits or runs (see boards.cancel_run)."""
+    run = boards.get_run(rid)
+    if not run:
+        raise HTTPException(404, "unknown board run")
+    _own(u, run.get("org_id"), "board run")
+    r = boards.cancel_run(rid)
+    auth.audit(u, "board_run_cancelled", rid, {"was": run["status"], "now": r["status"]})
+    return {"id": r["id"], "status": r["status"]}
+
+
 @app.post("/api/agent/register", dependencies=[Depends(ratelimit.per_client("agent_register"))])
 def agent_register(body: dict, authorization: str | None = Header(None)):
     aid = auth.agent_from_token(authorization)
-    return {"agent_id": aid, "boards": boards.register(aid, body.get("boards", []))}
+    try:
+        return {"agent_id": aid, "boards": boards.register(aid, body.get("boards", []))}
+    except boards.AgentInputError as e:
+        _bad(e)
 
 
 @app.post("/api/agent/poll")
 def agent_poll(body: dict, authorization: str | None = Header(None)):
     aid = auth.agent_from_token(authorization)
-    boards.heartbeat(aid, body.get("health"))
+    try:
+        boards.heartbeat(aid, body.get("health"))
+    except boards.AgentInputError as e:
+        _bad(e)
     if body.get("heartbeat_only"):          # the agent is busy with a run: keep its boards online, hand out nothing
-        return {"run": None}
+        rid = body.get("run_id")            # and tell it when that run is no longer its (cancelled, reaped, reset)
+        return {"run": None, **({"cancelled": not boards.still_held(rid, aid)} if isinstance(rid, str) else {})}
+    # an idle agent holds no run: one still running on a board it reports was lost (agent restarted): re-lease it
+    boards.release_orphans(aid, list((body.get("health") or {}).keys()))
     # server-only fields (expected outputs, server paths) never leave the server
     return {"run": boards.agent_view(boards.claim(aid))}
 
@@ -109,6 +130,8 @@ def agent_package(rid: str, authorization: str | None = Header(None)):
         raise HTTPException(404, "unknown run")
     if run["status"] == "preparing":        # its build for the board's target does not exist yet
         raise HTTPException(409, f"run {rid} is still preparing")
+    if run["status"] != "running":          # only the run the agent holds now (not old, queued or other runs)
+        raise HTTPException(409, f"run {rid} is {run['status']}, not running on your board")
     from .. import blobstore
     blobstore.ensure_job(run["job_id"], finished=True)     # a build compiled by a worker on another machine
     bdir = Path(run["request"].get("build_dir") or "")
@@ -131,8 +154,22 @@ def agent_package(rid: str, authorization: str | None = Header(None)):
                 fv = np.load(jd / "hil_fe_vectors.npz")
                 z.writestr("sai_package/hil_fe_vectors.json", json.dumps(
                     {"raw": fv["raw"].tolist(), "int16": bool(fv["int16"]), "stream": bool(fv["stream"])}))
-        return Response(buf.getvalue(), media_type="application/zip")
-    return FileResponse(_file(run["job_id"], "package.zip"), media_type="application/zip")
+        return _package_response(buf.getvalue())
+    import hashlib
+    f = _file(run["job_id"], "package.zip")
+    h = hashlib.sha256()
+    with open(f, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return FileResponse(f, media_type="application/zip", headers={"X-SAI-Package-SHA256": h.hexdigest()})
+
+
+def _package_response(body: bytes) -> Response:
+    """The package with its SHA-256 (X-SAI-Package-SHA256): the agent checks it before it builds or flashes
+    anything, so a truncated or altered download never reaches a board."""
+    import hashlib
+    return Response(body, media_type="application/zip",
+                    headers={"X-SAI-Package-SHA256": hashlib.sha256(body).hexdigest()})
 
 
 @app.post("/api/boards/{bid}/reset")

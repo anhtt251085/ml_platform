@@ -254,6 +254,36 @@ architecture library, model pool, board farm) with occasional dataset writes; th
 p50 / p95 / p99 and errors per endpoint and fails above a p95 or error-rate limit. Long work (training, SAI builds,
 board runs) runs on the workers and is sized by the job queue, not by this test.
 
+## Board farm robustness (round 22)
+
+- **Leases.** A `running` board run without a result for 30 min fails and its board's failure count rises (three in
+  a row quarantine it). An agent polls for work only when idle, so a run still `running` on a board it reports in
+  such a poll was lost (agent restarted, claim answer lost): it is re-leased once (queued again, for any board if it
+  was an "any board" run), then failed with the reason. The board is freed at once.
+- **Results** are accepted once: the update is conditional on the run still running on that board, so replayed,
+  concurrent or late results (after a cancel, reap or reset) change nothing and answer 409. Counts must be finite and
+  non-negative (else dropped), outputs must be int8 rows (else dropped: the bit-exact check fails), text is scrubbed of
+  absolute paths. Registration (at most 64 boards, 4 KB per board) and health reports (1 KB per board) are checked:
+  400 instead of 500.
+- **Cancel:** `POST /api/boards/runs/{id}/cancel` (any member of the run's organisation) cancels a preparing (its build
+  job too), queued or running run (status `cancelled`, board freed, board time so far billed). A busy agent's heartbeat
+  (`heartbeat_only` + `run_id`) answers `cancelled: true`; the agent stops at its next step and posts nothing.
+- **Fair share:** among queued runs a board can take, the organisation with the fewest runs on boards goes first.
+- **Packages** are served only for the run the agent holds now, with `X-SAI-Package-SHA256`; the agent refuses a
+  package without it or with a mismatch, archives with absolute / `..` / link entries, more than 4096 files or 512 MB
+  unpacked, and package sources with absolute, `..`, computed (macro) includes, `#embed` or `.incbin`. Run ids from
+  the server must match `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}` (they name the work folder). Server answers are read up to
+  8 MB (JSON) / 256 MB (package). Every loop error backs off 2..60 s with jitter; a 4xx on a result is not retried.
+  The systemd unit (install.sh) adds NoNewPrivileges, PrivateTmp and ProtectSystem=full.
+- **VPC workers:** progress values and worker info are reduced to small scalars before storage (a cut JSON prefix
+  used to make the task and the org's listings unreadable); malformed results and unexpected import errors end the
+  task `failed` instead of leaving it running. The worker validates task ids (`vpct_<hex>`), bounds answers to 16 MB
+  and backs off on any error.
+- **Recordings:** a CSV upload over 200 MB is 413 (it used to be cut silently); CSV parser errors are 400; a CSV that
+  fails validation leaves no recording row; at most 5000 spans per request, 20000 per recording, 1000 labels;
+  a dataset cut from recordings is bounded to 100 M values before anything is allocated; a push racing a stop is
+  refused under the capture's file lock.
+
 ## Verification (this repository's checks)
 
 Measured in this repository's 4-core container (API, PostgreSQL 16 and the load generator on the same machine):
