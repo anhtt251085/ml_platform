@@ -36,13 +36,18 @@ async def _stage_upload(file: UploadFile, limit: int) -> Path:
                 if total > limit:
                     raise HTTPException(413, f"file larger than {limit // (1 << 20)} MB")
                 f.write(chunk)
-    except BaseException:
+    except OSError:                         # disk full / quota: a clear answer, nothing half-written kept
+        dst.unlink(missing_ok=True)
+        raise HTTPException(507, "the server could not store the upload right now; try again later") from None
+    except BaseException:                   # over the limit, client gone, cancelled: nothing half-written kept
         dst.unlink(missing_ok=True)
         raise
     return dst
 
 
 MAX_MODEL_BYTES = 256 * 1024 * 1024        # an MCU model is far smaller; this bounds the explorer upload
+# a long-format series file of data.MAX_SERIES_POINTS rows is far smaller; it is parsed inline, so bound it here
+MAX_SERIES_BYTES = min(config.MAX_UPLOAD_BYTES, 256 * 1024 * 1024)
 
 
 
@@ -85,9 +90,8 @@ async def dataset_upload(template_id: str = Form(...), file: UploadFile = File(.
         auth.meter(u["org_id"], "upload_bytes", size, job["id"])
         return JSONResponse({"job": {"id": job["id"], "status": job["status"]}}, status_code=202)
     try:
-        raw = staged.read_bytes()
-        # parsing / feature extraction is CPU work: keep it off the event loop
-        meta = await run_in_threadpool(data.ingest_bytes, raw, file.filename or "upload.csv", tpl, window=window,
+        # parsing / feature extraction is CPU work: keep it off the event loop (the staged file is read there)
+        meta = await run_in_threadpool(data.ingest_bytes, staged, file.filename or "upload.csv", tpl, window=window,
                                        hop=hop, mapping=m, licence=licence or "unknown")
     except data.DataError as e:
         _bad(e)
@@ -104,10 +108,9 @@ async def dataset_series_upload(file: UploadFile = File(...), series_col: str | 
                                 time_col: str | None = Form(None), value_col: str | None = Form(None),
                                 licence: str | None = Form(None), u: dict = Depends(auth.current)):
     """Long-format time series (one row per series and time) for forecasting studies."""
-    staged = await _stage_upload(file, config.MAX_UPLOAD_BYTES)
+    staged = await _stage_upload(file, MAX_SERIES_BYTES)
     try:
-        raw = staged.read_bytes()
-        meta = await run_in_threadpool(data.from_series_csv, raw, file.filename or "series.csv", licence or "unknown",
+        meta = await run_in_threadpool(data.from_series_csv, staged, file.filename or "series.csv", licence or "unknown",
                                        series_col or None, time_col or None, value_col or None)
     except data.DataError as e:
         _bad(e)
@@ -153,7 +156,7 @@ def dataset_url(body: UrlIn, u: dict = Depends(auth.current)):
             staged = None                             # the job owns (and removes) the file now
             auth.audit(u, "dataset_fetch_queued", job["id"], {"url": body.url, "bytes": size})
             return JSONResponse({"job": {"id": job["id"], "status": job["status"]}}, status_code=202)
-        meta = data.ingest_bytes(staged.read_bytes(), data.url_name(body.url), tpl, window=body.window, hop=body.hop,
+        meta = data.ingest_bytes(staged, data.url_name(body.url), tpl, window=body.window, hop=body.hop,
                                  licence=body.licence)
     except (data.DataError, OSError) as e:
         _bad(e)

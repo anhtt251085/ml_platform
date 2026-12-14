@@ -22,7 +22,14 @@ from . import config
 
 SYNCED = ".synced"                       # marker: this local copy has the remote files of a finished job up to a version
 VERSIONS = "_versions"                   # one small object per job folder, rewritten by every upload (sync_job)
+LAST = ("meta.json",)                    # written last, read last: its presence means the folder is complete
 log = logging.getLogger(__name__)
+
+
+def _order(paths, name=lambda p: p.name):
+    """Upload / download order: everything else first, a folder's meta.json last. A reader that finds meta.json
+    (locally or in the bucket) therefore finds the whole folder, even if a writer died half-way."""
+    return sorted(paths, key=lambda p: (name(p) in LAST, str(p)))
 
 
 def enabled() -> bool:
@@ -74,8 +81,8 @@ def put_dir(local: Path) -> int:
     if not enabled() or not Path(local).is_dir():
         return 0
     s3, n = _client(), 0
-    for f in sorted(Path(local).rglob("*")):
-        if f.is_file() and f.name != SYNCED:
+    for f in _order(Path(local).rglob("*")):
+        if f.is_file() and f.name != SYNCED and not f.name.startswith(".dl-"):
             s3.upload_file(str(f), _bucket(), _key(_rel(f)))
             n += 1
     return n
@@ -117,20 +124,40 @@ def ensure_dir(local: Path, marker: bool = False) -> int:
                 return 0
     etags = dict(seen.get("etags") or {})
     prefix = _key(_rel(local)) + "/"
+    root = local.resolve()
+    objs = []
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=_bucket(), Prefix=prefix):
         for o in page.get("Contents", []):
             rel = o["Key"][len(prefix):]
-            dest = local / rel
-            etag = o.get("ETag")
-            stale = dest.exists() and rel in etags and etags[rel] != etag
-            if not dest.exists() or stale:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                s3.download_file(_bucket(), o["Key"], str(dest))
-                n += 1
-            etags[rel] = etag
+            dest = (local / rel).resolve()
+            # a folder marker ("x/") or a key that would land outside the folder ("../") is never written
+            if not rel or rel.endswith("/") or rel.split("/")[-1] in ("", SYNCED) or root not in dest.parents:
+                log.warning("object storage: skipping key %r under %s", o["Key"], prefix)
+                continue
+            objs.append((rel, dest, o))
+    for rel, dest, o in _order(objs, name=lambda x: x[1].name):
+        etag = o.get("ETag")
+        stale = dest.exists() and rel in etags and etags[rel] != etag
+        if not dest.exists() or stale:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _download(s3, o["Key"], dest)
+            n += 1
+        etags[rel] = etag
     if marker and local.is_dir():
         mk.write_text(json.dumps({"version": version, "etags": etags}))
     return n
+
+
+def _download(s3, key: str, dest: Path):
+    """Download to a private temporary name next to dest, then rename: a reader (or a second machine thread
+    fetching the same folder) never sees a half-written file, and a failed download leaves nothing behind."""
+    import uuid
+    tmp = dest.with_name(f".dl-{uuid.uuid4().hex[:8]}-{dest.name}")
+    try:
+        s3.download_file(_bucket(), key, str(tmp))
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def delete_dir(local: Path) -> int:

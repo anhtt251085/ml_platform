@@ -269,6 +269,32 @@ def simulate(template: dict, params: dict | None, per_class: int, seed: int = 11
     return np.array(X, np.float32)[:, :, None, :], np.array(y), labels
 
 
+MAX_VALUES = 64_000_000          # simulated values of one dataset (per_class is lowered to fit)
+AUGMENT = {"gain_pct": (5.0, 0.0, 50.0), "offset_pct": (2.0, 0.0, 50.0), "speed_pct": (3.0, 0.0, 20.0),
+           "snr_db": (30.0, 0.0, 80.0)}
+
+
+def check_augment(augment) -> dict:
+    """Augmentation settings: known keys, finite numbers within physical ranges (no NaN, no 1e308)."""
+    if augment is None:
+        return {}
+    if not isinstance(augment, dict):
+        raise data.DataError("augment must be an object of gain_pct, offset_pct, speed_pct, snr_db")
+    unknown = set(augment) - set(AUGMENT)
+    if unknown:
+        raise data.DataError(f"unknown augment setting(s) {', '.join(sorted(map(str, unknown)))}")
+    out = {}
+    for k, (default, lo, hi) in AUGMENT.items():
+        try:
+            v = float(augment.get(k, default))
+        except (TypeError, ValueError):
+            raise data.DataError(f"augment.{k} must be a number") from None
+        if not (math.isfinite(v) and lo <= v <= hi):
+            raise data.DataError(f"augment.{k} must be between {lo:g} and {hi:g}")
+        out[k] = v
+    return out
+
+
 def augment_real(X, rng, gain_pct=5.0, offset_pct=2.0, speed_pct=3.0, snr_db=30.0):
     """One physically plausible variant per window: sensor gain/offset error, speed change, noise."""
     n, C, H, T = X.shape
@@ -287,7 +313,15 @@ def augment_real(X, rng, gain_pct=5.0, offset_pct=2.0, speed_pct=3.0, snr_db=30.
 def build(template: dict, params: dict | None, per_class: int = 200, mix_with: str | None = None,
           augment: dict | None = None, name: str | None = None, seed: int = 11) -> dict:
     """Simulated dataset, or a customer dataset + simulated windows (+ physical variants of its windows)."""
-    per_class = max(10, min(int(per_class), 5000))
+    try:
+        per_class = max(10, min(int(per_class), 5000))
+    except (TypeError, ValueError, OverflowError):
+        raise data.DataError("per_class must be a whole number") from None
+    inp = template.get("input") or {}
+    per_window = max(1, int(inp.get("channels") or 1) * int(inp.get("width") or 1))
+    per_class = max(1, min(per_class, MAX_VALUES // (per_window * max(1, len(template.get("labels") or [1])))))
+    augment = check_augment(augment) if augment else None
+    name = data.clean_name(name)[:120] if name else None
     model = model_for(template)
     p = resolve(model, params)
     Xs, ys, labels = simulate(template, p, per_class, seed)
@@ -308,8 +342,8 @@ def build(template: dict, params: dict | None, per_class: int = 200, mix_with: s
     parts_X, parts_y, parts_g = [Xr, Xs], [yr, ys], [np.array([str(g) for g in gr]), sim_groups]
     if augment:
         rng = np.random.default_rng(seed + 1)
-        Xa = augment_real(Xr, rng, float(augment.get("gain_pct", 5)), float(augment.get("offset_pct", 2)),
-                          float(augment.get("speed_pct", 3)), float(augment.get("snr_db", 30)))
+        Xa = augment_real(Xr, rng, augment["gain_pct"], augment["offset_pct"], augment["speed_pct"],
+                          augment["snr_db"])
         parts_X.append(Xa); parts_y.append(yr)
         parts_g.append(np.array([str(g) for g in gr]))            # a variant stays in its recording's split
         meta["physics"]["augment"] = augment

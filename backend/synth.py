@@ -281,7 +281,24 @@ GENERATORS = {"bearing": bearing, "motor_current": motor_current, "arc_fault": a
               "thermal": thermal}
 
 
+MAX_VALUES = 32_000_000     # raw values of one demo dataset (256 MB as float64 while generating): kws at 333/class
+
+
+def per_class_cap(name: str) -> int:
+    """The largest n_per_class whose dataset stays within MAX_VALUES (measured on a one-per-class draw)."""
+    X, _, _ = GENERATORS[name](np.random.default_rng(0), 1)
+    return max(1, MAX_VALUES // max(1, X.size))
+
+
 def generate(name: str, n_per_class: int = 300, seed: int = 7):
+    """n_per_class is clamped to 1 .. per_class_cap(name): a demo request can never allocate gigabytes."""
+    if name not in GENERATORS:
+        raise ValueError(f"no synthetic generator {name!r}")
+    try:
+        n = int(n_per_class)
+    except (TypeError, ValueError, OverflowError):
+        n = 300
+    n = max(1, min(n, per_class_cap(name)))
     rng = np.random.default_rng(seed)
-    X, y, labels = GENERATORS[name](rng, n_per_class)
+    X, y, labels = GENERATORS[name](rng, n)
     return X.astype(np.float32), y, labels

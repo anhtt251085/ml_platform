@@ -9,7 +9,7 @@ import uuid
 from fastapi import Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from xml.etree.ElementTree import ParseError as ET_ERRORS
 from .. import auth, config, connectors, data, pipeline, ratelimit, recordings, store, vpc
 from ..web import _bad, _own, app
@@ -208,6 +208,13 @@ def _import_direct(c: dict, b: "ConnImportIn", u: dict):
             raw = staged.read_bytes()
         elif b.query:
             raw, fname = connectors.time_to_seconds(connectors.query(cid, b.query)), f"{c['name']}-query.csv"
+            if b.as_ != "recording" and len(raw) > config.INLINE_INGEST_BYTES:
+                # a large result is parsed by a worker, like a large object (never inline in the API process)
+                staged = config.DATA_DIR / "uploads" / f"ingest_{uuid.uuid4().hex}"
+                staged.write_bytes(raw)
+                out = ingest_job(c, b, staged, "query.csv", len(raw), u)
+                queued = True
+                return out
         else:
             raise data.DataError("give an object key or a query")
     except (data.DataError, ET_ERRORS) as e:
@@ -221,7 +228,13 @@ def _import_direct(c: dict, b: "ConnImportIn", u: dict):
 @app.post("/api/connectors/{cid}/import", dependencies=[Depends(ratelimit.per_user("fetch"))])
 async def connector_import(cid: str, body: dict, u: dict = Depends(auth.current)):
     c = await run_in_threadpool(_con, cid, u)
-    b = ConnImportIn(**{("as_" if k == "as" else k): v for k, v in body.items()})
+    try:
+        b = ConnImportIn(**{("as_" if k == "as" else k): v for k, v in body.items()})
+    except ValidationError as e:
+        bad = ", ".join(".".join(str(x) for x in err.get("loc", ())) for err in e.errors()[:5])
+        raise HTTPException(422, f"invalid import options: {bad}") from None
+    if b.as_ not in ("dataset", "recording"):
+        _bad("as must be 'dataset' or 'recording'")
     if c["config"].get("via_worker"):
         if not (b.key or b.query):
             _bad("give an object key or a query")
