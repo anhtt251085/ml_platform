@@ -37,11 +37,22 @@ def combine(reports: list, profiler=None) -> dict | None:
     return out
 
 
+def _finite(v):
+    """A metric value usable for ranking: None when undefined or NaN / infinite (a member whose out-of-fold
+    predictions are NaN never seeds or joins the ensemble; NaN compares false against everything)."""
+    if v is None:
+        return None
+    try:
+        return v if np.isfinite(float(v)) else None
+    except (TypeError, ValueError):
+        return None
+
+
 def caruana(preds: dict, y, score, better, size: int, max_members: int, feasible=None) -> dict:
     """preds: {member: OOF prediction aligned with y}; score(pred) -> primary; better(a, b) -> a better than b;
     feasible(set_of_members) -> bool. Returns {weights: {member: count}, primary, history}."""
     keys = list(preds)
-    vals = {k: score(preds[k]) for k in keys}
+    vals = {k: _finite(score(preds[k])) for k in keys}
     ok = [k for k in keys if vals[k] is not None and (feasible is None or feasible({k}))]
     if not ok:
         return {"weights": {}, "primary": None, "history": []}
@@ -59,7 +70,7 @@ def caruana(preds: dict, y, score, better, size: int, max_members: int, feasible
             members = set(counts) | {k}
             if len(members) > max_members or (feasible is not None and not feasible(members)):
                 continue
-            v = score((total + np.asarray(preds[k], np.float64)) / (n + 1))
+            v = _finite(score((total + np.asarray(preds[k], np.float64)) / (n + 1)))
             if v is not None and (cand is None or better(v, cand[1])):
                 cand = (k, v)
         if cand is None:
@@ -80,7 +91,7 @@ def cross_fitted(preds: dict, y, cells: np.ndarray, metric, better, size: int, m
     metric(pred, idx, y) -> primary on y[idx]. Returns {primary: mean over all scored cells, cells: [per-cell
     values], weights: [weights of each half]} or None when there are not two folds to cross-fit on."""
     y = np.asarray(y)
-    folds = sorted(set(cells[:, 1].tolist()), key=lambda f: (len(f), f))
+    folds = sorted(set(cells[:, 1].tolist()), key=lambda f: (len(str(f)), str(f)))
     if len(folds) < 2:
         return None
     a = np.isin(cells[:, 1], folds[0::2])
@@ -113,7 +124,13 @@ class Passthrough:
 
 class EnsembleModel:
     def __init__(self, members: list):
-        self.members = members                 # [(adapter, pipeline, weight)]
+        members = list(members)                # [(adapter, pipeline, weight)]
+        if not members:
+            raise ValueError("an ensemble needs at least one member")
+        ws = [float(w) for _, _, w in members]
+        if not all(np.isfinite(w) and w >= 0 for w in ws) or sum(ws) <= 0:
+            raise ValueError(f"ensemble weights must be finite, non-negative and not all zero (got {ws})")
+        self.members = members
 
     def predict(self, ex, output_kind: str = "auto"):
         tot, wsum = None, 0.0

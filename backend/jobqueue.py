@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import traceback
 import uuid
 import os
 import socket
@@ -507,6 +506,19 @@ def _after(jid: str, kind: str):
                                                 getattr(fn, "__name__", fn), jid, e)
 
 
+def _scrub(msg: str) -> str:
+    """A failure reason as a customer may see it: the data directory, the code directory and other absolute paths
+    are reduced to file names (the full traceback is in the server log)."""
+    import re
+    from pathlib import Path
+    out = str(msg)
+    code = str(Path(__file__).resolve().parent.parent)
+    for root in sorted({str(config.DATA_DIR), str(Path(config.DATA_DIR).resolve()), code}, key=len, reverse=True):
+        out = out.replace(root + "/", "").replace(root, "")
+    out = re.sub(r"(?<![\w:/])/(?:[\w.@+-]+/)+[\w.@+-]*", lambda m: Path(m.group(0)).name or "<path>", out)
+    return out[:2000]
+
+
 def _run(jid: str, kind: str, params: dict, worker: str | None = None):
     t0 = time.time()
     try:
@@ -554,10 +566,13 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
         for s in ctx.stages:
             if s["status"] == "running":
                 s["status"] = "failed"
-        if ctx.finish(status="failed", error=f"{type(e).__name__}: {e}", stages=db.j(ctx.stages)):
+        # the customer sees the job error and log.txt: the reason without server paths; the traceback stays in the
+        # server log
+        log.warning("job %s (%s) failed", jid, kind, exc_info=True)
+        reason = _scrub(f"{type(e).__name__}: {e}")
+        if ctx.finish(status="failed", error=reason, stages=db.j(ctx.stages)):
             final = True
-            ctx.log("ERROR " + "".join(traceback.format_exception_only(type(e), e)).strip())
-            ctx.log(traceback.format_exc()[-2000:])
+            ctx.log("ERROR " + reason)
         else:
             ctx.log("job failed here after it was taken over by another worker: status not overwritten")
     finally:

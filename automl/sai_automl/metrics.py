@@ -17,10 +17,35 @@ def _undef(reason):
     return {"value": None, "reason": reason}
 
 
+def _proba(proba, n: int, k: int) -> tuple[np.ndarray, int]:
+    """Probabilities as a finite [n, k] matrix whose rows sum to 1. A model that saw fewer classes (missing columns)
+    gets zero columns; a 1-D binary score becomes [1 - p, p]; rows with NaN / inf / no mass become uniform (a model
+    that does not know), so a broken prediction scores badly instead of turning every metric into NaN.
+    Returns (matrix, number of repaired rows)."""
+    P = np.asarray(proba, np.float64)
+    if P.ndim == 1 and k <= 2:
+        P = np.stack([1 - P, P], 1)
+    if P.ndim != 2 or len(P) != n:
+        raise ValueError(f"predictions of shape {list(P.shape)} for {n} examples and {k} classes")
+    if P.shape[1] < k:
+        P = np.concatenate([P, np.zeros((n, k - P.shape[1]))], 1)
+    elif P.shape[1] > k:
+        raise ValueError(f"predictions have {P.shape[1]} columns for {k} classes")
+    bad = ~np.isfinite(P).all(1)
+    P = np.where(np.isfinite(P), np.clip(P, 0, None), 0.0)
+    tot = P.sum(1)
+    bad |= tot <= 0
+    P = np.divide(P, tot[:, None], out=np.full_like(P, 1.0 / max(k, 1)), where=~bad[:, None])
+    return P, int(bad.sum())
+
+
 def classification(y: np.ndarray, proba: np.ndarray, n_classes: int) -> dict:
-    y = np.asarray(y, np.int64)
+    y = np.asarray(y, np.int64).reshape(-1)
+    k = max(int(n_classes), int(y.max()) + 1 if len(y) else 0, 1)
+    if len(y) and y.min() < 0:
+        raise ValueError(f"class index {int(y.min())} is negative")
+    proba, repaired = _proba(proba, len(y), k)
     pred = proba.argmax(1)
-    k = n_classes
     cm = np.zeros((k, k), np.int64)
     for t, p in zip(y, pred):
         cm[t, p] += 1
@@ -34,6 +59,8 @@ def classification(y: np.ndarray, proba: np.ndarray, n_classes: int) -> dict:
            "balanced_accuracy": float(rec[present].mean()) if present.any() else None,
            "macro_f1": float(f1[present].mean()) if present.any() else None,
            "confusion": cm.tolist(), "per_class_count": support.tolist()}
+    if repaired:
+        out["non_finite_predictions"] = repaired
     eps = 1e-12
     out["log_loss"] = float(-np.mean(np.log(np.clip(proba[np.arange(len(y)), y], eps, 1)))) if len(y) else None
     onehot = np.eye(k)[y]
@@ -43,10 +70,17 @@ def classification(y: np.ndarray, proba: np.ndarray, n_classes: int) -> dict:
     else:
         aucs = [_auc(y == c, proba[:, c]) for c in range(k) if 0 < support[c] < len(y)]
         out["auroc"] = float(np.mean(aucs)) if aucs else _undef("no class with both positives and negatives")
+    if repaired > max(1, 0.01 * len(y)):      # a model that is broken on more than 1 % of the rows: no score at all
+        why = f"{repaired} of {len(y)} predictions are not finite"
+        for k_ in ("accuracy", "balanced_accuracy", "macro_f1", "log_loss", "brier", "auroc"):
+            if k_ in out:
+                out[k_] = _undef(why)
     return out
 
 
 def _auc(pos: np.ndarray, score: np.ndarray) -> float:
+    score = np.asarray(score, np.float64)
+    score = np.where(np.isnan(score), -np.inf, score)
     order = np.argsort(score, kind="mergesort")
     s = score[order]
     ranks = np.empty(len(s))
@@ -64,16 +98,36 @@ def _auc(pos: np.ndarray, score: np.ndarray) -> float:
 
 
 def regression(y: np.ndarray, pred: np.ndarray, rul: bool = False) -> dict:
-    y, pred = np.asarray(y, np.float64), np.asarray(pred, np.float64)
+    y, pred = np.asarray(y, np.float64).reshape(-1), np.asarray(pred, np.float64)
+    if pred.ndim == 2 and pred.shape[1] == 1:
+        pred = pred[:, 0]
+    if pred.shape != y.shape:
+        raise ValueError(f"{pred.shape[0] if pred.ndim else 0} predictions for {len(y)} targets")
     if not len(y):
         return {"n": 0, "rmse": None, "mae": None}
-    e = pred - y
+    bad = int((~np.isfinite(pred)).sum()) + int((~np.isfinite(y)).sum())
+    if bad:                                    # never NaN / inf metrics: undefined, with the reason
+        why = f"{bad} non-finite predictions or targets"
+        out = {"n": int(len(y)), "non_finite_predictions": bad}
+        for k_ in ("rmse", "mae", "median_ae", "r2") + (("rul_score", "rul_score_sum") if rul else ()):
+            out[k_] = _undef(why)
+        return out
+    with np.errstate(over="ignore", invalid="ignore"):
+        e = pred - y
+        out = _regression_values(y, e, rul)
+    for k_, v in list(out.items()):            # overflow (predictions ~1e200): undefined, not inf
+        if isinstance(v, float) and not math.isfinite(v):
+            out[k_] = _undef("overflow: predictions are out of range")
+    return out
+
+
+def _regression_values(y, e, rul):
     out = {"n": int(len(y)), "rmse": float(np.sqrt(np.mean(e ** 2))), "mae": float(np.mean(np.abs(e))),
            "median_ae": float(np.median(np.abs(e)))}
     var = float(np.var(y))
     out["r2"] = float(1 - np.mean(e ** 2) / var) if var > 0 else _undef("constant target")
-    if rul:
-        s = np.where(e < 0, np.exp(-e / 13.0) - 1, np.exp(e / 10.0) - 1)
+    if rul:                                    # exponent capped: a wild prediction is very bad, never inf
+        s = np.where(e < 0, np.exp(np.minimum(-e / 13.0, 700)) - 1, np.exp(np.minimum(e / 10.0, 700)) - 1)
         out["rul_score"] = float(s.mean())
         out["rul_score_sum"] = float(s.sum())
         out["rul_score_formula"] = "d=pred-true; exp(-d/13)-1 if d<0 else exp(d/10)-1; mean over examples"
@@ -121,7 +175,7 @@ def group_bootstrap(task, y, pred, groups, primary, n_classes=0, rul=False, n_bo
         pick = rng.choice(len(uniq), len(uniq), replace=True)
         rows = np.concatenate([idx[uniq[i]] for i in pick])
         v = value(compute(task, np.asarray(y)[rows], np.asarray(pred)[rows], n_classes, rul), primary)
-        if v is not None:
+        if v is not None and math.isfinite(v):
             vals.append(v)
     if not vals:
         return _undef("metric undefined on resamples")
@@ -138,7 +192,8 @@ def average_precision(y: np.ndarray, score: np.ndarray):
     y = np.asarray(y, bool)
     if not y.any() or y.all():
         return _undef("needs both normal and anomalous examples")
-    order = np.argsort(-np.asarray(score), kind="mergesort")
+    sc = np.asarray(score, np.float64)
+    order = np.argsort(-np.where(np.isnan(sc), -np.inf, sc), kind="mergesort")
     yt = y[order]
     tp = np.cumsum(yt)
     prec = tp / np.arange(1, len(yt) + 1)
@@ -168,7 +223,10 @@ def anomaly(y, score, threshold: float, groups=None, times=None, debounce: int =
     (± `tolerance` examples); an alarm overlapping no event is a false alarm. Detection delay = examples from
     the event's start to the first alarm example inside it."""
     y = np.asarray(y, np.int64)
-    sc = np.asarray(score, np.float64)
+    sc = np.asarray(score, np.float64).reshape(-1)
+    if len(sc) != len(y):
+        raise ValueError(f"{len(sc)} scores for {len(y)} examples")
+    sc = np.where(np.isnan(sc), -np.inf, sc)           # a NaN score never raises an alarm and ranks lowest
     out = {"n": int(len(y)), "anomalies": int(y.sum()), "threshold": float(threshold)}
     if len(set(y.tolist())) == 2:
         out["auroc"] = _auc(y == 1, sc)

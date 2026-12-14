@@ -19,8 +19,12 @@ import numpy as np
 def _shape(fe: dict) -> tuple[int, int]:
     """(feature count, work floats) of a front end."""
     T, C = int(fe["raw_length"]), int(fe.get("channels") or 1)
+    if T < 1 or C < 1:
+        raise ValueError(f"front end needs a positive window and channel count (got {T} x {C})")
     if fe["type"] == "logband_stft":
         nf = int(fe["n_fft"])
+        if nf < 2 or int(fe["bands"]) < 1:
+            raise ValueError(f"logband_stft needs n_fft >= 2 and bands >= 1 (got {nf}, {fe['bands']})")
         frames = 1 + (T - nf) // max(1, nf // 2) if T >= nf else 0
         return C * min(int(fe["bands"]), nf // 2 + 1) * frames, 2 * nf
     from .adapters.rocket import n_features
@@ -77,7 +81,7 @@ def cost(fe: dict) -> dict:
         # streaming integer MiniRocket: the receptive field of every channel the units read (the ring keeps only
         # those: channel remap, round 17) and one uint16 count per feature
         from .adapters.rocket import ring_channels
-        dmax = max(int(x["dilation"]) for x in p["units"])
+        dmax = max((int(x["dilation"]) for x in p["units"]), default=0)
         raw = 2 * len(ring_channels(p)) * (8 * dmax + 1)
         work = (2 * n_feat + 84 + 3) // 4           # 2 bytes per feature + the stream state (19 words + 8), in floats below
     return {"type": fe["type"], "input": "int16" if i16 else "float32", "raw_bytes": raw, "work_bytes": 4 * work,

@@ -28,8 +28,17 @@ TASKS = {"classification": ("sequence_classification", "image_classification"),
 MAX_AE_VALUES = 4096                  # reconstruction head size the engine's autoencoders allow
 
 
-def candidate_id(source: str, key: str) -> str:
-    return PREFIX + re.sub(r"[^A-Za-z0-9]+", "_", f"{source}_{key}").strip("_")[:60]
+def candidate_id(source: str, key: str, layers: list | None = None) -> str:
+    """The engine candidate id of a custom architecture. With `layers`, it ends in a hash of them: the engine's
+    candidate registry is per process, so two studies (two tenants' "custom 1", or a library entry edited between
+    two studies) must never share an id for different layers (round 21)."""
+    base = re.sub(r"[^A-Za-z0-9]+", "_", f"{source}_{key}").strip("_")
+    if layers is None:
+        return PREFIX + base[:60]
+    import hashlib
+    import json
+    h = hashlib.sha256(json.dumps(layers, sort_keys=True, default=str).encode()).hexdigest()[:10]
+    return PREFIX + base[:50] + "_" + h
 
 
 def is_spec(candidate_id: str) -> bool:
@@ -128,14 +137,16 @@ def sources(p: dict, org_id: str | None) -> list[dict]:
     for aid in p.get("architectures") or []:
         a = archlib.get(str(aid), org_id)
         if not a:
-            raise ValueError(f"architecture {aid!r} not found in the library")
+            raise ValueError(f"architecture {str(aid)[:80]!r} not found in the library")
         out.append({"name": a["name"], "layers": a["layers"], "source": "library", "key": a["id"],
                     "tasks": a.get("tasks"), "inputs": a.get("inputs")})
     for t in p.get("templates") or []:
         tpl = store.template(str((t or {}).get("template") or ""))
         size = str((t or {}).get("size") or "small")
+        if tpl and tpl.get("status") == "draft" and not p.get("_drafts"):
+            tpl = None                           # drafts: Model Studio only (as everywhere else on the platform)
         if not tpl or size not in (tpl.get("variants") or {}):
-            raise ValueError(f"template size {t!r} not found in the model pool")
+            raise ValueError(f"template size {str(t)[:120]} not found in the model pool")
         out.append({"name": f"{tpl.get('name', tpl['id'])} ({size})", "layers": tpl["variants"][size],
                     "source": "pool", "key": f"{tpl['id']}_{size}", "tasks": [tpl.get("task") or "classification"]})
     for i, s in enumerate(p.get("custom_specs") or []):
@@ -154,7 +165,7 @@ def models_for(srcs: list[dict], task: str, input_spec: dict, n_out: int,
     models, skipped = [], []
     base = task.split("_", 1)[-1]
     for s in srcs:
-        cid = candidate_id(s["source"], s["key"])
+        cid = candidate_id(s["source"], s["key"], s["layers"])
         anomaly = task == "anomaly_detection"
         if base not in TASKS:
             skipped.append({"id": cid, "name": s["name"], "reason": f"custom architectures support classification, "

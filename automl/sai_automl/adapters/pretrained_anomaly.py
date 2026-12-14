@@ -26,16 +26,46 @@ WEIGHTS_SHA_PREFIX = "f37072fd"
 LICENCE = "ResNet-18 ImageNet weights from torchvision (BSD-3-Clause code; ImageNet terms of access apply)"
 
 
+def _offline() -> bool:
+    import os
+    return any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes")
+               for k in ("SAI_AUTOML_OFFLINE", "HF_HUB_OFFLINE"))
+
+
+def _cached() -> Path:
+    from ..public import cache_dir
+    return cache_dir() / "resnet18-f37072fd.pth"
+
+
+def _sha_ok(raw: bytes) -> bool:
+    return hashlib.sha256(raw).hexdigest().startswith(WEIGHTS_SHA_PREFIX)
+
+
 def weights_path() -> Path:
-    from ..public import cache_dir, fetch
-    f = cache_dir() / "resnet18-f37072fd.pth"
-    if not f.exists():
+    """The cached ResNet-18 weights, downloaded once. The cache file is written atomically (another worker never
+    reads half a file) and a cached file that fails its checksum (a crash mid-write before this round, disk
+    corruption) is dropped and fetched again instead of blocking the family for good. Offline (no cache and
+    SAI_AUTOML_OFFLINE / HF_HUB_OFFLINE set, or the download fails), the candidate fails with that reason."""
+    import os
+    f = _cached()
+    if f.exists():
+        if _sha_ok(f.read_bytes()):
+            return f
+        f.unlink(missing_ok=True)
+    if _offline():
+        raise Unsupported("blocked: the pretrained ResNet-18 weights are not cached and downloads are off "
+                          "(SAI_AUTOML_OFFLINE / HF_HUB_OFFLINE)")
+    from ..public import fetch
+    try:
         raw, sha = fetch(WEIGHTS_URL)
-        if not sha.startswith(WEIGHTS_SHA_PREFIX):
-            raise RuntimeError("ResNet-18 weights checksum mismatch")
-        f.write_bytes(raw)
-    elif not hashlib.sha256(f.read_bytes()).hexdigest().startswith(WEIGHTS_SHA_PREFIX):
-        raise RuntimeError("cached ResNet-18 weights fail their checksum")
+    except Exception as e:                    # noqa: BLE001 - network of any kind: a clean, typed reason
+        raise Unsupported(f"blocked: the pretrained ResNet-18 weights could not be downloaded ({type(e).__name__}: "
+                          f"{str(e)[:200]})") from None
+    if not sha.startswith(WEIGHTS_SHA_PREFIX):
+        raise RuntimeError("ResNet-18 weights checksum mismatch")
+    tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(f)
     return f
 
 
@@ -190,9 +220,17 @@ class PretrainedAnomaly:
 
 
 def available() -> str | None:
+    """None when the family can run; otherwise the reason (a registry `check`: the candidate is then SKIPPED with
+    it instead of failing every trial). Offline without cached weights is such a reason."""
     try:
         import torch  # noqa: F401
     except ImportError:
         return "blocked: install torch"
+    try:
+        if not _cached().exists() and _offline():
+            return ("blocked: the pretrained ResNet-18 weights are not cached and downloads are off "
+                    "(SAI_AUTOML_OFFLINE / HF_HUB_OFFLINE)")
+    except OSError as e:                      # cache directory not writable
+        return f"blocked: weights cache unavailable ({e})"
     return None
 

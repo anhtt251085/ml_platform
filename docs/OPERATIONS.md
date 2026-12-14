@@ -67,6 +67,26 @@ the workers (priority above training), never in the API request; the run stays `
 - Files written to a finished job later (a forecaster package) reach every machine: each upload rewrites a small
   version object (`_versions/<folder>`), which an API machine compares with its local `.synced` marker.
 
+## AutoML limits on a multi-tenant host (round 21)
+
+- The image sets `SAI_AUTOML_ALLOWED_IMPORTS=backend,sai_automl` (a study config may only import adapters and
+  perturbations from these modules; `os`, `subprocess`, `builtins`, ... are always refused) and
+  `SAI_AUTOML_DATA_ROOT=/data` (data, split-manifest and portfolio paths of a config stay inside it).
+- Each trial runs in its own process group with `SAI_AUTOML_TRIAL_MEMORY_MB` (16384 in the image; address-space
+  cap, not applied on CUDA) and `SAI_AUTOML_TRIAL_FILE_MB` (8192), a private `TMPDIR` removed afterwards, and the
+  thread variables capped at the machine's CPU count. A runaway trial fails with the limit named; the study goes on.
+- Study bounds: `SAI_AUTOML_MAX_TRIALS`, `SAI_AUTOML_MAX_WALL_SECONDS`, `SAI_AUTOML_MAX_TRIAL_SECONDS`,
+  `SAI_AUTOML_MAX_THREADS`, `SAI_AUTOML_MAX_PARALLEL` lower the engine caps; data size: `SAI_AUTOML_MAX_FILE_BYTES`,
+  `SAI_AUTOML_MAX_CSV_BYTES`, `SAI_AUTOML_MAX_ROWS`, `SAI_AUTOML_MAX_COLUMNS`, `SAI_AUTOML_MAX_VALUES`.
+  The API also bounds every request on every plan (`automl_bridge.LIMITS`) and allows
+  `SAI_AUTOML_MAX_ACTIVE_PER_ORG` (default 3) queued or running studies per organisation (429 beyond).
+- Cancel takes effect within seconds even mid-trial (the trial's process group is killed; the study ends CANCELLED
+  with the reason). After a worker crash the resumed job first kills the trial processes the dead coordinator left.
+- Customers see failure reasons without server paths (job error, `log.txt`, study page); the traceback of a failed
+  job is in the server log (`backend.jobqueue`, WARNING).
+- Pretrained / foundation candidates (patchcore, padim, chronos_bolt) are skipped with a reason when the host is
+  offline (`SAI_AUTOML_OFFLINE` / `HF_HUB_OFFLINE`) and the weights are not cached.
+
 ## Keys with several machines
 
 - With `SAI_PLATFORM_DB_URL` or `SAI_PLATFORM_S3_BUCKET` set, keys are not generated per machine:

@@ -25,6 +25,21 @@ class StudyError(RuntimeError):
     pass
 
 
+def write_json_atomic(path: Path, obj, **kw):
+    """Write JSON so that a reader (or a crash mid-write) never sees half a file; concurrent writers never share a
+    temporary file (round 21)."""
+    import os
+    import threading
+    import uuid
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(obj, **kw))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class ReleaseMixin:
     # -- freeze & refit -----------------------------------------------------------------------------------------
     def freeze(self, trial_id: int | None = None) -> dict:
@@ -115,7 +130,7 @@ class ReleaseMixin:
                "split_hash": json.loads((self.dir / "splits.json").read_text())["hash"],
                "config_digest": self.store.get("config_digest"), "resources": pick.get("resources"),
                "input_scale": sc16}
-        (self.dir / "selection_manifest.json").write_text(json.dumps(man, indent=1, default=float))
+        write_json_atomic(self.dir / "selection_manifest.json", man, indent=1, default=float)
         return man
     def _refit(self, cand, config, t, ds, ex, fe, fdir: Path, teacher=None):
         """Fit one configuration on all development examples (fixed epochs: the trial's median best epoch) and save
@@ -207,7 +222,7 @@ class ReleaseMixin:
                "dataset_sha256": json.loads((self.dir / "dataset_manifest.json").read_text())["source"]["sha256"],
                "split_hash": json.loads((self.dir / "splits.json").read_text())["hash"],
                "config_digest": self.store.get("config_digest"), "resources": pick.get("resources")}
-        (self.dir / "selection_manifest.json").write_text(json.dumps(man, indent=1, default=float))
+        write_json_atomic(self.dir / "selection_manifest.json", man, indent=1, default=float)
         return man
     def _freeze_forecast(self, pick, t, cand, ds) -> dict:
         from . import forecasting
@@ -252,7 +267,7 @@ class ReleaseMixin:
                "dataset_sha256": json.loads((self.dir / "dataset_manifest.json").read_text())["source"]["sha256"],
                "split_hash": json.loads((self.dir / "splits.json").read_text())["hash"],
                "config_digest": self.store.get("config_digest"), "resources": pick.get("resources")}
-        (self.dir / "selection_manifest.json").write_text(json.dumps(man, indent=1, default=float))
+        write_json_atomic(self.dir / "selection_manifest.json", man, indent=1, default=float)
         return man
     def _calibration(self, t, ds, ad, pipe, cal_part, cand) -> dict | None:
         """N7: calibration constants from out-of-fold predictions of the frozen configuration (classification,
@@ -381,7 +396,7 @@ class ReleaseMixin:
                    "generalization_gap": (prim - man["dev_primary"]) if prim is not None else None,
                    "per_group": ev["per_group"], "worst_group": None, "bootstrap_by_group": None,
                    "anomaly": ev.get("anomaly")}
-            out.write_text(json.dumps(res, indent=1, default=float))
+            write_json_atomic(out, res, indent=1, default=float)
             (self.dir / "predictions_test.json").write_text(json.dumps({"id": ev["ids"], "pred": ev["pred"]}, default=float))
             self.write_report(res)
             return res
@@ -460,7 +475,7 @@ class ReleaseMixin:
                "bootstrap_by_group": M.group_bootstrap(task, ex.y, pred_q if use_q else pred, ex.groups, self.primary, n_cls, rul)
                if task != "anomaly_detection" else None,
                "classes": ds.classes, **extra}
-        out.write_text(json.dumps(res, indent=1, default=float))
+        write_json_atomic(out, res, indent=1, default=float)
         (self.dir / "predictions_test.json").write_text(json.dumps(
             {"id": ex.ids.tolist(), "y": np.asarray(ex.y).tolist(), "pred": pred.tolist()}, default=float))
         self.write_report(res)

@@ -68,7 +68,14 @@ def ece(p: np.ndarray, y: np.ndarray, bins: int = 10) -> float:
 
 
 def classification(p: np.ndarray, y: np.ndarray, groups=None) -> dict:
-    p, y = np.asarray(p, np.float64), np.asarray(y, np.int64)
+    from .metrics import _proba
+    y = np.asarray(y, np.int64).reshape(-1)
+    k = max(np.asarray(p).shape[1] if np.asarray(p).ndim == 2 else 2, int(y.max()) + 1 if len(y) else 0)
+    p, _ = _proba(p, len(y), k)               # finite rows that sum to 1 (NaN rows: uniform)
+    if len(y) < 2:
+        return {"method": "temperature", "temperature": 1.0, "ece_raw": None, "ece_calibrated": None,
+                "nll_raw": None, "nll_calibrated": None, "n": int(len(y)),
+                "fitted_on": "too few out-of-fold predictions: not calibrated (T = 1)"}
     T = fit_temperature(p, y)
     # 2-fold cross-fit for an honest before / after report (split by group when groups exist)
     idx = np.arange(len(y))
@@ -95,7 +102,12 @@ def classification(p: np.ndarray, y: np.ndarray, groups=None) -> dict:
 
 # ---- regression -------------------------------------------------------------------------------------------------
 def regression(residual_abs: np.ndarray, alpha: float, gamma: float, groups=None) -> dict:
-    r = np.asarray(residual_abs, np.float64)
+    r = np.asarray(residual_abs, np.float64).reshape(-1)
+    r = r[np.isfinite(r)]                     # a non-finite residual (a broken prediction) cannot calibrate anything
+    if not len(r):
+        return {"method": "split_conformal", "alpha": alpha, "q": float("inf"), "adaptive_gamma": gamma,
+                "calibrated": False, "dev_coverage_crossfit": None, "n": 0,
+                "residual_quantiles": [float("inf")] * 40, "assumption": "no finite residuals: not calibrated"}
     q = conformal_quantile(r, 1 - alpha)
     # cross-fitted coverage on the development data (half -> other half)
     a = np.arange(len(r)) % 2 == 0
@@ -149,7 +161,8 @@ def anomaly_threshold(normal_scores: np.ndarray, far: float) -> dict:
     """Conformal threshold: P(normal score > threshold) <= far for exchangeable normal data. With fewer than
     1/far - 1 calibration examples that level is unreachable: the threshold is then the largest calibration score and
     the guaranteed bound is 1 / (n + 1), reported as `far_bound` (never silently claimed as the target)."""
-    v = np.asarray(normal_scores, np.float64)
+    v = np.asarray(normal_scores, np.float64).reshape(-1)
+    v = v[~np.isnan(v)]                       # a NaN score carries no information about the normal range
     n = len(v)
     thr = conformal_quantile(v, 1 - far)
     out = {"method": "conformal_quantile", "far_target": far, "threshold": thr, "n_normal": int(n), "far_bound": far,

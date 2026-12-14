@@ -72,8 +72,10 @@ def _conv9(x: np.ndarray, d: int, pad: int, taps) -> np.ndarray:
 
 
 def to_counts(X: np.ndarray, q: float) -> np.ndarray:
-    """Integer MiniRocket's input: normalised windows on an int16 grid of q counts per unit (int64 for the sums)."""
-    return np.clip(np.round(np.asarray(X, np.float64) * q), -32768, 32767).astype(np.int64)
+    """Integer MiniRocket's input: normalised windows on an int16 grid of q counts per unit (int64 for the sums).
+    NaN (a missing sample at inference) counts as 0, +-inf saturates: never an undefined integer cast."""
+    v = np.nan_to_num(np.asarray(X, np.float64) * q, nan=0.0, posinf=32767.0, neginf=-32768.0)
+    return np.clip(np.round(v), -32768, 32767).astype(np.int64)
 
 
 def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "float", mix: str = "unit",
@@ -93,6 +95,8 @@ def minirocket_fit(X: np.ndarray, n_features: int, seed: int, arith: str = "floa
     q = None
     if arith == "int":
         m = float(np.max(np.abs(X))) if np.size(X) else 0.0
+        if not np.isfinite(m):
+            raise ValueError("MiniRocket integer arithmetic needs finite windows (NaN or infinite values found)")
         q = 32767.0 / (1.25 * m) if m > 0 else 1.0
         X = to_counts(X, q)
     else:

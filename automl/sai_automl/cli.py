@@ -16,6 +16,8 @@ def _print(obj):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="automl", description="AutoML research engine (sai_automl)")
     ap.add_argument("--root", default="runs", help="study directory root (default ./runs)")
+    ap.add_argument("--data-root", help="keep data paths of a config inside this directory "
+                                         "(default: $SAI_AUTOML_DATA_ROOT, else unrestricted)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("validate", "run"):
         sp = sub.add_parser(name)
@@ -44,10 +46,10 @@ def main(argv=None):
     from .study import Study, StudyError, open_study
     try:
         if a.cmd == "validate":
-            cfg = C.load(a.config)
+            cfg = C.load(a.config, data_root=a.data_root)
             _print({"ok": True, "study": cfg["study"], "digest": C.digest(cfg)})
         elif a.cmd == "run":
-            st = Study.create(C.load(a.config), a.root)
+            st = Study.create(C.load(a.config, data_root=a.data_root), a.root)
             _print(st.run())
         elif a.cmd == "bench":
             from . import bench

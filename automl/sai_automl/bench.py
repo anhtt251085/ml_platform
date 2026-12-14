@@ -105,6 +105,13 @@ def _installed(system: str) -> str | None:
     return None
 
 
+def safe_name(name) -> str:
+    """A suite dataset name as a file name: letters, digits, _ and - only (a name like '../../x' cannot write
+    outside the output directory)."""
+    s = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "_-") else "_" for ch in str(name))[:80]
+    return s.strip("_") or "dataset"
+
+
 def resolve(d: dict, seed: int, out: Path) -> dict:
     """A suite dataset -> {handle, data, protocol, task, source} (builtin, public archive or local file)."""
     from . import public
@@ -113,7 +120,7 @@ def resolve(d: dict, seed: int, out: Path) -> dict:
                 "task": d["builtin"], "source": {"archive": "builtin synthetic", "name": d["builtin"]}}
     if d.get("ucr"):
         p_ = public.ucr(d["ucr"])
-        man = out / "manifests" / f"{d['name']}.csv"
+        man = out / "manifests" / f"{safe_name(d['name'])}.csv"
         man.parent.mkdir(parents=True, exist_ok=True)
         man.write_text("unit,partition\n" + "\n".join(f"{u},{v}" for u, v in p_["manifest"].items()) + "\n")
         return {"handle": p_["handle"], "data": {"handle": True}, "task": d.get("task") or p_["task"],
@@ -128,7 +135,7 @@ def resolve(d: dict, seed: int, out: Path) -> dict:
             public.m4(d["m4"], int(d.get("series", 50)))
         prot = dict(p_.get("protocol") or {})
         if p_.get("manifest"):
-            man = out / "manifests" / f"{d['name'].replace(' ', '_')}.csv"
+            man = out / "manifests" / f"{safe_name(d['name'])}.csv"
             man.parent.mkdir(parents=True, exist_ok=True)
             man.write_text("unit,partition\n" + "\n".join(f"{u},{v}" for u, v in p_["manifest"].items()) + "\n")
             prot.update(test="manifest", split_manifest=str(man.resolve()))

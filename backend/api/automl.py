@@ -73,48 +73,73 @@ class AutoMLPreviewIn(BaseModel):
 def automl_preview(body: AutoMLPreviewIn, u: dict = Depends(auth.require("research"))):
     """Before a study starts: the candidate families it would try (defaults-stage order and configuration), each
     with its pre-screen board fit and an accuracy prior from the benchmark (backend/automl_preview)."""
+    import math
+    import shutil
+    import tempfile
+
     from .. import automl_bridge, automl_preview as ap
     d = _ds(body.dataset_id, u)
-    try:
-        h, task = automl_bridge.handle_for(body.dataset_id, d)
+    try:                                      # shapes and classes from meta.json: the samples are never read here
+        h, task = automl_bridge.light_handle(body.dataset_id, d)
     except (ValueError, data.DataError) as e:
-        _bad(e)
+        _bad(automl_bridge.scrub(e))
     cons = {k: v for k, v in (body.constraints or {}).items() if v}
     bad = [k for k, v in cons.items() if k not in ("max_ram_bytes", "max_flash_bytes", "max_latency_ms", "max_params")
-           or not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0]
+           or not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v <= 0]
     if bad:
         raise HTTPException(400, f"constraints: unknown or not a positive number: {', '.join(map(str, bad))[:200]}")
-    return ap.preview(h, task, body.targets, cons, body.models, body.deployable_only,
-                      workdir=config.DATA_DIR / "automl_preview" / str(u.get("org_id") or "default"))
+    models = list(dict.fromkeys(body.models)) if body.models else None      # each candidate once
+    if models and len(models) > automl_bridge.LIMITS["models"]:
+        raise HTTPException(400, f"models: at most {automl_bridge.LIMITS['models']}")
+    targets = list(dict.fromkeys(t for t in body.targets if t in sai_engine.MCU_TARGETS))
+    base = config.DATA_DIR / "automl_preview" / str(u.get("org_id") or "default")
+    base.mkdir(parents=True, exist_ok=True)
+    wd = Path(tempfile.mkdtemp(prefix="pv_", dir=base))   # one directory per request, removed after it
+    try:
+        return ap.preview(h, task, targets, cons, models, body.deployable_only, workdir=wd)
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
 
 
 @app.post("/api/automl/studies")
 def automl_start(body: AutoMLIn, u: dict = Depends(auth.require("research"))):
     from .. import automl_bridge
     d = _ds(body.dataset_id, u)
-    try:
-        h, task = automl_bridge.handle_for(body.dataset_id, d)
+    try:                                      # the task from meta.json: the samples are read by the job, not here
+        h, task = automl_bridge.light_handle(body.dataset_id, d)
     except (ValueError, data.DataError) as e:
-        _bad(e)
+        _bad(automl_bridge.scrub(e))
     if body.preset not in ("smoke", "standard", "thorough"):
         raise HTTPException(400, "preset: smoke, standard or thorough")
-    targets = [t for t in body.targets if t in sai_engine.MCU_TARGETS]
+    targets = list(dict.fromkeys(t for t in body.targets if t in sai_engine.MCU_TARGETS))
+    if body.models:
+        body.models = list(dict.fromkeys(body.models))
+    # round 21: bounds that hold for every plan (the plan's own bounds clamp further below)
+    bad = automl_bridge.check_request(body.model_dump())
+    if bad:
+        raise HTTPException(400, "; ".join(bad)[:800])
     commercial.check_automl(u)                    # studies per month of the plan
     body.max_trials, body.max_minutes, body.seeds = commercial.automl_bounds(u, body.max_trials, body.max_minutes,
                                                                              body.seeds)
     p = body.model_dump()
     p["targets"] = targets
+    p["_drafts"] = auth.has(u, "studio")          # draft model-pool templates: Model Studio only
     try:
         automl_bridge.engine().validate(automl_bridge.study_config("job_validation", {**p, "_org": u["org_id"], "_template": store.template(d.get("template") or "") or {}}, task))
         customs, skipped = automl_bridge.custom_models({**p, "_org": u["org_id"]}, task)
     except Exception as e:                    # noqa: BLE001 - ConfigError lists every problem
-        _bad(e)
+        _bad(automl_bridge.scrub(e))
     if (body.architectures or body.templates or body.custom_specs) and not customs:
         raise HTTPException(400, "none of the chosen architectures builds on this dataset: "
                                  + "; ".join(f"{s['name']}: {s['reason']}" for s in skipped)[:600])
     with _one_start():
         _busy(pipeline.active_jobs("automl", lambda q: q.get("dataset_id") == body.dataset_id, u["org_id"]),
               "an AutoML study on this dataset")
+        active = pipeline.active_jobs("automl", lambda q: True, u["org_id"])
+        cap = automl_bridge.max_active_per_org()
+        if len(active) >= cap and not u.get("staff"):     # shared workers: one tenant cannot fill them
+            raise HTTPException(429, f"your organisation already has {len(active)} AutoML studies queued or running "
+                                     f"(at most {cap} at once); wait for one to finish or cancel one")
         j = pipeline.create("automl", {**p, "template_id": d.get("template")}, org_id=u["org_id"], user_id=u["id"])
     auth.audit(u, "automl_started", j["id"], {"dataset": body.dataset_id, "preset": body.preset,
                                                "architectures": [m["options"]["name"] for m in customs]})
@@ -129,6 +154,22 @@ def _automl_job(jid: str, u: dict) -> dict:
     return j
 
 
+def _study(jid: str):
+    """The engine study of a job, or 409 while it has none (queued, or failed before its split)."""
+    from .. import automl_bridge
+    try:
+        return automl_bridge.open_study(jid)
+    except Exception:                         # noqa: BLE001 - StudyError: no study (yet) at this job
+        raise HTTPException(409, "the study has no results yet (it is queued, or it failed before its data "
+                                 "split; see the job's error)") from None
+
+
+def _err(e: Exception, code: int = 400):
+    """An engine error as the customer sees it: the reason, without server paths."""
+    from .. import automl_bridge
+    raise HTTPException(code, automl_bridge.scrub(e)[:1000]) from None
+
+
 @app.get("/api/automl/studies")
 def automl_list(u: dict = Depends(auth.require("research"))):
     return [_strip_paths(j) for j in pipeline.list_jobs("automl", org_id=auth.scope(u))]
@@ -140,18 +181,23 @@ def automl_get(jid: str, u: dict = Depends(auth.require("research"))):
     j = _automl_job(jid, u)
     out = {"job": {k: j.get(k) for k in ("id", "status", "stage", "progress", "error", "params", "created")}}
     try:
-        st = automl_bridge.open_study(jid)
+        st = _study(jid)
     except Exception:                         # noqa: BLE001 - not created yet (queued) or failed before the split
         return out
     import json as _json
     out.update(status=st.status(), leaderboard=st.leaderboard(), objectives=st.objectives,
-               trials=[{k: t[k] for k in ("id", "stage", "candidate", "config", "status", "reason")}
+               trials=[{k: t[k] for k in ("id", "stage", "candidate", "config", "status")}
+                       | {"reason": automl_bridge.scrub(t["reason"]) if t["reason"] else t["reason"]}
                        | {"primary": (t["result"] or {}).get("primary"), "primary_std": (t["result"] or {}).get("primary_std"),
                           "cost": (t["result"] or {}).get("cost")} for t in st.store.trials()],
                splits=_json.loads((st.dir / "splits.json").read_text()),
                dataset=_json.loads((st.dir / "dataset_manifest.json").read_text()),
                environment=_json.loads((st.dir / "environment.json").read_text()))
     out["packages"] = automl_bridge.packages(jid)
+    # FAILED / CANCELLED / PAUSED: why (round 21), without server paths
+    if out["status"].get("state_reason"):
+        out["status"]["state_reason"] = automl_bridge.scrub(out["status"]["state_reason"])
+    out["ended_reason"] = st.store.get("ended_reason") or out["status"].get("state_reason")
     # display names of the study's custom architectures (library / pool / custom specs)
     out["candidate_names"] = {m["id"]: (m.get("options") or {}).get("name") for m in st.cfg.get("models") or []
                               if isinstance(m, dict) and (m.get("options") or {}).get("name")}
@@ -166,15 +212,15 @@ def automl_get(jid: str, u: dict = Depends(auth.require("research"))):
 
 @app.post("/api/automl/studies/{jid}/freeze")
 def automl_freeze(jid: str, body: dict | None = None, u: dict = Depends(auth.require("research"))):
-    from .. import automl_bridge
     j = _automl_job(jid, u)
     if j["status"] != "succeeded":
-        raise HTTPException(409, "the study is still running")
-    st = automl_bridge.open_study(jid)
+        raise HTTPException(409, "the study is still running" if j["status"] in ("queued", "running")
+                            else f"the study did not finish ({j['status']})")
+    st = _study(jid)
     try:
         man = st.freeze((body or {}).get("trial"))
     except Exception as e:                    # noqa: BLE001 - StudyError with the reason
-        _bad(e)
+        _err(e)
     auth.audit(u, "automl_frozen", jid, {"trial": man["trial"], "candidate": man["candidate"]})
     return man
 
@@ -185,10 +231,7 @@ def automl_pareto(jid: str, u: dict = Depends(auth.require("research"))):
     target, the non-dominated fronts, the board budget lines and which point the study picked and why."""
     from .. import automl_bridge
     j = _automl_job(jid, u)
-    try:
-        st = automl_bridge.open_study(jid)
-    except Exception:                         # noqa: BLE001 - not created yet (queued) or failed before the split
-        raise HTTPException(409, "the study has no results yet") from None
+    st = _study(jid)
     import json as _json
     f = st.dir / "selection_manifest.json"
     out = automl_bridge.pareto(st, _json.loads(f.read_text()) if f.exists() else None)
@@ -199,22 +242,20 @@ def automl_pareto(jid: str, u: dict = Depends(auth.require("research"))):
 @app.post("/api/automl/studies/{jid}/evaluate")
 def automl_evaluate(jid: str, u: dict = Depends(auth.require("research"))):
     """Open the sealed test set once, for the frozen selection."""
-    from .. import automl_bridge
     _automl_job(jid, u)
-    st = automl_bridge.open_study(jid)
+    st = _study(jid)
     try:
         res = st.evaluate_sealed()
     except Exception as e:                    # noqa: BLE001
-        raise HTTPException(409, str(e)) from None
+        _err(e, 409)
     auth.audit(u, "automl_test_opened", jid, {"primary": res.get("primary")})
     return res
 
 
 @app.get("/api/automl/studies/{jid}/report")
 def automl_report(jid: str, u: dict = Depends(auth.require("research"))):
-    from .. import automl_bridge
     _automl_job(jid, u)
-    st = automl_bridge.open_study(jid)
+    st = _study(jid)
     st.write_report()
     return FileResponse(st.dir / "report.html", media_type="text/html")
 
@@ -225,7 +266,7 @@ def automl_ensemble_package(jid: str, body: dict | None = None, u: dict = Depend
     the multi-model build (one shared workspace) starts by itself when they have all finished."""
     from .. import automl_bridge, multimodel
     _automl_job(jid, u)
-    st = automl_bridge.open_study(jid)
+    st = _study(jid)
     if not (st.dir / "selection_manifest.json").exists():
         raise HTTPException(409, "freeze the selection first")
     import json as _json
@@ -255,15 +296,14 @@ def automl_c_package(jid: str, u: dict = Depends(auth.require("research"))):
     """The frozen on-device forecaster as C (runtime, model header, example, test vectors), verified on the host."""
     import json as _json
 
-    from .. import automl_bridge
     j = _automl_job(jid, u)
-    st = automl_bridge.open_study(jid)
+    st = _study(jid)
     if not (st.dir / "selection_manifest.json").exists():
         raise HTTPException(409, "freeze the selection first")
     try:
         r = st.export("c")
     except Exception as e:                    # noqa: BLE001 - StudyError: not an on-device forecaster
-        _bad(e)
+        _err(e)
     # the package of record: jobs/<id>/package.zip (approvals, downloads, board runs as for SAI packages)
     import io
     import zipfile
@@ -326,7 +366,7 @@ def automl_forecasts(jid: str, series: str | None = None, u: dict = Depends(auth
     """Forecast view of a frozen forecasting study: history, forecast + interval, bank member, test after opening."""
     from .. import automl_bridge
     j = _automl_job(jid, u)
-    st = automl_bridge.open_study(jid)
+    st = _study(jid)
     if st.cfg["task"] != "forecasting":
         raise HTTPException(400, "not a forecasting study")
     if not (st.dir / "selection_manifest.json").exists():
@@ -358,9 +398,8 @@ def automl_packages(jid: str, u: dict = Depends(auth.require("research"))):
 
 @app.get("/api/automl/studies/{jid}/explain")
 def automl_explain(jid: str, u: dict = Depends(auth.require("research"))):
-    from .. import automl_bridge
     _automl_job(jid, u)
-    return {"text": automl_bridge.open_study(jid).explain()}
+    return {"text": _study(jid).explain()}
 
 
 @app.get("/api/automl/studies/{jid}/label-issues")
@@ -369,13 +408,13 @@ def automl_label_issues(jid: str, u: dict = Depends(auth.require("research"))):
     `row` is the window index in the study's dataset."""
     from .. import automl_bridge
     j = _automl_job(jid, u)
-    st = automl_bridge.open_study(jid)
+    st = _study(jid)
     try:
         automl_bridge.engine()
         from sai_automl import datacentric
         out = datacentric.label_issues(st, limit=200)
     except ValueError as e:
-        raise HTTPException(409, str(e)) from None
+        _err(e, 409)
     out["dataset_id"] = j["params"]["dataset_id"]
     return out
 
@@ -426,7 +465,7 @@ def automl_project(jid: str, body: dict | None = None, u: dict = Depends(auth.re
     packaged by the normal pipeline (SAI-deployable families only)."""
     from .. import automl_bridge
     j = _automl_job(jid, u)
-    st = automl_bridge.open_study(jid)
+    st = _study(jid)
     if not (st.dir / "selection_manifest.json").exists():
         raise HTTPException(409, "freeze the selection first")
     import json as _json
