@@ -11,6 +11,7 @@ from ..web import _bad, _job, _own, app
 from .datasets import _tpl
 
 # ---- recordings: labelling tool and live capture ------------------------------------------------------------------
+MAX_RECORDING_CSV = recordings.MAX_VALUES * 4     # what was read before (then silently cut); now a clear 413
 def _rec(rid: str, u: dict) -> dict:
     r = recordings.get(rid)
     if not r:
@@ -28,7 +29,10 @@ def recording_list(u: dict = Depends(auth.current)):
 async def recording_upload(file: UploadFile = File(...), name: str | None = Form(None),
                            sample_rate: float | None = Form(None), licence: str = Form("unknown"),
                            template_id: str | None = Form(None), u: dict = Depends(auth.current)):
-    raw = await file.read(recordings.MAX_VALUES * 4)
+    raw = await file.read(MAX_RECORDING_CSV + 1)
+    if len(raw) > MAX_RECORDING_CSV:          # refused, never silently cut (a cut file imports a partial signal)
+        raise HTTPException(413, f"a recording CSV is at most {MAX_RECORDING_CSV // (1 << 20)} MB; import larger "
+                                 "signals through a connector or split the file")
     try:
         r = await run_in_threadpool(recordings.from_csv, raw, u["org_id"], u["id"], name or file.filename or "recording",
                                     sample_rate, licence, template_id)

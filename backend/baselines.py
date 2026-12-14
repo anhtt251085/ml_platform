@@ -158,14 +158,26 @@ def _measured_path(job_id: str):
 
 
 def save_measured(job_id: str, target: str, m: dict) -> dict:
+    import math
+    import os
     p = _measured_path(job_id)
-    cur = json.loads(p.read_text()) if p.exists() else {}
+    try:
+        cur = json.loads(p.read_text()) if p.exists() else {}
+    except ValueError:                                  # a damaged file is replaced, not a failing page
+        cur = {}
+    if not isinstance(cur, dict):
+        cur = {}
     clean = {k: (float(m[k]) if m.get(k) not in (None, "") else None) for k in ("ram", "flash", "latency_ms", "cycles")}
+    for k, v in clean.items():                          # NaN / inf / negative would break the comparison (and JSON)
+        if v is not None and (not math.isfinite(v) or v < 0 or v > 1e15):
+            raise ValueError(f"{k} must be a finite number >= 0")
     clean["runtime"] = str(m.get("runtime") or "TFLM")[:60]
     clean["note"] = str(m.get("note") or "")[:300]
     cur[target] = clean
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cur, indent=1))
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{id(cur):x}.tmp")   # atomic: a reader never sees half a file
+    tmp.write_text(json.dumps(cur, indent=1))
+    os.replace(tmp, p)
     return cur
 
 
@@ -178,7 +190,11 @@ def compare(res: dict, job_id: str | None = None, targets: list[str] | None = No
         raise ValueError("TFLM comparison is for SAI Core (CNN) models; TFLM's LSTM support is a different runtime path")
     measured = {}
     if job_id and _measured_path(job_id).exists():
-        measured = json.loads(_measured_path(job_id).read_text())
+        try:
+            measured = json.loads(_measured_path(job_id).read_text())
+        except ValueError:
+            measured = {}
+        measured = measured if isinstance(measured, dict) else {}
     rows = []
     for t in targets or sai_engine.MCU_TARGETS:
         cands = [c for c in v["plans"]["candidates"] if c["target"] == t and c.get("fits", True)] if v.get("plans") else []

@@ -13,8 +13,8 @@ QEMU, not on a board); packages made this way say so.
 from __future__ import annotations
 
 import json
+import logging
 import shutil
-import subprocess
 import time
 from pathlib import Path
 
@@ -23,6 +23,7 @@ import numpy as np
 from . import config, sai_engine
 
 LAUNCHER = str(config.ROOT / "bin" / "sai-front")
+log = logging.getLogger(__name__)
 GOAL_OBJECTIVE = {"fastest": "fast", "min-ram": "min-ram", "min-flash": "balanced", "balanced": "balanced",
                   "accuracy": "balanced"}
 
@@ -58,24 +59,32 @@ def write_data(path: Path, x: np.ndarray, y: np.ndarray | None, task: str):
 def compile(model: Path, target: str, out: Path, data: Path, test: Path | None, objective: str,
             ram_limit: int | None = None, timeout: int = 1200) -> dict:
     """Run the front end for one board; returns {report, compile_report, library}. Raises sai_engine.SaiFailure."""
+    if not available():
+        raise sai_engine.SaiUnavailable(why_unavailable(), {"code": "sai.unavailable"})
+    sai_engine.check_model_file(model)
+    target = sai_engine._name("target", target, sai_engine.MCU_TARGETS + ("host-cpu",))
+    objective = sai_engine._name("objective", objective, tuple(set(GOAL_OBJECTIVE.values())))
     if out.exists():
         shutil.rmtree(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [LAUNCHER, "compile", str(model), "--target", target, "--output", str(out), "--data", str(data),
+    P = sai_engine._path_arg
+    cmd = [LAUNCHER, "compile", P(model), "--target", target, "--output", P(out), "--data", P(data),
            "--objective", objective, "--format", "json"]
     if test:
-        cmd += ["--test-data", str(test)]
+        cmd += ["--test-data", P(test)]
     if ram_limit:
-        cmd += ["--ram-limit", str(int(ram_limit))]
+        cmd += ["--ram-limit", str(max(0, int(ram_limit)))]
     t0 = time.monotonic()
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=sai_engine._env(), cwd=out.parent)
+    try:                                       # bounded: own process group, caps, private cwd / TMPDIR, a slot
+        p = sai_engine.run_bounded(cmd, timeout, what=f"sai_front on {target}", slot=True,
+                                    watch_rss=True)          # it runs an AddressSanitizer harness
     finally:                                   # usage meter: a SAI compile of the running job
         from . import metering
         metering.note_compile(time.monotonic() - t0)
     rep_path = out / "sai-front-report.json"
     if p.returncode != 0 or not rep_path.exists():
         txt = (p.stdout or "") + (p.stderr or "")
+        log.warning("sai_front on %s exited %s: %s", target, p.returncode, txt[-4000:])
         reason = txt.strip().splitlines()[-1] if txt.strip() else f"exit {p.returncode}"
         from . import opgaps
         try:
@@ -87,7 +96,10 @@ def compile(model: Path, target: str, out: Path, data: Path, test: Path | None, 
                 opgaps.from_text(txt, "sai-front", target, model)
         except (ValueError, AttributeError):
             opgaps.from_text(txt, "sai-front", target, model)
-        raise sai_engine.SaiFailure(f"sai_front on {target}: {reason}", {"stdout": txt[-2000:]})
+        clean = sai_engine.scrub(txt)          # never the private compiler's paths, traceback frames or source
+        if "Traceback (most recent call last)" in txt or not str(reason).strip():
+            reason = (clean.strip().splitlines() or [f"exit {p.returncode}"])[-1]
+        raise sai_engine.SaiFailure(f"sai_front on {target}: {sai_engine.scrub(reason)}", {"stdout": clean[-2000:]})
     rep = json.loads(rep_path.read_text())
     lib = out / "library"
     cr = json.loads((lib / "compile-report.json").read_text()) if (lib / "compile-report.json").exists() else {}
@@ -189,8 +201,17 @@ int main(int argc, char **argv) {
 def io_quant(library: Path) -> dict:
     """Input / output quantization of a front-end library (from sai_xm_model.h)."""
     import re
-    h = (Path(library) / "sai_xm_model.h").read_text()
-    g = lambda k: float(re.search(rf"#define SAI_XM_{k} (\S+)", h).group(1).rstrip("u"))  # noqa: E731
+    try:
+        h = (Path(library) / "sai_xm_model.h").read_text()
+    except OSError:
+        raise sai_engine.SaiFailure("the XModels library has no sai_xm_model.h") from None
+
+    def g(k):
+        m = re.search(rf"#define SAI_XM_{k} (\S+)", h)
+        try:
+            return float(m.group(1).rstrip("uUfF"))
+        except (AttributeError, ValueError):
+            raise sai_engine.SaiFailure(f"the XModels library header has no usable SAI_XM_{k}") from None
     return {"input": {"scale": g("INPUT_SCALE"), "zero_point": int(g("INPUT_ZERO_POINT"))},
             "output": {"scale": g("OUTPUT_SCALE"), "zero_point": int(g("OUTPUT_ZERO_POINT"))},
             "input_bytes": int(g("INPUT_BYTES")), "output_bytes": int(g("OUTPUT_BYTES")),
@@ -200,22 +221,36 @@ def io_quant(library: Path) -> dict:
 def run_exact(library: Path, x_seq: np.ndarray, work: Path) -> tuple[np.ndarray, dict]:
     """Compile the library with the host C compiler and run every input through sai_xm_invoke.
     Returns (dequantized outputs [N, out], quantization)."""
+    library, work = Path(library).absolute(), Path(work).absolute()     # the processes run in a private cwd
     q = io_quant(library)
     work.mkdir(parents=True, exist_ok=True)
     (work / "harness.c").write_text(HARNESS)
     exe = work / "xm_eval"
     src = [str(Path(library) / "sai_xm_model.c"), str(work / "harness.c")]
-    p = subprocess.run([config.HOST_CC, "-O2", "-std=c99", "-I", str(library), *src, "-lm", "-o", str(exe)],
-                       capture_output=True, text=True)
+    try:
+        p = sai_engine.run_bounded([config.HOST_CC, "-O2", "-std=c99", "-I", str(library), *src, "-lm", "-o",
+                                    str(exe)], 300, what="host build of the XModels library")
+    except sai_engine.SaiUnavailable:
+        raise sai_engine.SaiUnavailable(f"no host C compiler ({config.HOST_CC}) on this server") from None
     if p.returncode:
-        raise sai_engine.SaiFailure("host build of the XModels library failed", {"stderr": p.stderr[-2000:]})
+        raise sai_engine.SaiFailure("host build of the XModels library failed: "
+                                    + " | ".join(sai_engine.scrub(p.stderr).splitlines()[-4:]), {"stderr": p.stderr[-2000:]})
     s, z = q["input"]["scale"], q["input"]["zero_point"]
+    if not (np.isfinite(s) and s > 0):
+        raise sai_engine.SaiFailure(f"XModels library has an invalid input scale {s!r}")
     xq = np.clip(np.rint(x_seq.reshape(len(x_seq), -1) / s) + z, -128, 127).astype(np.int8)
-    assert xq.shape[1] == q["input_bytes"], (xq.shape, q["input_bytes"])
+    if xq.shape[1] != q["input_bytes"]:
+        raise sai_engine.SaiFailure(f"input windows have {xq.shape[1]} values; the XModels library expects "
+                                    f"{q['input_bytes']}")
     xq.tofile(work / "in.bin")
-    r = subprocess.run([str(exe), str(work / "in.bin"), str(work / "out.bin")], capture_output=True, text=True)
+    (work / "out.bin").unlink(missing_ok=True)
+    r = sai_engine.run_bounded([str(exe), str(work / "in.bin"), str(work / "out.bin")],
+                               120 + 0.05 * len(xq), what="XModels library run")
     if r.returncode:
-        raise sai_engine.SaiFailure(f"XModels library run failed (exit {r.returncode})")
+        raise sai_engine.SaiFailure(f"XModels library run failed (exit {r.returncode})"
+                                    + (f": {sai_engine.scrub(r.stderr.strip().splitlines()[-1])}" if r.stderr.strip() else ""))
+    if not (work / "out.bin").is_file() or (work / "out.bin").stat().st_size != len(x_seq) * q["output_bytes"]:
+        raise sai_engine.SaiFailure("XModels library run produced an incomplete output")
     oq = np.fromfile(work / "out.bin", dtype=np.int8).reshape(len(x_seq), q["output_bytes"])
     return (oq.astype(np.float32) - q["output"]["zero_point"]) * q["output"]["scale"], q
 

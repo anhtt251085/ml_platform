@@ -334,8 +334,11 @@ def compatible(arch: dict, shape, task: str, n_out: int) -> dict:
 
 # ---- SAI verification ----------------------------------------------------------------------------------------------
 def checks(aid: str | None = None) -> dict:
-    """Latest SAI check per architecture and target: {arch_id: {target: row}}."""
-    q = "SELECT * FROM architecture_checks" + (" WHERE arch_id=?" if aid else "") + " ORDER BY checked"
+    """Latest SAI check per architecture and target: {arch_id: {target: row}}. Only those rows are read (round 22:
+    the whole check history was read per /api/architectures request); index architecture_checks_i serves it."""
+    q = ("SELECT a.* FROM architecture_checks a JOIN (SELECT arch_id, target, MAX(checked) AS m FROM architecture_checks"
+         + (" WHERE arch_id=?" if aid else "") + " GROUP BY arch_id, target) l"
+         " ON a.arch_id = l.arch_id AND a.target = l.target AND a.checked = l.m ORDER BY a.checked")
     with db.conn() as c:
         rows = [dict(r) for r in c.execute(q, (aid,) if aid else ())]
     out: dict = {}

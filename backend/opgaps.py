@@ -30,6 +30,8 @@ def _model_ops(model: str | Path | None) -> list[str]:
         p = Path(model) if model else None
         if not p or p.suffix.lower() != ".onnx" or not p.is_file():
             return []
+        from . import sai_engine
+        sai_engine.check_model_file(p)     # size / format first: never parse a huge or non-ONNX file in the worker
         import onnx
         m = onnx.load(str(p), load_external_data=False)
         return sorted(Counter(n.op_type for n in m.graph.node))

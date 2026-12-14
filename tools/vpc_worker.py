@@ -62,6 +62,17 @@ _toolenv.isolate("sai-vpc-")
 from backend import connectors  # noqa: E402
 
 VERSION = "1"
+MAX_ANSWER_BYTES = 16 << 20
+TASK_ID = re.compile(r"vpct_[0-9a-f]{1,32}")        # a task id names a URL path and (SAI_VPC_KEEP_DIR) a folder
+
+
+def valid_task(task) -> str | None:
+    """Why a claimed task cannot be handled (malformed answer), or None."""
+    if not isinstance(task, dict) or not isinstance(task.get("id"), str) or not TASK_ID.fullmatch(task["id"]):
+        return "malformed task (bad id)"
+    if not isinstance(task.get("connection"), dict) or not isinstance(task.get("payload"), dict):
+        return "malformed task (no connection or payload)"
+    return None
 
 
 class Platform:
@@ -80,7 +91,9 @@ class Platform:
                                      headers={"Authorization": f"Bearer {self.token}", "Content-Type": ctype,
                                               **(headers or {})})
         with urllib.request.urlopen(req, timeout=120) as r:
-            raw = r.read()
+            raw = r.read(MAX_ANSWER_BYTES + 1)      # a server answering without end cannot exhaust memory here
+            if len(raw) > MAX_ANSWER_BYTES:
+                raise ValueError(f"the platform's answer to {path} is larger than {MAX_ANSWER_BYTES} bytes")
             out = r.status, (json.loads(raw) if raw else None)
             hdr = r.headers
         if rotate:                      # expiry headers: rotate before the token expires (token file), or warn
@@ -138,6 +151,8 @@ def run_site_study(task: dict, raw: bytes, name: str, pf) -> dict:
     from sai_automl import profiler, site
     from sai_automl.study import Study
     p = task["payload"]
+    if not TASK_ID.fullmatch(str(task.get("id"))):         # it names the study folder under SAI_VPC_KEEP_DIR
+        raise ValueError("malformed task id")
     keep = os.environ.get("SAI_VPC_KEEP_DIR")
     work = Path(keep) / task["id"] if keep else Path(tempfile.mkdtemp(prefix="sai-site-"))
     work.mkdir(parents=True, exist_ok=True)
@@ -195,6 +210,13 @@ def handle(task: dict, table: dict, pf=None) -> tuple[str, object]:
     return "json", {"ok": False, "error": f"unknown task kind {task['kind']}"}
 
 
+def _backoff(delay: float) -> float:
+    """Sleep delay (+ up to 25 % jitter); the next delay doubles up to 60 s: never a hot loop."""
+    import random
+    time.sleep(delay * (1 + random.random() / 4))
+    return min(delay * 2, 60.0)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--server", required=True)
@@ -213,18 +235,19 @@ def main():
     pf = Platform(a.server, a.token, a.token_file)
     info = {"host": platform.node(), "worker": VERSION, "python": platform.python_version(),
             "connections_with_secrets": sorted(table)}
-    idle = 0
+    idle, delay = 0, 2.0
     while True:
         try:
             st, task = pf.call("/api/vpc/claim", json.dumps({"info": info}).encode())
+            delay = 2.0
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 sys.exit("the platform refused the token (disabled, expired or wrong)")
-            time.sleep(5)
+            delay = _backoff(delay)
             continue
-        except urllib.error.URLError as e:
-            print(f"platform unreachable: {e.reason}", file=sys.stderr)
-            time.sleep(10)
+        except Exception as e:                       # noqa: BLE001 - unreachable, timeout, garbled answer: back off
+            print(f"platform unreachable or answered badly: {type(e).__name__}: {e}", file=sys.stderr)
+            delay = _backoff(delay)
             continue
         if st == 204 or not task:
             if a.once:
@@ -233,6 +256,11 @@ def main():
             time.sleep(0.5 * idle)
             continue
         idle = 0
+        why = valid_task(task)
+        if why:
+            print(f"ignored a task: {why}", file=sys.stderr)
+            delay = _backoff(delay)
+            continue
         tid = task["id"]
         try:
             kind, out = handle(task, table, pf)

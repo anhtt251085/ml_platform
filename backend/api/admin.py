@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Response
 from pydantic import BaseModel
 from .. import auth, commercial, config, db, pipeline, ratelimit
 from ..web import _bad, app
@@ -22,14 +22,29 @@ class UserIn(BaseModel):
     org_id: str | None = None
 
 
+_NO_DEPLOYMENT = {"model": "none", "units": None, "contract": None}       # commercial.settings' default
+
+
 @app.get("/api/admin/orgs")
 def admin_orgs(u: dict = Depends(auth.require("org_admin"))):
-    rows = auth.orgs() if auth.has(u, "platform_admin") else [auth.org(u["org_id"])]
+    """Organisations with users, all-time usage and deployment rights: three grouped queries whatever the number
+    of organisations (round 22: three queries per organisation)."""
+    one = None if auth.has(u, "platform_admin") else u["org_id"]
+    w = " WHERE org_id=?" if one else ""
+    a = (one,) if one else ()
+    with db.conn() as c:
+        rows = [db.row(r) for r in c.execute("SELECT id, name, tier, created, branding FROM orgs"
+                                             + (" WHERE id=?" if one else "") + " ORDER BY created", a)]
+        users = {r[0]: r[1] for r in c.execute("SELECT org_id, COUNT(*) FROM users" + w + " GROUP BY org_id", a)}
+        usage: dict = {}
+        for r in c.execute("SELECT org_id, kind, SUM(qty), COUNT(*) FROM usage WHERE ts>=0" + w.replace("WHERE", "AND")
+                           + " GROUP BY org_id, kind", a):
+            usage.setdefault(r[0], {})[r[1]] = {"qty": round(r[2] or 0.0, 3), "events": r[3]}
     for r in rows:
-        r["usage"] = auth.usage(r["id"])
-        r["deployment"] = commercial.settings(r["id"])["deployment"]
-        r.pop("branding", None)
-        r["users"] = len(auth.users(r["id"]))
+        brand = db.uj(r.pop("branding", None), {}) or {}
+        r["usage"] = usage.get(r["id"], {})
+        r["deployment"] = brand["deployment"] if "deployment" in brand else dict(_NO_DEPLOYMENT)
+        r["users"] = users.get(r["id"], 0)
     return rows
 
 
@@ -86,9 +101,26 @@ def signing_key():
     return {"key_id": commercial.key_id(), "algorithm": "Ed25519", "public_key_pem": commercial.public_key_pem()}
 
 
+USERS_MAX = 1000
+
+
 @app.get("/api/admin/users")
-def admin_users(u: dict = Depends(auth.require("org_admin"))):
-    return auth.users(auth.scope(u))
+def admin_users(response: Response, limit: int = 500, offset: int = 0, org_id: str | None = None,
+                u: dict = Depends(auth.require("org_admin"))):
+    """Users, oldest first: `limit` (default 500, at most 1000) from `offset`; platform admins may narrow to one
+    `org_id`. The total is in the X-Total-Count header (the body stays a list)."""
+    scope = auth.scope(u)
+    if org_id and scope is None:
+        scope = org_id
+    limit, offset = max(1, min(limit, USERS_MAX)), max(0, offset)
+    q = " FROM users" + (" WHERE org_id=?" if scope else "")
+    a = (scope,) if scope else ()
+    with db.conn() as c:
+        total = c.execute("SELECT COUNT(*)" + q, a).fetchone()[0]
+        rows = [db.row(r) for r in c.execute("SELECT id, org_id, email, name, role, created, disabled" + q
+                                             + " ORDER BY created, id LIMIT ? OFFSET ?", (*a, limit, offset))]
+    response.headers["X-Total-Count"] = str(total)
+    return rows
 
 
 @app.post("/api/admin/users", dependencies=[Depends(ratelimit.per_user("user_create"))])

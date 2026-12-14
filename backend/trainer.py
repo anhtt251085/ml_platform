@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import time
 
 import numpy as np
@@ -77,6 +78,40 @@ def split(y, task, seed=0, frac=(0.7, 0.15, 0.15), groups=None, mode="auto"):
     out["split_mode"] = "recording" if modes and all(m == "recording" for m in modes) else \
         "mixed" if "recording" in modes else "window"
     return out
+
+
+def _train_mem_bytes() -> int:
+    """Memory budget of one training run's activations (SAI_PLATFORM_TRAIN_MEM_MB, default 2048)."""
+    try:
+        return int(float(os.environ.get("SAI_PLATFORM_TRAIN_MEM_MB", "") or 2048) * 1024 * 1024)
+    except ValueError:
+        return 2048 * 1024 * 1024
+
+
+def sample_bytes(spec: dict) -> int:
+    """Training memory per sample: every layer's output kept for backward plus its gradient (float32), with
+    headroom for the optimizer's temporaries."""
+    try:
+        rows = archspec.shapes(spec)
+    except Exception:                       # noqa: BLE001 - a net built outside a spec: no estimate
+        return 0
+    inp = spec["input"]
+    vals = sum(r["activation_bytes"] for r in rows) + inp["channels"] * inp["height"] * inp["width"]
+    return int(vals * 4 * 3)
+
+
+def predict(net, X, batch: int = 512) -> np.ndarray:
+    """net's outputs on X [N, ...] in batches (one forward of a whole split can need gigabytes), [N, n_out]."""
+    net.eval()
+    outs = []
+    with torch.no_grad():
+        for s in range(0, len(X), batch):
+            xb = X[s:s + batch]
+            xb = torch.from_numpy(np.ascontiguousarray(xb)) if isinstance(xb, np.ndarray) else xb
+            outs.append(net(xb.to(DEVICE)).cpu().reshape(len(xb), -1))
+    if not outs:
+        return np.zeros((0, 0), np.float32)
+    return torch.cat(outs).numpy()
 
 
 def norm_stats(X):
@@ -178,6 +213,13 @@ def train(spec, Xn, y, idx, task, epochs=30, lr=5e-3, batch=None, min_steps=1500
             m.generator = gen
     n_train = len(idx["train"])
     batch = cfg["batch_size"] or batch or int(min(64, max(16, n_train // 25)))
+    per = sample_bytes(spec)
+    if per and batch * per > _train_mem_bytes():
+        fit = max(1, _train_mem_bytes() // per)
+        log(f"  batch {batch} needs about {batch * per / 2**20:.0f} MB of activations; using batch {fit} "
+            "(the training memory budget)")
+        batch = int(fit)
+    eval_batch = int(max(1, min(512, _train_mem_bytes() // max(per // 3, 1)))) if per else 512
     epochs = int(cfg["epochs"])
     if cfg["extend_small_data"]:
         # small datasets need more passes: at least `min_steps` optimizer updates in total
@@ -227,15 +269,21 @@ def train(spec, Xn, y, idx, task, epochs=30, lr=5e-3, batch=None, min_steps=1500
         log(f"  distillation: alpha {kd_a:g} (blended targets; teacher fitted on the training split only)")
     best, best_state, bad = math.inf, None, 0
     history = []
+    last_check = time.time()
     for ep in range(epochs):
         if cancelled():
             raise InterruptedError("cancelled")
+        last_check = time.time()
         t0 = time.time()
         cur_lr = opt.param_groups[0]["lr"]
         net.train()
         perm = np.random.default_rng(ep + seed * 100003).permutation(idx["train"])
         tot = 0.0
         for s in range(0, len(perm), batch):
+            if time.time() - last_check > 2.0:      # a long epoch: cancel (and the job time limit) within seconds
+                last_check = time.time()
+                if cancelled():
+                    raise InterruptedError("cancelled")
             b = perm[s:s + batch]
             xb = Xt[b]
             if task != "anomaly":            # augmentation (training only): gain jitter, noise, time shift
@@ -261,8 +309,10 @@ def train(spec, Xn, y, idx, task, epochs=30, lr=5e-3, batch=None, min_steps=1500
         sched.step()
         net.eval()
         with torch.no_grad():
-            vo = net(Xt[idx["val"]])
-            vl = float(loss_fn(vo, yt[idx["val"]]))
+            vi = idx["val"]
+            vo = torch.cat([net(Xt[vi[s:s + eval_batch]]) for s in range(0, len(vi), eval_batch)]) if len(vi) \
+                else net(Xt[vi])
+            vl = float(loss_fn(vo, yt[vi]))
             vacc = float((vo.argmax(1) == yt[idx["val"]]).float().mean()) if task == "classification" else None
         if not math.isfinite(vl):
             log(f"  diverged at epoch {ep + 1}" + ("; keeping the best weights so far" if best_state else ""))

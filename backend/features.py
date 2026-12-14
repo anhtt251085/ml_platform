@@ -33,11 +33,27 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config
+from . import config, sai_engine
 
 SRC = config.ROOT / "frontends"
 _lib = None
 _lock = threading.Lock()
+
+
+BUILD_TIMEOUT = 300
+
+
+def _build(cmd: list, what: str):
+    """A host C build of the platform's own sources, bounded (sai_engine.run_bounded: timeout, process-group kill,
+    memory / file caps, job cancel). A timeout or a missing compiler is a RuntimeError; the output file is removed."""
+    try:
+        return sai_engine.run_bounded([str(c) for c in cmd], BUILD_TIMEOUT, what=what)
+    except sai_engine.SaiFailure as e:
+        Path(cmd[cmd.index("-o") + 1]).unlink(missing_ok=True)
+        raise RuntimeError(f"{what} failed: {e}") from None
+    except BaseException:
+        Path(cmd[cmd.index("-o") + 1]).unlink(missing_ok=True)
+        raise
 
 
 class _Cfg(ctypes.Structure):
@@ -266,12 +282,12 @@ def lib():
             so = config.DATA_DIR / f"libsai_features_{tag}.so"
             if not so.exists():          # unique per process / thread: concurrent builds never share a file
                 tmp = so.with_name(f"{so.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.so")
-                proc = subprocess.run([config.HOST_CC, "-O2", "-std=c11", "-fPIC", "-shared", "-ffp-contract=off",
-                                       "-I", str(SRC), str(SRC / "sai_features.c"), "-o", str(tmp), "-lm"],
-                                      capture_output=True, text=True)
+                proc = _build([config.HOST_CC, "-O2", "-std=c11", "-fPIC", "-shared", "-ffp-contract=off",
+                               "-I", str(SRC), str(SRC / "sai_features.c"), "-o", str(tmp), "-lm"],
+                              "feature front end build")
                 if proc.returncode:
                     tmp.unlink(missing_ok=True)
-                    raise RuntimeError("feature front end build failed: " + proc.stderr[-800:])
+                    raise RuntimeError(sai_engine.scrub("feature front end build failed: " + proc.stderr[-800:]))
                 os.replace(tmp, so)       # atomic: a reader sees no library or the whole one
             L = ctypes.CDLL(str(so))
             fp = ctypes.POINTER(ctypes.c_float)
@@ -368,6 +384,16 @@ def code_functions(fe: dict) -> tuple:
     return KIND_FUNCTIONS.get(kind, ())
 
 
+def _tool(cmd: list, timeout: float) -> subprocess.CompletedProcess:
+    """An MCU toolchain call for code_bytes, bounded; a tool that is missing, hangs (killed) or floods its output
+    counts as failed (exit 1), so the size is unknown. A job cancel propagates."""
+    try:
+        return sai_engine.run_bounded([str(c) for c in cmd], timeout, what=Path(str(cmd[0])).name,
+                                      max_stdout=8 << 20)
+    except sai_engine.SaiFailure:
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+
 def code_bytes(functions: tuple = ()) -> tuple[int | None, str]:
     """Flash of the front-end code a firmware links for these C functions: sai_features.c with a stub that keeps
     only them, linked for the MD6605 (riscv gcc -O2, as the harness builds it, --gc-sections; libgcc / libm helpers
@@ -389,15 +415,15 @@ def code_bytes(functions: tuple = ()) -> tuple[int | None, str]:
                                 "volatile sai_fn sai_keep[] = {" + ", ".join(f"(sai_fn){f}" for f in key) + "};\n"
                                 "int main(void) { return sai_keep[0] != 0; }\n")
                 elf = Path(d) / "k.elf"
-                p = subprocess.run([gcc, "-O2", "-std=c11", "-march=rv32imafc_zicsr", "-mabi=ilp32", "-ffunction-sections",
-                                    "-fdata-sections", "-I", str(SRC), str(stub), str(SRC / "sai_features.c"),
-                                    "-nostartfiles", "-Wl,-e,main", "-Wl,--gc-sections", "--specs=nano.specs",
-                                    "--specs=nosys.specs", "-lm", "-lgcc", "-o", str(elf)], capture_output=True, text=True)
+                p = _tool([gcc, "-O2", "-std=c11", "-march=rv32imafc_zicsr", "-mabi=ilp32", "-ffunction-sections",
+                           "-fdata-sections", "-I", str(SRC), str(stub), str(SRC / "sai_features.c"),
+                           "-nostartfiles", "-Wl,-e,main", "-Wl,--gc-sections", "--specs=nano.specs",
+                           "--specs=nosys.specs", "-lm", "-lgcc", "-o", str(elf)], BUILD_TIMEOUT)
                 if p.returncode == 0 and size and nm:
-                    r = subprocess.run([size, "-A", str(elf)], capture_output=True, text=True)
+                    r = _tool([size, "-A", str(elf)], 60)
                     sec = {ln.split()[0]: int(ln.split()[1]) for ln in r.stdout.splitlines()[2:]
                            if len(ln.split()) >= 2 and ln.split()[1].isdigit()}
-                    m = subprocess.run([nm, "-S", str(elf)], capture_output=True, text=True).stdout
+                    m = _tool([nm, "-S", str(elf)], 60).stdout
                     stub_b = sum(int(ln.split()[1], 16) for ln in m.splitlines()
                                  if len(ln.split()) == 4 and ln.split()[3] in ("main", "sai_keep"))
                     total = sum(v for k, v in sec.items() if k in (".text", ".rodata", ".srodata", ".data", ".sdata"))
@@ -405,10 +431,10 @@ def code_bytes(functions: tuple = ()) -> tuple[int | None, str]:
                 _CODE[key] = out
                 return out
             o = Path(d) / "f.o"
-            p = subprocess.run([gcc, "-Os", "-std=c11", "-march=rv32imfc", "-mabi=ilp32f", "-I", str(SRC), "-c",
-                                str(SRC / "sai_features.c"), "-o", str(o)], capture_output=True, text=True)
+            p = _tool([gcc, "-Os", "-std=c11", "-march=rv32imfc", "-mabi=ilp32f", "-I", str(SRC), "-c",
+                       str(SRC / "sai_features.c"), "-o", str(o)], BUILD_TIMEOUT)
             if p.returncode == 0 and size:
-                r = subprocess.run([size, str(o)], capture_output=True, text=True)
+                r = _tool([size, str(o)], 60)
                 try:
                     out = (int(r.stdout.splitlines()[1].split()[0]), "riscv gcc -Os text (whole sai_features.c)")
                 except (IndexError, ValueError):

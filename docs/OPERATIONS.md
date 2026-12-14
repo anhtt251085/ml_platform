@@ -87,6 +87,40 @@ the workers (priority above training), never in the API request; the run stays `
 - Pretrained / foundation candidates (patchcore, padim, chronos_bolt) are skipped with a reason when the host is
   offline (`SAI_AUTOML_OFFLINE` / `HF_HUB_OFFLINE`) and the weights are not cached.
 
+## SAI compiler processes on a shared worker (round 22)
+
+- Every SAI compiler / front-end run and the host build + run of XModels libraries go through
+  `sai_engine.run_bounded`: own process group (the whole group is killed on timeout, on job cancel within ~1 s, and
+  on exit), `SAI_COMPILE_MEMORY_MB` (8192, 0 = none; for the SAI tools themselves (`sai`, `sai_front`,
+  `sai-multimodel`) the resident memory of the whole process group, sampled every 0.5 s and killed above the cap,
+  because they run AddressSanitizer harnesses that cannot start under an address-space limit; for plain host
+  programs an address-space cap), `SAI_COMPILE_FILE_MB` (1024; largest file
+  a run may write), no core dumps, a CPU-time backstop, output in files (stdout above 64 MB is refused), and a
+  private working directory and `TMPDIR` under `$SAI_PLATFORM_DATA/tmp/proc-*` removed afterwards.
+- `SAI_MAX_PARALLEL` (default min(4, CPUs)) compile / explore / estimate / verify / certify processes run at once per
+  machine, across all worker processes (flock slots in `SAI_SLOT_DIR`, default `<tmp>/sai-platform-slots-<uid>`;
+  keep it on local disk). Others wait up to `SAI_SLOT_WAIT_SECONDS` (3600) and honour cancel while waiting. A slot
+  held by a worker that died names its compiler's process group; the next holder kills that orphan.
+- Models are checked before the compiler sees them: `.onnx` / `.tflite` only, non-empty, at most `SAI_MAX_MODEL_MB`
+  (256), ONNX protobuf / TFL3 header (`ModelRejected`). Targets, objectives, tiers, plan names and candidate ids are
+  checked against fixed sets / a plain-token pattern; paths go to the command line absolute.
+- The compiler gets no platform secrets (`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*_DB_URL`, `AWS_*` are dropped from its
+  environment) and runs with `PYTHONSAFEPATH=1`. Its output is scrubbed before a customer sees it: no Python
+  traceback frames or source lines, no gcc source excerpts, `SAI_REPO` paths shown as `<sai>`; the raw tail goes to
+  the server log (`backend.sai_engine`, WARNING).
+- SAI not installed: `SaiUnavailable` ("the SAI compiler is not installed on this server ..."); `/api/system` still
+  answers (`sai: unknown`).
+- The same bounds apply to the HIL toolchain and QEMU (`backend/hil.py`: harness gcc builds, `size`, the host
+  forecaster build and run), the bit-exact host runner (`exact_eval`), the C front-end / preprocessing library
+  builds and `code_bytes` (`features`, `preprocess`) and the multi-model plugin (`multimodel.run`, in its workload
+  directory). QEMU runs and multi-model `eval-bundle` / `compile` hold a compile slot, so they count against
+  `SAI_MAX_PARALLEL`; QEMU's UART output is capped at `SAI_QEMU_MAX_OUTPUT_MB` (16): firmware that prints forever
+  is stopped there ("printed more than N MB"), not at the timeout. HIL errors shown to customers are scrubbed.
+- Uploaded models (`/api/explorer/analyze`) get the model check at upload (400 "the uploaded model is not a valid
+  ONNX file", nothing kept); the operator-gap log checks a model the same way before `onnx.load`.
+- A job cancel during any of these runs is a `sai_engine.Cancelled` (an `InterruptedError`): the package job's
+  device check and front-end vectors and the archverify loop re-raise it instead of reporting it as an error.
+
 ## Keys with several machines
 
 - With `SAI_PLATFORM_DB_URL` or `SAI_PLATFORM_S3_BUCKET` set, keys are not generated per machine:
@@ -254,6 +288,58 @@ architecture library, model pool, board farm) with occasional dataset writes; th
 p50 / p95 / p99 and errors per endpoint and fails above a p95 or error-rate limit. Long work (training, SAI builds,
 board runs) runs on the workers and is sized by the job queue, not by this test.
 
+## Job queue bounds and fairness (round 22, `backend/jobqueue.py`, `backend/archspec.py`, `backend/trainer.py`)
+
+- `SAI_PLATFORM_JOB_MAX_S` (default 43200 = 12 h): wall-clock limit of one job attempt. Past it the job fails with
+  `JobTimeout: ...` at its next cancellation check (stage start, every training epoch and every ~2 s inside one).
+  A step that never checks (a hung library call) is ended by the job's heartbeat `JOB_GRACE_S` (300 s) later: the
+  job is marked failed and stops being kept alive; the stuck thread itself cannot be killed in-process, so restart
+  that worker process when its `workers` row keeps showing the failed job's id.
+- `SAI_PLATFORM_ORG_MAX_RUNNING` (default 4, 0 = off): running jobs per organisation. Independently of the cap, a
+  free worker takes the queued job of the organisation with the fewest running jobs first (after priority), so one
+  tenant's backlog never starves another. Platform jobs (no organisation) are not capped.
+- `SAI_PLATFORM_ORG_MAX_QUEUED` (default 500, 0 = off): queued jobs per organisation; more are refused with 429.
+- `SAI_PLATFORM_TRAIN_MEM_MB` (default 2048): activation memory of one training run; a larger batch is reduced
+  (logged). Validation and test outputs are computed in batches.
+- A job lost with its worker (crash, SIGKILL, OOM kill) is requeued once and fails as `worker lost twice` the
+  second time; a lost job whose cancel was requested ends `cancelled`, and a queued job with a cancel request is
+  never started.
+- Architecture specs (Studio templates, custom variants, What-if, fit checks) are refused up front past 128 layers,
+  16 M parameters, 4 G MACs or 8 M activation values per input (`archspec.MAX_*`), with stride 1..16, dilation
+  1..64 and dropout p in [0, 1).
+- Job ids are `[A-Za-z0-9][A-Za-z0-9_-]{0,63}` (they name the job directory); job log lines and job errors are
+  stored with server paths reduced to file names.
+
+## Board farm robustness (round 22)
+
+- **Leases.** A `running` board run without a result for 30 min fails and its board's failure count rises (three in
+  a row quarantine it). An agent polls for work only when idle, so a run still `running` on a board it reports in
+  such a poll was lost (agent restarted, claim answer lost): it is re-leased once (queued again, for any board if it
+  was an "any board" run), then failed with the reason. The board is freed at once.
+- **Results** are accepted once: the update is conditional on the run still running on that board, so replayed,
+  concurrent or late results (after a cancel, reap or reset) change nothing and answer 409. Counts must be finite and
+  non-negative (else dropped), outputs must be int8 rows (else dropped: the bit-exact check fails), text is scrubbed of
+  absolute paths. Registration (at most 64 boards, 4 KB per board) and health reports (1 KB per board) are checked:
+  400 instead of 500.
+- **Cancel:** `POST /api/boards/runs/{id}/cancel` (any member of the run's organisation) cancels a preparing (its build
+  job too), queued or running run (status `cancelled`, board freed, board time so far billed). A busy agent's heartbeat
+  (`heartbeat_only` + `run_id`) answers `cancelled: true`; the agent stops at its next step and posts nothing.
+- **Fair share:** among queued runs a board can take, the organisation with the fewest runs on boards goes first.
+- **Packages** are served only for the run the agent holds now, with `X-SAI-Package-SHA256`; the agent refuses a
+  package without it or with a mismatch, archives with absolute / `..` / link entries, more than 4096 files or 512 MB
+  unpacked, and package sources with absolute, `..`, computed (macro) includes, `#embed` or `.incbin`. Run ids from
+  the server must match `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}` (they name the work folder). Server answers are read up to
+  8 MB (JSON) / 256 MB (package). Every loop error backs off 2..60 s with jitter; a 4xx on a result is not retried.
+  The systemd unit (install.sh) adds NoNewPrivileges, PrivateTmp and ProtectSystem=full.
+- **VPC workers:** progress values and worker info are reduced to small scalars before storage (a cut JSON prefix
+  used to make the task and the org's listings unreadable); malformed results and unexpected import errors end the
+  task `failed` instead of leaving it running. The worker validates task ids (`vpct_<hex>`), bounds answers to 16 MB
+  and backs off on any error.
+- **Recordings:** a CSV upload over 200 MB is 413 (it used to be cut silently); CSV parser errors are 400; a CSV that
+  fails validation leaves no recording row; at most 5000 spans per request, 20000 per recording, 1000 labels;
+  a dataset cut from recordings is bounded to 100 M values before anything is allocated; a push racing a stop is
+  refused under the capture's file lock.
+
 ## Verification (this repository's checks)
 
 Measured in this repository's 4-core container (API, PostgreSQL 16 and the load generator on the same machine):
@@ -315,3 +401,116 @@ Measured in this repository's 4-core container (API, PostgreSQL 16 and the load 
   `db.exclusive()` (a PostgreSQL advisory lock or a file lock), tested with four processes starting together.
 - **Found and fixed by the PostgreSQL run:** text came back as bytes on a non-UTF8 database (now refused with a clear
   message); migrations were rolled back by an implicit transaction (now an explicit one on an autocommit connection).
+
+## Scale and load testing (round 22)
+
+Knobs (environment, per API or worker process):
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SAI_PLATFORM_DB_POOL` | 10 | PostgreSQL connections per process (max). Keep `processes x pool` below the server's `max_connections` (or use PgBouncer). |
+| `SAI_PLATFORM_DB_POOL_MIN` | 2 | Connections opened at start (capped at the pool size). |
+| `SAI_PLATFORM_DB_POOL_TIMEOUT` | 10 s | How long a request waits for a free connection. Then it gets **503 with `Retry-After`** (was a fixed 30 s, then a 500). |
+| `SAI_PLATFORM_DB_POOL_MAX_IDLE` / `_MAX_LIFETIME` | 600 s / 3600 s | Idle connections above the minimum are closed; every connection is replaced after its lifetime (min 60 s). |
+| `SAI_PLATFORM_DB_STATEMENT_TIMEOUT_MS` | 0 (off) | `statement_timeout` of pooled connections; a cancelled query answers 503. 30000 is a sensible value for API processes. |
+| `SAI_PLATFORM_DB_RETRY_AFTER` | 2 s | `Retry-After` of every 503 caused by the database (pool exhausted, SQLite locked, statement timeout, connection lost). |
+| `SAI_PLATFORM_API_THREADS` | 40 | Threads per API process for synchronous routes. More than the pool only queue on it. |
+
+The `db_pool` block of `/api/admin/health` (and `db.pool_stats()`) now also reports `timeouts`, `wait_ms` and
+`nested_connects` (unpooled connections opened by a `db.conn()` block inside another one).
+
+Several uvicorn processes in one container (`uvicorn --workers N`) are fine: the app now sets TCP_NODELAY itself.
+Before, each response on a kept-alive connection waited ~40 ms for the client's delayed ACK in that mode.
+
+### Running the scale test
+
+1. A scratch PostgreSQL 16 database (`CREATE DATABASE scale ENCODING 'UTF8' TEMPLATE template0`), then
+   `SAI_PLATFORM_DB_URL=... SAI_PLATFORM_SECRET_KEY=<fernet key> SAI_PLATFORM_DATA=<scratch dir>`.
+2. Seed it: `python tools/seed_scale.py seed --accounts accounts.csv` (defaults: 200 orgs, 2,000 users, 20,000
+   datasets, 200,000 finished jobs with 1M log lines, 1,000 packages, 20,000 board runs, 200,000 usage events;
+   about 10 s with COPY). Jobs are seeded finished, so no worker picks anything up.
+3. Start the API with no in-process workers: `SAI_PLATFORM_INPROC_WORKERS=0 SAI_PLATFORM_SIM_BOARDS=0
+   SAI_BIN=/nonexistent SAI_PLATFORM_RATE_LIMITS="login=100000/60,login_fail_ip=100000/900" uvicorn backend.app:app
+   --workers 4` (every load-test user signs in from one address, so the sign-in limits are raised).
+4. `python tools/load_test.py --url http://127.0.0.1:8000 --accounts accounts.csv --users 100 --seconds 60`
+   (reports RPS, p50/p95/p99 and status codes per endpoint; 429 = rate limited, 503 = database busy).
+5. Queue contention: `python tools/seed_scale.py claim-bench --workers 32 --jobs 2000` (add `--skip-locked` to
+   measure the proposed `FOR UPDATE SKIP LOCKED` claim).
+
+Measured on a shared 4-core machine (4 uvicorn workers, 100 users, 60 s, reads only, same seed):
+
+| | RPS | p50 | p95 | p99 | errors |
+|---|---|---|---|---|---|
+| before round 22 | 129 | 690 ms | 1339 ms | 1741 ms | 0 |
+| after | 400 | 206 ms | 484 ms | 701 ms | 0 |
+
+Job claim, 32 workers / 2,000 queued jobs: current claim 149 claims/s, 3,145 lost races, p50 60 ms; with
+`FOR UPDATE SKIP LOCKED` 1,506 claims/s, no lost races, p50 20 ms.
+
+## List paging and the PostgreSQL job claim (round 22 follow-ups)
+
+Job claim on PostgreSQL: one `UPDATE ... FOR UPDATE SKIP LOCKED` statement (SQLite keeps its select-then-update).
+Fairness and `SAI_PLATFORM_ORG_MAX_RUNNING` are unchanged (priority, then the organisation with the fewest running
+jobs, then age, over the 500 oldest claimable jobs); the cap stays exact under concurrent workers (claims of one
+organisation are re-counted under an advisory lock and undone when over). `seed_scale.py claim-bench --workers 32
+--jobs 2000` (PostgreSQL 16, 200,000 seeded jobs, same 4-core machine): 170 claims/s, 730 lost races, p50 128 ms
+before; 440-470 claims/s, no lost races, p50 66-71 ms after. With tenants (50 organisations, cap 4, jobs finished as
+claimed): 161 -> 286 jobs/s, the cap never exceeded.
+
+List endpoints (new query parameters; the response shapes are unchanged, a missing parameter returns the first page):
+
+| Endpoint | Paging | Cap |
+|---|---|---|
+| `GET /api/jobs` | `limit` (default 50), `before` + `before_id` (the last row's `created` / `id`), `status`, `kind` | 200 |
+| `GET /api/packages` | `limit` (default 100), `offset` or `cursor` (= `next_cursor`); adds `next_offset`, `next_cursor`, `partial`, `counts` (per approval status, whole scope) | 100 |
+| `GET /api/datasets` | `limit` (default 200), `offset`, `template_id` (filtered in the database) | 200 |
+| `GET /api/admin/users` | `limit` (default 500), `offset`, `org_id` (platform admins); total in `X-Total-Count` | 1000 |
+
+A package is a succeeded project with a `package.zip`: `/api/packages` examines at most 20,000 candidate projects
+per request (`approvals.SCAN_MAX`); `partial: true` with a `next_cursor` means the page was cut there (keep
+following `next_cursor`). Before, it read the 500 newest succeeded projects platform-wide and dropped those without
+a package, so a platform admin saw 6 of 1,000 packages in the load test.
+
+No query per row any more behind `/api/packages` (approval and names joined; the result JSON read for the page only),
+`/api/boards/runs` and `/api/boards` (one SELECT), `/api/admin/orgs` (3 grouped queries) and `/api/admin/usage`
+(4 queries with `metering.totals_many`). `boards.calibration()` is aggregated in the database (one row per
+target:objective, same line as `np.polyfit`), `archlib.checks()` reads only the latest check per architecture and
+board, and `/api/catalog` caches MACs / parameters per template body (keyed by its hash, so an edit is never stale).
+
+Median latency, in-process, 200 organisations / 200,000 jobs / 20,000 datasets / 20,000 calibration and check rows
+(`tools/seed_scale.py seed` plus those rows), before -> after:
+
+| Endpoint | PostgreSQL 16 | SQLite |
+|---|---|---|
+| `/api/datasets` (platform admin) | 182 -> 8 ms (20,000 -> 200 rows) | 153 -> 9 ms |
+| `/api/boards` | 91 -> 18 ms | 56 -> 35 ms |
+| `/api/boards/runs` | 19 -> 4.5 ms | 6.3 -> 4.6 ms |
+| `/api/architectures` | 109 -> 13 ms | 86 -> 8 ms |
+| `/api/catalog` (71 templates) | 15 -> 10 ms | 16 -> 9 ms |
+| `/api/admin/orgs` | 178 -> 6 ms | 14 -> 5 ms |
+| `/api/admin/usage` | 260 -> 20 ms | 38 -> 21 ms |
+| `/api/admin/users` | 15 -> 8 ms (2,001 -> 500 rows) | 12 -> 6 ms |
+| `/api/packages` (organisation) | 16 -> 9 ms | 11 -> 12 ms |
+| `/api/packages` (platform admin) | 45 ms (6 packages, wrong) -> 72 ms (100) | 419 ms (6) -> 344 ms (100) |
+
+The platform-wide package scan sorts every succeeded project by `updated` (the seed has a package for 1 % of them,
+the worst case). Migration 24 also carries `jobs_status_updated_i` on `jobs(status, updated)`, which serves this scan
+and the stale-running-job reaper every worker runs; the timings above were measured before it was added.
+
+## Dataset ingest and connectors (round 22)
+
+- Datasets are written to `DATA_DIR/tmp/dsstage_<id>` and renamed into `datasets/` only when complete, then uploaded
+  to object storage (meta.json last). A crash mid-write leaves only the staging folder (cleared by the retention
+  sweep after a day); an object-storage outage while saving fails the import with a clear error and keeps nothing.
+- Limits on uploaded files (`backend/data.py`): `MAX_CLASSES` 1000, `MAX_COLUMNS` 4096, CSV lines of at most 1 MB,
+  zip/npz archives of at most `MAX_ZIP_MEMBERS` (200k) members, every `.npy` member header checked (count, bytes, no
+  object dtype) whatever its name. CSV files are parsed incrementally into compact arrays (a staged file path can be
+  passed instead of bytes). Long-format series uploads are capped at 256 MB (`MAX_SERIES_BYTES`).
+- Downloads (URL import, connector objects) have a wall-clock deadline `SAI_PLATFORM_FETCH_DEADLINE` (default
+  1800 s); connector listings and queries `SAI_PLATFORM_CONNECTOR_DEADLINE` (default 300 s). Listings are read up to
+  16 MB. Addresses embedding a private IPv4 address (IPv4-mapped, 6to4, Teredo, NAT64) count as private.
+- Connector errors never contain a stored secret (raw or URL-encoded). If `SAI_PLATFORM_SECRET_KEY` changes, the
+  connection list still loads (`secrets_error`) and secrets can be re-entered.
+- PostgreSQL imports use a server-side cursor (rows fetched in batches of 5000, stopped at the row limit or 256 MB);
+  query results larger than `SAI_PLATFORM_INLINE_INGEST` are parsed by an `ingest` job.
+- Synthetic demo data is capped at 32M raw values (`synth.MAX_VALUES`), physics data at 64M (`physics.MAX_VALUES`).

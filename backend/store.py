@@ -32,7 +32,23 @@ def template(tid: str) -> dict | None:
 
 
 def save_template(body: dict, org_id: str | None = None) -> dict:
-    """Researcher create/update. Validates every variant against the input contract."""
+    """Researcher create/update. Validates every variant against the input contract. Every malformed body raises
+    ValueError (archspec.SpecError for the architectures) with a user-facing message, never a TypeError."""
+    if not isinstance(body, dict):
+        raise ValueError("a template is an object")
+    for key, typ, what in (("name", str, "a string"), ("variants", dict, "an object of size -> layers"),
+                           ("input", dict, "an object"), ("labels", list, "a list"), ("id", str, "a string")):
+        if body.get(key) is not None and not isinstance(body[key], typ):
+            raise ValueError(f"template {key} must be {what}")
+    try:
+        return _save_template(body, org_id)
+    except archspec.SpecError:
+        raise
+    except (TypeError, AttributeError, OverflowError) as e:
+        raise ValueError(f"template: malformed field ({type(e).__name__})") from None
+
+
+def _save_template(body: dict, org_id: str | None) -> dict:
     name = (body.get("name") or "").strip()
     if not name:
         raise ValueError("name is required")
@@ -101,11 +117,26 @@ def add_dataset(meta: dict, org_id: str | None = None):
                   (meta["id"], db.j(meta), db.now(), org_id))
 
 
-def datasets(template_id: str | None = None, org_id: str | None = None) -> list[dict]:
+DATASETS_MAX = 200          # rows per /api/datasets page
+
+
+def datasets(template_id: str | None = None, org_id: str | None = None, limit: int | None = None,
+             offset: int = 0) -> list[dict]:
+    """Newest first; the template filter, limit and offset run in the database (limit None: all, for internal
+    callers; the API passes at most DATASETS_MAX)."""
+    where, args = [], []
+    if org_id:
+        where.append("org_id=?"); args.append(org_id)
+    if template_id:
+        where.append("(CAST(body AS json) ->> 'template')=?" if db.postgres() else "json_extract(body, '$.template')=?")
+        args.append(template_id)
+    q = ("SELECT id, body, created FROM datasets" + (" WHERE " + " AND ".join(where) if where else "")
+         + " ORDER BY created DESC, id DESC")
+    if limit is not None:
+        q += " LIMIT ? OFFSET ?"
+        args += [max(0, int(limit)), max(0, int(offset))]
     with db.conn() as c:
-        q = "SELECT body, created FROM datasets" + (" WHERE org_id=?" if org_id else "") + " ORDER BY created DESC"
-        rows = [{**db.uj(r[0]), "created": r[1]} for r in c.execute(q, (org_id,) if org_id else ())]
-    rows = [r for r in rows if not template_id or r.get("template") == template_id]
+        rows = [{"id": r[0], **(db.uj(r[1]) or {}), "created": r[2]} for r in c.execute(q, args)]
     for r in rows:
         r.pop("preview", None)
     return rows

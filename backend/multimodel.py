@@ -70,10 +70,15 @@ def workload(name: str, models: list[dict], target: str, budgets: dict) -> str:
 
 
 def run(cmd: list[str], cwd: Path, timeout: int = 1800) -> subprocess.CompletedProcess:
+    """The plugin in place, through sai_engine.run_bounded: its own process group (killed on timeout, job cancel and
+    exit), the compiler's memory / file caps, a machine-wide compile slot. Raises SaiFailure (timeout, cannot start,
+    too much output) or sai_engine.Cancelled."""
     t0 = time.monotonic()
     try:
-        return subprocess.run([LAUNCHER, *cmd], capture_output=True, text=True, timeout=timeout, cwd=cwd,
-                              env=sai_engine._env())
+        return sai_engine.run_bounded([LAUNCHER, *cmd], timeout, what=f"sai-multimodel {cmd[0] if cmd else ''}",
+                                      cwd=Path(cwd).absolute(),
+                                      slot=bool(cmd) and cmd[0] in ("eval-bundle", "compile"),
+                                      watch_rss=True)        # it runs AddressSanitizer harnesses
     finally:
         if cmd and cmd[0] in ("eval-bundle", "compile"):     # usage meter: a SAI build of the running job
             from . import metering

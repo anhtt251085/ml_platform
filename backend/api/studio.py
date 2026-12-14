@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from fastapi import Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
-from .. import archspec, auth, pipeline, ratelimit
+from .. import archspec, auth, pipeline, ratelimit, sai_engine
 from ..web import _bad, _busy, _one_start, app
 from .datasets import MAX_MODEL_BYTES, _ds, _stage_upload, _tpl
 
@@ -71,6 +71,11 @@ async def explorer_analyze(file: UploadFile = File(...), targets: str = Form("md
     staged = await _stage_upload(file, MAX_MODEL_BYTES)            # streamed to disk, constant memory
     path = staged.with_name(f"{uuid.uuid4().hex}{Path(name).suffix}")
     staged.replace(path)
+    try:                                     # refuse a bad file now (clear 400), not when the job runs
+        sai_engine.check_model_file(path)
+    except sai_engine.ModelRejected as e:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400, str(e).replace(f"model {path.name}", "the uploaded model")) from None
     auth.audit(u, "model_uploaded", path.name, {"filename": file.filename})
     return pipeline.create("analyze", {"model_path": str(path), "filename": file.filename,
                                        "targets": [t for t in targets.split(",") if t], "goal": goal,

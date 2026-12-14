@@ -239,11 +239,14 @@ def cost(cands: list[dict], prof: dict, n_outputs: int, targets: list[str], goal
         net.eval()
         net.fold_bn()
         path = workdir / f"rec_{i}.onnx"
-        qexport.export_qdq(net, calib, path)
-        summ = archspec.summary(spec)
-        plans = sai_engine.plan_search(path, summ["macs"], summ["spatial_axes"], targets, plan_goal, budgets,
-                                       calibration, explore_seconds=4, measurements=measurements, explore_builds=0)
-        path.unlink(missing_ok=True)
+        try:                                         # the graph is removed whatever SAI does with it
+            qexport.export_qdq(net, calib, path)
+            summ = archspec.summary(spec)
+            plans = sai_engine.plan_search(path, summ["macs"], summ["spatial_axes"], targets, plan_goal, budgets,
+                                           calibration, explore_seconds=4, measurements=measurements,
+                                           explore_builds=0)
+        finally:
+            path.unlink(missing_ok=True)
         c["boards"] = {}
         for t in targets:
             rows = [r for r in plans["candidates"] if r["target"] == t]

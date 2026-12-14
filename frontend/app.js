@@ -1208,11 +1208,15 @@ route(/^\/packages$/, async (el) => {
   el.innerHTML = `<div class="page-h"><div><h1>Compiled packages</h1><p class="muted">Every compiled package the backend has produced (SAI-generated C sources, runtime, headers, manifest, memory certificate, signature) with its model and report. These files leave only with a manager's approval; every request, decision and download is audited. ${helpLink("packages")}</p></div></div>
     <div class="kpis" id="pk"></div><div class="chips" id="pf" style="margin:14px 0">${[["", "All"], ["pending", "Pending"], ["approved", "Approved"], ["not_requested", "Not requested"], ["rejected", "Rejected"], ["revoked", "Revoked"]].map(([k, v]) => `<button class="chip ${k === status ? "on" : ""}" data-s="${k}">${v}</button>`).join("")}</div>
     <div class="card"><div class="tbl-wrap" id="pt"></div></div><div id="pd"></div>`;
-  async function load() {
-    const all = await api("/api/packages");
-    const can = all.can_approve, list = all.packages.filter((p) => !status || p.approval.status === status);
-    const cnt = (s) => all.packages.filter((p) => p.approval.status === s).length;
-    $("#pk").innerHTML = [["Packages", all.packages.length], ["Pending approval", cnt("pending")], ["Approved", cnt("approved")], ["Downloads", all.packages.reduce((a, p) => a + (p.approval.downloads || 0), 0)]].map(([l, v]) => `<div class="kpi"><div class="l">${l}</div><div class="v">${fmt(v)}</div></div>`).join("");
+  let shown = [], next = null;                    // /api/packages is paged (100 per page): "Show more" follows next_cursor
+  async function load(more) {
+    const q = new URLSearchParams(); if (status) q.set("status", status); if (more && next) q.set("cursor", next);
+    const all = await api(`/api/packages${q.toString() ? `?${q}` : ""}`);
+    shown = more ? shown.concat(all.packages) : all.packages; next = all.next_cursor;
+    const can = all.can_approve, list = shown.filter((p) => !status || p.approval.status === status);
+    const cnt = (s) => ((all.counts || {})[s] || {}).packages || 0;
+    const dl = Object.values(all.counts || {}).reduce((a, c) => a + (c.downloads || 0), 0);
+    $("#pk").innerHTML = [["Packages", status ? null : `${fmt(shown.length)}${next ? "+" : ""}`], ["Pending approval", cnt("pending")], ["Approved", cnt("approved")], ["Downloads", dl]].filter(([, v]) => v !== null).map(([l, v]) => `<div class="kpi"><div class="l">${l}</div><div class="v">${typeof v === "string" ? v : fmt(v)}</div></div>`).join("");
     $("#pt").innerHTML = list.length ? `<table class="t"><thead><tr><th>Project</th><th>Board · plan</th><th class="n">RAM</th><th class="n">Flash</th><th class="n">Accuracy</th><th>SAI</th><th>Built</th><th>Approval</th><th class="n">Downloads</th><th></th></tr></thead><tbody>
       ${list.map((p) => { const a = p.approval, [lab, cls] = ST[a.status];
         const acts = [];
@@ -1225,14 +1229,15 @@ route(/^\/packages$/, async (el) => {
           <td class="small">${esc(p.target || "")} · <code>${esc(p.plan || "")}</code><div class="muted">size ${esc(p.size || "")}${p.signed_key ? ` · signed ${esc(p.signed_key)}` : ""}</div></td>
           <td class="n">${bytes(p.ram)}</td><td class="n">${bytes(p.flash)}</td><td class="n">${p.metric === "accuracy" ? pct(p.accuracy) : fmt(p.accuracy, 3)}</td><td class="mono small">${esc(p.sai || "")}</td><td class="small muted">${ago(p.built)}</td>
           <td><span class="badge ${cls}">${lab}</span>${a.requested_by_name ? `<div class="small muted">req. ${esc(a.requested_by_name)} ${ago(a.requested_at)}${a.request_note ? `: “${esc(a.request_note)}”` : ""}</div>` : ""}${a.decided_by_name ? `<div class="small muted">${esc(a.status)} by ${esc(a.decided_by_name)} ${ago(a.decided_at)}${a.decision_note ? `: “${esc(a.decision_note)}”` : ""}</div>` : ""}</td>
-          <td class="n">${fmt(a.downloads || 0)}</td><td><div class="row" style="gap:6px;flex-wrap:nowrap">${acts.join("")}</div><a class="small" href="#" data-hist="${esc(p.job_id)}">history</a></td></tr>`; }).join("")}</tbody></table>`
-      : status || all.packages.length ? `<div class="empty small">No ${status ? (ST[status] || [status])[0] + " " : ""}packages.</div>`
+          <td class="n">${fmt(a.downloads || 0)}</td><td><div class="row" style="gap:6px;flex-wrap:nowrap">${acts.join("")}</div><a class="small" href="#" data-hist="${esc(p.job_id)}">history</a></td></tr>`; }).join("")}</tbody></table>${next ? `<div class="row" style="margin-top:10px"><button class="btn sm" data-more="1">Show more</button></div>` : ""}`
+      : status || shown.length ? `<div class="empty small">No ${status ? (ST[status] || [status])[0] + " " : ""}packages.</div>`
       : emptyState({ icon: "📦", title: "No compiled packages yet", text: "A package (C sources, runtime, headers, memory certificate and signature) appears here when a project finishes. Downloads leave the platform after a manager's approval.", actions: [`<a class="btn primary" href="#/start">Train a first model</a>`, `<a class="btn" href="#/projects">Projects</a>`], doc: "packages" });
     refreshPending();
   }
   el.onclick = async (e) => {
     const t = e.target;
     if (t.dataset.s !== undefined && t.classList.contains("chip")) { status = t.dataset.s; $$("#pf .chip").forEach((c) => c.classList.toggle("on", c.dataset.s === status)); return load(); }
+    if (t.dataset.more) return busy(t, "Loading…", () => load(true));
     if (t.dataset.hist) {
       e.preventDefault();
       const d = await api(`/api/packages/${t.dataset.hist}`);
@@ -1259,7 +1264,8 @@ route(/^\/jobs$/, async (el) => {
     <div class="card"><div class="tbl-wrap" id="jt"></div></div>`;
   async function load() {
     try {
-      const jobs = (await api(`/api/jobs${kind ? `?kind=${kind}` : ""}`)).filter((j) => !status || j.status === status);
+      const q = new URLSearchParams(); if (kind) q.set("kind", kind); if (status) q.set("status", status);   // newest 50, filtered server-side
+      const jobs = (await api(`/api/jobs${q.toString() ? `?${q}` : ""}`)).filter((j) => !status || j.status === status);
       const active = jobs.filter((j) => j.status === "running" || j.status === "queued").length;
       $("#jt").innerHTML = jobs.length ? `<table class="t"><thead><tr><th>Job</th><th>Kind</th><th>Status</th><th>Stage</th><th>Last log line</th><th class="n">Warnings</th><th class="n">Duration</th><th>Started</th></tr></thead><tbody>
         ${jobs.map((j) => `<tr><td><a href="#/job/${esc(j.id)}">${esc(jobTitle(j))}</a><div class="mono small muted">${esc(j.id)}</div></td><td>${esc(j.kind)}</td><td>${statusBadge(j.status, j.progress)}${j.status === "running" ? `<div class="progress" style="height:5px;margin-top:4px;width:90px"><i style="width:${Math.round((j.progress || 0) * 100)}%"></i></div>` : ""}</td>
@@ -2382,14 +2388,23 @@ route(/^\/system$/, async (el) => {
 
 /* ------------------------------------------------------------------------------------------------ datasets */
 route(/^\/data$/, async (el) => {
-  const [list, cat] = await Promise.all([api("/api/datasets"), api("/api/catalog")]);
+  const PAGE = 200;                                  // /api/datasets pages (at most 200 rows each)
+  const [list, cat] = await Promise.all([api(`/api/datasets?limit=${PAGE}`), api("/api/catalog")]);
   const tn = Object.fromEntries(cat.map((t) => [t.id, t]));
+  const dsRow = (d) => `<tr><td><a href="#/data/${esc(d.id)}"><b>${esc(d.name)}</b></a></td><td>${esc((tn[d.template] || {}).icon || "")} ${esc((tn[d.template] || {}).name || d.template)}</td><td>${esc(d.source)}${d.frontend ? ` <span class="badge b-info">${esc(d.frontend.type)}</span>` : ""}</td>
+      <td><span class="badge ${d.commercial_use ? "b-ok" : "b-warn"}">${esc(d.licence)}</span></td><td class="n">${fmt(d.n)}</td><td class="mono small">${esc((d.shape || []).join("×"))}</td><td class="n">${fmt(d.recordings)}</td>
+      <td>${(d.warnings || []).length ? `<span class="badge b-warn" title="${esc(d.warnings.join("\n"))}">${d.warnings.length} warning(s)</span>` : `<span class="badge b-ok">ok</span>`}</td><td class="muted">${ago(d.created)}</td></tr>`;
   el.innerHTML = `<div class="page-h"><div><h1>Data</h1><p class="muted">Everything your organisation uploaded, captured, imported or generated, ready to inspect and reuse. ${helpLink("data")}</p></div><a class="btn primary" href="#/new">+ New project</a></div>${dataTabs("#/data")}
   <div class="card">${list.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Dataset</th><th>Model type</th><th>Source</th><th>Licence</th><th class="n">Windows</th><th>Shape</th><th class="n">Recordings</th><th>Quality</th><th>Created</th></tr></thead><tbody>
-    ${list.map((d) => `<tr><td><a href="#/data/${esc(d.id)}"><b>${esc(d.name)}</b></a></td><td>${esc((tn[d.template] || {}).icon || "")} ${esc((tn[d.template] || {}).name || d.template)}</td><td>${esc(d.source)}${d.frontend ? ` <span class="badge b-info">${esc(d.frontend.type)}</span>` : ""}</td>
-      <td><span class="badge ${d.commercial_use ? "b-ok" : "b-warn"}">${esc(d.licence)}</span></td><td class="n">${fmt(d.n)}</td><td class="mono small">${esc((d.shape || []).join("×"))}</td><td class="n">${fmt(d.recordings)}</td>
-      <td>${(d.warnings || []).length ? `<span class="badge b-warn" title="${esc(d.warnings.join("\n"))}">${d.warnings.length} warning(s)</span>` : `<span class="badge b-ok">ok</span>`}</td><td class="muted">${ago(d.created)}</td></tr>`).join("")}
-  </tbody></table></div>` : emptyState({ icon: "📈", title: "No datasets yet", text: "Datasets are the labelled sensor windows your models learn from. Upload a CSV, record live from a sensor, connect a bucket or database, or start from a sample (synthetic demo data).", actions: [`<a class="btn primary" href="#/projects">Start from a sample</a>`, `<a class="btn" href="#/new">Upload a file</a>`, `<a class="btn" href="#/recordings">Record live</a>`], doc: "data" })}</div>`;
+    ${list.map(dsRow).join("")}
+  </tbody></table></div>${list.length === PAGE ? `<div class="row" style="margin-top:10px"><button class="btn sm" id="dsmore">Show more</button></div>` : ""}` : emptyState({ icon: "📈", title: "No datasets yet", text: "Datasets are the labelled sensor windows your models learn from. Upload a CSV, record live from a sensor, connect a bucket or database, or start from a sample (synthetic demo data).", actions: [`<a class="btn primary" href="#/projects">Start from a sample</a>`, `<a class="btn" href="#/new">Upload a file</a>`, `<a class="btn" href="#/recordings">Record live</a>`], doc: "data" })}</div>`;
+  let offset = list.length;
+  if ($("#dsmore")) $("#dsmore").onclick = () => busy($("#dsmore"), "Loading…", async () => {
+    const more = await api(`/api/datasets?limit=${PAGE}&offset=${offset}`);
+    offset += more.length;
+    $(".t tbody", el).insertAdjacentHTML("beforeend", more.map(dsRow).join(""));
+    if (more.length < PAGE) $("#dsmore").remove();
+  });
 });
 
 route(/^\/data\/(ds_[0-9a-f]+)$/, async (el, did) => {
@@ -3142,12 +3157,12 @@ python tools/vpc_worker.py --server ${esc(location.origin)} --secrets vpc-secret
       if ($("#oc")) $("#oc").onclick = async () => { try { await api("/api/admin/orgs", { json: { name: $("#on").value, tier: $("#ot").value } }); toast("Organisation created"); draw(); } catch (e) { toast(e.message); } };
     }
     if (tab === "users") {
-      const [us, orgs] = await Promise.all([api("/api/admin/users"), api("/api/admin/orgs")]);
+      const [us, orgs] = await Promise.all([api("/api/admin/users?limit=1000"), api("/api/admin/orgs")]);   // paged: the first 1000
       const on = Object.fromEntries(orgs.map((o) => [o.id, o.name]));
       const roles = ["engineer", "researcher", "manager", "admin"];
       const alone = us.filter((x) => x.org_id === m.org_id && !x.disabled).length <= 1;
       box.innerHTML = `${alone ? emptyState({ icon: "👥", title: "Invite your team", text: "You are the only user here. Engineers build projects, managers approve package downloads, researchers use AutoML and Model Studio. Add them below with a role and an initial password, or set up single sign-on under Security &amp; SSO.", actions: [`<button class="btn primary" id="uinv">Add a user</button>`], doc: "admin" }) : ""}<div class="card"><div class="tbl-wrap"><table class="t"><thead><tr><th>User</th><th>Organisation</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>
-        ${us.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="small muted">${esc(x.email)}</div></td><td>${esc(on[x.org_id] || x.org_id)}</td><td><span class="badge">${esc(x.role)}</span></td><td>${x.disabled ? `<span class="badge b-bad">disabled</span>` : `<span class="badge b-ok">active</span>`}</td><td>${!x.disabled && x.id !== m.id ? `<button class="btn sm ghost" data-pwr="${esc(x.id)}" data-em="${esc(x.email)}">Reset password</button> <button class="btn sm ghost" data-dis="${esc(x.id)}">Disable</button>` : ""}</td></tr>`).join("")}</tbody></table></div><div id="pwres"></div>
+        ${us.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="small muted">${esc(x.email)}</div></td><td>${esc(on[x.org_id] || x.org_id)}</td><td><span class="badge">${esc(x.role)}</span></td><td>${x.disabled ? `<span class="badge b-bad">disabled</span>` : `<span class="badge b-ok">active</span>`}</td><td>${!x.disabled && x.id !== m.id ? `<button class="btn sm ghost" data-pwr="${esc(x.id)}" data-em="${esc(x.email)}">Reset password</button> <button class="btn sm ghost" data-dis="${esc(x.id)}">Disable</button>` : ""}</td></tr>`).join("")}</tbody></table></div>${us.length >= 1000 ? `<p class="small muted">The first 1,000 users are shown (oldest first); the API pages the rest (/api/admin/users?offset=1000, by organisation with org_id).</p>` : ""}<div id="pwres"></div>
         <h3 style="margin-top:14px">Invite a user</h3><div class="grid g4"><label class="f">Name<input id="un"></label><label class="f">Email<input id="ue" type="email"></label><label class="f">Initial password<input id="up" type="text" placeholder="≥ 8 characters"></label>
         <label class="f">Role<select id="ur">${roles.map((r) => `<option>${r}</option>`).join("")}</select></label></div>
         ${m.perms.platform_admin ? `<label class="f" style="margin-top:8px;max-width:320px">Organisation<select id="uo">${orgs.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select></label>` : ""}

@@ -205,12 +205,27 @@ def prepare_frontend(entry: dict, target: str, d: Path) -> list[dict]:
 
 
 # ---- fitting ---------------------------------------------------------------------------------------------------
+_MAX_POINT = 1e15                   # cycles / MACs beyond this are a broken measurement, not a board
+
+
+def _clean(points) -> np.ndarray:
+    """The usable (x, y) points: finite, x >= 0, 0 < y <= _MAX_POINT (a board run that reports NaN, infinity,
+    negative or absurd counts never turns a calibration into NaN). ValueError when none is left."""
+    try:
+        m = np.asarray(points, float).reshape(-1, 2)
+    except (TypeError, ValueError):
+        raise ValueError("calibration points must be pairs of numbers") from None
+    ok = np.isfinite(m).all(1) & (m[:, 0] >= 0) & (m[:, 0] <= _MAX_POINT) & (m[:, 1] > 0) & (m[:, 1] <= _MAX_POINT)
+    m = m[ok]
+    if not len(m):
+        raise ValueError("no points to fit")
+    return m
+
+
 def fit_line(points: list[tuple[float, float]]) -> dict:
     """cycles = slope * x + overhead by least squares (x = MACs). A negative overhead (noise on few points) refits
     through the origin; one point or one distinct x gives the ratio. residual: median |relative error| of the fit."""
-    m = np.asarray(points, float).reshape(-1, 2)
-    if not len(m):
-        raise ValueError("no points to fit")
+    m = _clean(points)
     x, y = m[:, 0], m[:, 1]
     if len(m) >= 2 and np.ptp(x) > 0:
         a, b = np.polyfit(x, y, 1)
@@ -225,9 +240,7 @@ def fit_line(points: list[tuple[float, float]]) -> dict:
 
 def fit_ratio(points: list[tuple[float, float]]) -> dict:
     """counted / ops (front ends): the median ratio; residual as fit_line."""
-    m = np.asarray(points, float).reshape(-1, 2)
-    if not len(m):
-        raise ValueError("no points to fit")
+    m = _clean(points)
     r = m[:, 1] / np.maximum(m[:, 0], 1.0)
     k = float(np.median(r))
     resid = float(np.median(np.abs(k * m[:, 0] - m[:, 1]) / np.maximum(np.abs(m[:, 1]), 1.0)))
@@ -247,7 +260,10 @@ def fit_points(points: list[dict]) -> list[dict]:
         groups.setdefault((p["target"], p["scope"], p["key"], p["evidence"]), []).append((x, p["counted"]))
     out = []
     for (target, scope, key, ev), pts in sorted(groups.items()):
-        f = fit_line(pts) if scope == "model" else fit_ratio(pts)
+        try:
+            f = fit_line(pts) if scope == "model" else fit_ratio(pts)
+        except ValueError:                 # every point of the group was a broken measurement
+            continue
         out.append({"target": target, "scope": scope, "key": key, "evidence": ev, **f})
     return out
 
@@ -311,6 +327,8 @@ def _run(ctx, p: dict):
             ctx.log(f"{e['id']}: built {len(got)} program(s)"
                     + (f", {got[0]['macs']:,} MACs" if got else "")
                     + (f", front end {got[0]['frontend']['kind']} {got[0]['ops']:,} ops" if got and got[0]["frontend"] else ""))
+        except InterruptedError:                      # a cancel (sai_engine.Cancelled) ends the job, never a skip
+            raise
         except Exception as ex:                       # noqa: BLE001 - one reference program must not stop the run
             skipped.append({"item": e["id"], "error": f"{type(ex).__name__}: {str(ex)[-300:]}"})
             ctx.log(f"{e['id']}: skipped ({skipped[-1]['error']})")

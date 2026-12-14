@@ -75,6 +75,32 @@ class SpecError(ValueError):
     pass
 
 
+# Size budget of one architecture (round 22). A spec comes from a tenant (Studio template, custom variant, What-if,
+# fit check): without a budget one spec could allocate terabytes of weights or activations in a shared training
+# worker. These bounds are far above anything an MCU runs (the largest MCU flash and RAM are a few MB) and far above
+# the built-in pool (15k params, 2.3M MACs, 42k activation values), and they keep training memory bounded.
+MAX_LAYERS = 128
+MAX_PARAMS = 16_000_000             # 16 MB of INT8 weights; float32 training state ~ 4 x 4 bytes per weight
+MAX_MACS = 4_000_000_000            # per inference
+MAX_ACTIVATIONS = 8_000_000         # sum of every layer's output values per sample (what training keeps for backward)
+
+
+def check_budget(rows: list[dict], inp: dict | None = None) -> None:
+    """Raise SpecError when the graph exceeds the size budget (rows: shapes())."""
+    params = sum(r["params"] for r in rows)
+    macs = sum(r["macs"] for r in rows)
+    acts = sum(r["activation_bytes"] for r in rows)
+    if params > MAX_PARAMS:
+        raise SpecError(f"the model has {params:,} parameters; the limit is {MAX_PARAMS:,} (no MCU target holds "
+                        "more): use fewer or narrower layers, or pool / gap before fc")
+    if macs > MAX_MACS:
+        raise SpecError(f"the model needs {macs:,} MACs per inference; the limit is {MAX_MACS:,}: use fewer or "
+                        "narrower layers, or stride / pool earlier")
+    if acts > MAX_ACTIVATIONS:
+        raise SpecError(f"the model's layers produce {acts:,} activation values per input; the limit is "
+                        f"{MAX_ACTIVATIONS:,}: use fewer channels, or stride / pool earlier")
+
+
 @dataclass
 class Shape:
     c: int
@@ -105,17 +131,27 @@ def normalize(spec: dict) -> dict:
     inp = spec.get("input") or {}
     try:
         c, h, w = int(inp["channels"]), int(inp.get("height", 1)), int(inp["width"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         raise SpecError("input needs integer channels and width (height defaults to 1)") from None
     if not (1 <= c <= 512 and 1 <= h <= 512 and 1 <= w <= 8192):
         raise SpecError("input dimensions out of range")
-    outputs = int(spec.get("outputs", 2))
+    try:
+        outputs = int(spec.get("outputs", 2))
+    except (TypeError, ValueError):
+        raise SpecError("outputs must be an integer") from None
     if not 1 <= outputs <= 1024:
         raise SpecError("outputs must be 1..1024")
+    raw_layers = spec.get("layers") or []
+    if not isinstance(raw_layers, (list, tuple)):
+        raise SpecError("layers must be a list")
+    if len(raw_layers) > MAX_LAYERS:
+        raise SpecError(f"{len(raw_layers)} layers; at most {MAX_LAYERS} are allowed")
     layers = []
-    for i, raw in enumerate(spec.get("layers") or []):
+    for i, raw in enumerate(raw_layers):
+        if not isinstance(raw, dict):
+            raise SpecError(f"layer {i}: must be an object with an op")
         op = raw.get("op")
-        if op not in OPS:
+        if not isinstance(op, str) or op not in OPS:
             from . import opgaps
             opgaps.record(str(op), "platform", reason=f"layer type {op!r} has no SAI lowering in the model editor")
             raise SpecError(f"layer {i}: unknown op {op!r}; SAI-compatible ops are {', '.join(OPS)}")
@@ -124,12 +160,16 @@ def normalize(spec: dict) -> dict:
             if name in raw and raw[name] is not None and raw[name] != "":
                 try:
                     layer[name] = typ(raw[name]) if typ is not bool else bool(raw[name])
-                except (TypeError, ValueError):
+                    if typ is float and not math.isfinite(layer[name]):
+                        raise ValueError
+                except (TypeError, ValueError, OverflowError):
                     raise SpecError(f"layer {i} ({op}): {name} must be {typ.__name__}") from None
         layer.setdefault("stride", 1) if op in ("conv", "dwconv") else None
         layer.setdefault("dilation", 1) if op in ("conv", "dwconv") else None
         layer.setdefault("relu", True) if op in ("conv", "dwconv", "pwconv") else None
         layer.setdefault("relu", False) if op == "fc" else None
+        if op in ("conv", "dwconv") and not (1 <= layer["stride"] <= 16 and 1 <= layer["dilation"] <= 64):
+            raise SpecError(f"layer {i} ({op}): stride must be 1..16 and dilation 1..64")
         if op in ("conv", "dwconv", "maxpool", "avgpool", "residual"):
             layer.setdefault("k", 3 if op != "maxpool" and op != "avgpool" else 2)
             if not 1 <= layer["k"] <= 31:
@@ -139,6 +179,8 @@ def normalize(spec: dict) -> dict:
                 raise SpecError(f"layer {i} ({op}): out must be 1..1024")
         if op == "dropout":
             layer.setdefault("p", 0.1)
+            if not 0.0 <= layer["p"] < 1.0:
+                raise SpecError(f"layer {i} (dropout): p must be in [0, 1)")
         if op in RECURRENT:
             layer.setdefault("units", 32)
             layer.setdefault("bidirectional", False)
@@ -157,7 +199,7 @@ def normalize(spec: dict) -> dict:
             raise SpecError(f"a sequence model (LSTM, GRU, RNN, attention, LayerNorm) can also use conv, fc, gap and "
                             f"dropout, not {', '.join(bad)}")
         norm["layout"] = "sequence"
-    shapes(norm)    # raises on an impossible graph
+    check_budget(shapes(norm))    # raises on an impossible graph or one over the size budget
     return norm
 
 

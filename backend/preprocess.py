@@ -21,18 +21,34 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
-import subprocess
 import threading
 import uuid
+from pathlib import Path
 
 import numpy as np
 
-from . import config
+from . import config, sai_engine
 
 SRC = config.ROOT / "frontends"
 NORMS = ("zscore", "minmax", "robust", "none")
 _lib = None
 _lock = threading.Lock()
+
+
+BUILD_TIMEOUT = 300
+
+
+def _build(cmd: list, what: str):
+    """A host C build of the platform's own sources, bounded (sai_engine.run_bounded: timeout, process-group kill,
+    memory / file caps, job cancel). A timeout or a missing compiler is a RuntimeError; the output file is removed."""
+    try:
+        return sai_engine.run_bounded([str(c) for c in cmd], BUILD_TIMEOUT, what=what)
+    except sai_engine.SaiFailure as e:
+        Path(cmd[cmd.index("-o") + 1]).unlink(missing_ok=True)
+        raise RuntimeError(f"{what} failed: {e}") from None
+    except BaseException:
+        Path(cmd[cmd.index("-o") + 1]).unlink(missing_ok=True)
+        raise
 
 
 class PrepError(ValueError):
@@ -103,12 +119,12 @@ def lib():
             so = config.DATA_DIR / f"libsai_prep_{hashlib.sha256(c + h).hexdigest()[:12]}.so"
             if not so.exists():          # unique per process / thread: concurrent builds never share a file
                 tmp = so.with_name(f"{so.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.so")
-                proc = subprocess.run([config.HOST_CC, "-O2", "-std=c11", "-fPIC", "-shared", "-ffp-contract=off",
-                                       "-I", str(SRC), str(SRC / "sai_prep.c"), "-o", str(tmp)],
-                                      capture_output=True, text=True)
+                proc = _build([config.HOST_CC, "-O2", "-std=c11", "-fPIC", "-shared", "-ffp-contract=off",
+                               "-I", str(SRC), str(SRC / "sai_prep.c"), "-o", str(tmp)],
+                              "preprocessing build")
                 if proc.returncode:
                     tmp.unlink(missing_ok=True)
-                    raise RuntimeError("preprocessing build failed: " + proc.stderr[-800:])
+                    raise RuntimeError(sai_engine.scrub("preprocessing build failed: " + proc.stderr[-800:]))
                 os.replace(tmp, so)       # atomic: a reader sees no library or the whole one
             L = ctypes.CDLL(str(so))
             fp, ip = ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int)

@@ -126,8 +126,23 @@ _access = logging.getLogger("sai-platform.access")
 _QUIET = frozenset(("/healthz", "/readyz", "/metrics", "/api/health"))
 
 
+DB_BUSY = "the service is busy (database temporarily unavailable); try again in a few seconds"
+
+
+async def _db_unavailable(send, rid: str):
+    """503 + Retry-After for a request a database outage or an exhausted pool stopped (backend/db.transient)."""
+    body = json.dumps({"detail": DB_BUSY, "retry_after": config.DB_RETRY_AFTER_S}).encode()
+    await send({"type": "http.response.start", "status": 503,
+                "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                            (b"retry-after", str(config.DB_RETRY_AFTER_S).encode()), (b"cache-control", b"no-store"),
+                            (b"x-content-type-options", b"nosniff")]})
+    await send({"type": "http.response.body", "body": body})
+
+
 class Middleware:
-    """Pure ASGI (cheap): X-Request-ID in and out, request metrics, one access-log line per request (JSON logs)."""
+    """Pure ASGI (cheap): X-Request-ID in and out, request metrics, one access-log line per request (JSON logs).
+    A transient database error (pool exhausted after SAI_PLATFORM_DB_POOL_TIMEOUT, SQLite locked, statement timeout,
+    connection lost) that reaches it before the response started becomes 503 with Retry-After, not a 500."""
 
     def __init__(self, app):
         self.app = app
@@ -145,10 +160,12 @@ class Middleware:
         scope["sai.request_id"] = rid
         token = REQUEST_ID.set(rid)
         status = [500]
+        started = [False]
         hdr = (b"x-request-id", rid.encode())
 
         async def _send(msg):
             if msg["type"] == "http.response.start":
+                started[0] = True
                 status[0] = msg["status"]
                 msg["headers"] = [*(msg.get("headers") or ()), hdr]
             await send(msg)
@@ -158,6 +175,12 @@ class Middleware:
             HTTP_INFLIGHT.inc()
         try:
             await self.app(scope, receive, _send)
+        except Exception as e:
+            if started[0] or not db.transient(e):
+                raise
+            log.warning("database unavailable: %s %s answered 503 (%s)", scope.get("method"), route_label(scope),
+                        type(e).__name__)
+            await _db_unavailable(_send, rid)
         finally:
             dt = time.perf_counter() - t0
             method = scope.get("method", "GET")
