@@ -40,8 +40,7 @@ def int8_outputs(v, path, xs):
 
 
 def float_outputs(net, xs):
-    with torch.no_grad():
-        return net(torch.from_numpy(xs)).numpy().reshape(len(xs), -1)
+    return trainer.predict(net, xs).reshape(len(xs), -1)
 
 
 def quantize_variant(ctx, v, calib, Xn, y, idx, task, labels, y_stats, tcfg, epochs, m):
@@ -188,12 +187,10 @@ def run_train(ctx: Ctx, p: dict):
             if best_net is None or net.best_val < best_net[0].best_val:
                 best_net = (net, hist)
         net, hist = best_net
-        with torch.no_grad():
-            out = net(torch.from_numpy(Xin[idx["test"]])).numpy().reshape(len(idx["test"]), -1)
+        out = trainer.predict(net, Xin[idx["test"]]).reshape(len(idx["test"]), -1)
         thr = None
         if task == "anomaly":
-            with torch.no_grad():
-                vo = net(torch.from_numpy(Xin[idx["val"]])).numpy().reshape(len(idx["val"]), -1)
+            vo = trainer.predict(net, Xin[idx["val"]]).reshape(len(idx["val"]), -1)
             thr = float(np.percentile(((vo - Xn[idx["val"]].reshape(len(idx["val"]), -1)) ** 2).mean(1), 99))
         fm = trainer.metrics(task, y[idx["test"]], out, labels, y_stats, Xn[idx["test"]].reshape(len(idx["test"]), -1), thr)
         ctx.log(f"size {size}: float {fm['headline']} = {fm['value']}")

@@ -10,6 +10,7 @@ Contract (the one SAI's front end checks, see the compiler's frontend_onnx.py):
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -20,9 +21,24 @@ from onnx import TensorProto, helper, numpy_helper
 OPSET = 13
 
 
+class QuantError(ValueError):
+    """The model cannot be quantized (non-finite weights or activations: training diverged, or extreme data)."""
+
+
+_MIN_SCALE = 1e-30                  # below this a float32 scale is (sub)normal noise: treat the tensor as constant
+
+
 def act_q(lo: float, hi: float) -> tuple[float, int]:
-    lo, hi = min(float(lo), 0.0), max(float(hi), 0.0)
-    scale = float(np.float32((hi - lo) / 255.0 or 1.0))
+    lo, hi = float(lo), float(hi)
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise QuantError("INT8 export: an activation range is NaN or infinite (the model diverged or the data has "
+                         "extreme values); retrain with a smaller learning rate or clip the inputs")
+    lo, hi = min(lo, 0.0), max(hi, 0.0)
+    scale = float(np.float32((hi - lo) / 255.0))
+    if not math.isfinite(scale):
+        raise QuantError("INT8 export: an activation range does not fit float32")
+    if scale < _MIN_SCALE:          # a constant (or practically constant) tensor: any scale represents it
+        scale = 1.0
     zp = int(np.clip(round(-128 - lo / scale), -128, 127))
     return scale, zp
 
@@ -35,6 +51,9 @@ def _range(t: torch.Tensor, pct: float) -> tuple[float, float]:
 
 
 def _wq(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if not np.isfinite(w).all():
+        raise QuantError("INT8 export: the model has NaN or infinite weights (training diverged); retrain with a "
+                         "smaller learning rate")
     o = w.shape[0]
     ws = (np.maximum(np.abs(w).reshape(o, -1).max(axis=1), 1e-8) / 127.0).astype(np.float32)
     wq = np.clip(np.round(w / ws.reshape((-1,) + (1,) * (w.ndim - 1))), -127, 127).astype(np.int8)
@@ -73,7 +92,9 @@ class _Builder:
         wf = f"{y}__wf"
         self.nodes.append(helper.make_node("DequantizeLinear", [self.const(wq, "w"), self.const(ws, "ws"),
                                                                self.const(np.zeros(cout, np.int8), "wz")], [wf], axis=axis_w))
-        bs = (np.float32(self.q[x][0]) * ws).astype(np.float32)
+        bs = np.maximum((np.float32(self.q[x][0]) * ws).astype(np.float32), np.float32(1e-30))
+        if not np.isfinite(np.asarray(b)).all():
+            raise QuantError("INT8 export: the model has NaN or infinite biases (training diverged)")
         # float64: in float32, 2**31 - 1 rounds up to 2**31 and the cast wraps it to INT32_MIN
         i32 = np.iinfo(np.int32)
         bq = np.clip(np.round(np.asarray(b, np.float64) / bs.astype(np.float64)), i32.min, i32.max).astype(np.int32)

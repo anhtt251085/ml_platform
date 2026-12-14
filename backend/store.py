@@ -32,7 +32,23 @@ def template(tid: str) -> dict | None:
 
 
 def save_template(body: dict, org_id: str | None = None) -> dict:
-    """Researcher create/update. Validates every variant against the input contract."""
+    """Researcher create/update. Validates every variant against the input contract. Every malformed body raises
+    ValueError (archspec.SpecError for the architectures) with a user-facing message, never a TypeError."""
+    if not isinstance(body, dict):
+        raise ValueError("a template is an object")
+    for key, typ, what in (("name", str, "a string"), ("variants", dict, "an object of size -> layers"),
+                           ("input", dict, "an object"), ("labels", list, "a list"), ("id", str, "a string")):
+        if body.get(key) is not None and not isinstance(body[key], typ):
+            raise ValueError(f"template {key} must be {what}")
+    try:
+        return _save_template(body, org_id)
+    except archspec.SpecError:
+        raise
+    except (TypeError, AttributeError, OverflowError) as e:
+        raise ValueError(f"template: malformed field ({type(e).__name__})") from None
+
+
+def _save_template(body: dict, org_id: str | None) -> dict:
     name = (body.get("name") or "").strip()
     if not name:
         raise ValueError("name is required")

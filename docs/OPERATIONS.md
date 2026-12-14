@@ -254,6 +254,28 @@ architecture library, model pool, board farm) with occasional dataset writes; th
 p50 / p95 / p99 and errors per endpoint and fails above a p95 or error-rate limit. Long work (training, SAI builds,
 board runs) runs on the workers and is sized by the job queue, not by this test.
 
+## Job queue bounds and fairness (round 22, `backend/jobqueue.py`, `backend/archspec.py`, `backend/trainer.py`)
+
+- `SAI_PLATFORM_JOB_MAX_S` (default 43200 = 12 h): wall-clock limit of one job attempt. Past it the job fails with
+  `JobTimeout: ...` at its next cancellation check (stage start, every training epoch and every ~2 s inside one).
+  A step that never checks (a hung library call) is ended by the job's heartbeat `JOB_GRACE_S` (300 s) later: the
+  job is marked failed and stops being kept alive; the stuck thread itself cannot be killed in-process, so restart
+  that worker process when its `workers` row keeps showing the failed job's id.
+- `SAI_PLATFORM_ORG_MAX_RUNNING` (default 4, 0 = off): running jobs per organisation. Independently of the cap, a
+  free worker takes the queued job of the organisation with the fewest running jobs first (after priority), so one
+  tenant's backlog never starves another. Platform jobs (no organisation) are not capped.
+- `SAI_PLATFORM_ORG_MAX_QUEUED` (default 500, 0 = off): queued jobs per organisation; more are refused with 429.
+- `SAI_PLATFORM_TRAIN_MEM_MB` (default 2048): activation memory of one training run; a larger batch is reduced
+  (logged). Validation and test outputs are computed in batches.
+- A job lost with its worker (crash, SIGKILL, OOM kill) is requeued once and fails as `worker lost twice` the
+  second time; a lost job whose cancel was requested ends `cancelled`, and a queued job with a cancel request is
+  never started.
+- Architecture specs (Studio templates, custom variants, What-if, fit checks) are refused up front past 128 layers,
+  16 M parameters, 4 G MACs or 8 M activation values per input (`archspec.MAX_*`), with stride 1..16, dilation
+  1..64 and dropout p in [0, 1).
+- Job ids are `[A-Za-z0-9][A-Za-z0-9_-]{0,63}` (they name the job directory); job log lines and job errors are
+  stored with server paths reduced to file names.
+
 ## Verification (this repository's checks)
 
 Measured in this repository's 4-core container (API, PostgreSQL 16 and the load generator on the same machine):

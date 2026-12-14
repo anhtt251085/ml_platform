@@ -47,6 +47,62 @@ STAGES = {
 KINDS = tuple(STAGES)
 STALE_RUNNING_S = 30 * 60          # no heartbeat for this long = the worker is gone
 HEARTBEAT_S = 60                   # a running job's worker refreshes jobs.updated this often (see _Heartbeat)
+MAX_ATTEMPTS = 2                   # a job whose worker died this many times fails ("worker lost twice"): no crash loop
+
+
+def _env_num(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return float(default)
+
+
+# Round 22 bounds (environment, read when used so an operator or a test can change them):
+#   SAI_PLATFORM_JOB_MAX_S          wall-clock limit of one job attempt (default 12 h); past it the job fails with
+#                                   a clear reason at its next cancellation check, and the heartbeat ends it for good
+#                                   JOB_GRACE_S later even if the runner never checks again
+#   SAI_PLATFORM_ORG_MAX_RUNNING    running jobs per organisation (default 4; 0 = no cap); the queue also hands a
+#                                   free worker to the organisation with the fewest running jobs first
+#   SAI_PLATFORM_ORG_MAX_QUEUED     queued jobs per organisation (default 500; 0 = no cap): create() refuses more (429)
+JOB_GRACE_S = 300
+
+
+def job_max_s() -> float:
+    return _env_num("SAI_PLATFORM_JOB_MAX_S", 12 * 3600)
+
+
+def org_max_running() -> int:
+    return int(_env_num("SAI_PLATFORM_ORG_MAX_RUNNING", 4))
+
+
+def org_max_queued() -> int:
+    return int(_env_num("SAI_PLATFORM_ORG_MAX_QUEUED", 500))
+
+
+try:                                        # an API route that enqueues answers 429 without its own handler
+    from fastapi import HTTPException as _HTTPError
+except Exception:                           # noqa: BLE001 - worker-only installs
+    class _HTTPError(Exception):            # type: ignore[no-redef]
+        def __init__(self, status_code: int, detail: str):
+            super().__init__(detail)
+            self.status_code, self.detail = status_code, detail
+
+
+class QueueFull(_HTTPError):
+    """Too many queued jobs for one organisation."""
+
+    def __init__(self, detail: str):
+        super().__init__(429, detail)
+
+    def __str__(self):
+        return str(self.detail)
+
+
+class JobTimeout(Exception):
+    pass
+
+
+_JOB_ID = __import__("re").compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
 def _finite(o):
@@ -66,8 +122,13 @@ GOALS = ("balanced", "fastest", "min-ram", "min-flash", "accuracy")
 # ------------------------------------------------------------------------------------------------------------------
 class Ctx:
     def __init__(self, job_id: str, kind: str, worker: str | None = None):
+        if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+            raise ValueError("bad job id")         # the id names the job's directory: no traversal through it
         self.id, self.kind, self.worker = job_id, kind, worker
         self.dir = config.DATA_DIR / "jobs" / job_id
+        self.started = time.time()
+        self.max_s = job_max_s()
+        self.timed_out = False
         self.dir.mkdir(parents=True, exist_ok=True)
         self.stages = [{"key": k, "title": t, "status": "pending"} for k, t in STAGES[kind]]
         with db.conn() as c:            # a requeued job continues its log numbering
@@ -84,6 +145,7 @@ class Ctx:
     def log(self, line: str):
         self.seq += 1
         now = db.now()
+        line = _scrub(line, limit=20000)            # customers read the log: no server paths in it
         for attempt in range(2):
             try:
                 with db.conn() as c:
@@ -141,7 +203,15 @@ class Ctx:
         idx = [s["key"] for s in self.stages].index(key)
         self._save(progress=(idx + max(0.0, min(frac, 1.0))) / len(self.stages))
 
+    def over_time(self) -> bool:
+        return self.max_s > 0 and time.time() - self.started > self.max_s
+
     def cancelled(self) -> bool:
+        """True when the user cancelled the job, or when the attempt ran past its wall-clock limit (timed_out is
+        then set and the job ends as failed, not as cancelled)."""
+        if self.over_time():
+            self.timed_out = True
+            return True
         with db.conn() as c:
             r = c.execute("SELECT cancel_requested FROM jobs WHERE id=?", (self.id,)).fetchone()
         return bool(r and r[0])
@@ -157,6 +227,15 @@ def create(kind: str, params: dict, project_id: str | None = None, org_id: str |
     if kind not in KINDS:
         raise ValueError(f"unknown job kind {kind}")
     jid = jid or "job_" + uuid.uuid4().hex[:10]
+    if not isinstance(jid, str) or not _JOB_ID.fullmatch(jid):
+        raise ValueError("job id: letters, digits, _ and -, at most 64 characters")
+    cap = org_max_queued()
+    if org_id and cap > 0:
+        with db.conn() as c:
+            n = c.execute("SELECT COUNT(*) FROM jobs WHERE org_id=? AND status='queued'", (org_id,)).fetchone()[0]
+        if n >= cap:
+            raise QueueFull(f"your organisation already has {n} jobs waiting in the queue (limit {cap}); wait for "
+                            "some to finish or cancel them")
     stages = [{"key": k, "title": t, "status": "pending"} for k, t in STAGES[kind]]
     with db.conn() as c:
         c.execute("INSERT INTO jobs (id, kind, project_id, status, stage, progress, stages, result, error, params,"
@@ -259,18 +338,43 @@ def paused() -> bool:
 
 
 def claim(worker: str, kinds: list[str] | None = None) -> dict | None:
-    """Atomically take the next queued job (priority, then age). Safe across processes: the UPDATE only succeeds
-    for the worker that still sees the row queued."""
+    """Atomically take the next queued job. Safe across processes: the UPDATE only succeeds for the worker that
+    still sees the row queued.
+
+    Order: priority, then the organisation with the fewest running jobs (one tenant's hundred queued jobs never
+    starve another tenant: each free worker goes to the least-served organisation first), then age. An
+    organisation at its running cap (org_max_running) waits; jobs without an organisation (platform jobs) are not
+    capped. A job whose cancel was requested while it waited is cancelled here, never started."""
     kinds = kinds or list(KINDS)
     marks = ",".join("?" * len(kinds))
+    cap = org_max_running()
     won = None
     with db.conn() as c:
-        for r in c.execute(f"SELECT id FROM jobs WHERE status='queued' AND kind IN ({marks})"
-                           " ORDER BY priority DESC, created LIMIT 5", kinds).fetchall():
-            cur = c.execute("UPDATE jobs SET status='running', worker=?, attempts=attempts+1, updated=?"
-                            " WHERE id=? AND status='queued'", (worker, db.now(), r[0]))
+        running = {r[0]: r[1] for r in c.execute("SELECT org_id, COUNT(*) FROM jobs WHERE status='running'"
+                                                 " GROUP BY org_id").fetchall()}
+        rows = c.execute(f"SELECT id, org_id, priority, created, cancel_requested FROM jobs WHERE status='queued'"
+                         f" AND kind IN ({marks}) ORDER BY priority DESC, created LIMIT 500", kinds).fetchall()
+        cands = []
+        for jid, org, prio, created, cancel_req in rows:
+            if cancel_req:
+                c.execute("UPDATE jobs SET status='cancelled', error='cancelled before start', updated=? WHERE id=?"
+                          " AND status='queued'", (db.now(), jid))
+                continue
+            n = running.get(org, 0) if org else 0
+            if org and cap > 0 and n >= cap:
+                continue
+            cands.append((-(prio or 0), n, created or 0, jid, org))
+        cands.sort()
+        for _, _, _, jid, org in cands[:5]:
+            if org and cap > 0:             # the cap again inside the UPDATE: another worker may have claimed since
+                cur = c.execute("UPDATE jobs SET status='running', worker=?, attempts=attempts+1, updated=?"
+                                " WHERE id=? AND status='queued' AND (SELECT COUNT(*) FROM jobs r WHERE"
+                                " r.org_id=? AND r.status='running') < ?", (worker, db.now(), jid, org, cap))
+            else:
+                cur = c.execute("UPDATE jobs SET status='running', worker=?, attempts=attempts+1, updated=?"
+                                " WHERE id=? AND status='queued'", (worker, db.now(), jid))
             if cur.rowcount == 1:
-                won = r[0]
+                won = jid
                 break
     if not won:
         return None
@@ -296,10 +400,22 @@ class _Heartbeat(threading.Thread):
     def run(self):
         while not self.stop.wait(HEARTBEAT_S):
             try:
+                ctx = self.ctx
+                if ctx.max_s > 0 and time.time() - ctx.started > ctx.max_s + JOB_GRACE_S:
+                    # the runner never reached a cancellation check after its time ran out (a stuck step): end the
+                    # job here so it has a terminal state and stop keeping it alive
+                    if ctx.finish(status="failed", error=_timeout_reason(ctx.max_s)):
+                        ctx.log("ERROR " + _timeout_reason(ctx.max_s))
+                        log.warning("job %s ended by its heartbeat: time limit", ctx.id)
+                    return
                 if not self.beat():             # finished, cancelled or taken over: nothing left to keep alive
                     return
             except Exception:                   # noqa: BLE001 - a locked database: try again next beat
                 log.exception("job heartbeat failed")
+
+
+def _timeout_reason(max_s: float) -> str:
+    return f"JobTimeout: the job ran longer than its time limit ({int(max_s)} s) and was stopped"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -331,7 +447,10 @@ def requeue_own_host(host: str | None = None) -> list[str]:
                 continue
             if pid != me and _pid_alive(pid):
                 continue
-            if (attempts or 0) < 2:
+            if _lost_cancelled(c, jid, worker):
+                out.append(jid)
+                continue
+            if (attempts or 0) < MAX_ATTEMPTS:
                 cur = c.execute("UPDATE jobs SET status='queued', worker=NULL WHERE id=? AND status='running'"
                                 " AND worker=?", (jid, worker))
             else:
@@ -344,13 +463,24 @@ def requeue_own_host(host: str | None = None) -> list[str]:
     return out
 
 
+def _lost_cancelled(c, jid: str, worker) -> bool:
+    """A lost job whose cancel was requested ends cancelled (it is never handed to another worker)."""
+    return c.execute("UPDATE jobs SET status='cancelled', error='cancelled by user', updated=? WHERE id=? AND"
+                     " status='running' AND worker=? AND cancel_requested=1", (db.now(), jid, worker)).rowcount == 1
+
+
 def requeue_stale():
-    """Jobs left 'running' by a dead worker (no update for STALE_RUNNING_S) go back to the queue once."""
+    """Jobs left 'running' by a dead worker (no update for STALE_RUNNING_S) go back to the queue once; a job lost
+    MAX_ATTEMPTS times fails (a job that kills its worker every time does not loop forever); a lost job whose
+    cancel was requested ends cancelled."""
+    cut = db.now() - STALE_RUNNING_S
     with db.conn() as c:
-        c.execute("UPDATE jobs SET status='queued', worker=NULL WHERE status='running' AND updated<? AND attempts<2",
-                  (db.now() - STALE_RUNNING_S,))
-        c.execute("UPDATE jobs SET status='failed', error='worker lost twice' WHERE status='running' AND updated<?",
-                  (db.now() - STALE_RUNNING_S,))
+        c.execute("UPDATE jobs SET status='cancelled', error='cancelled by user', updated=? WHERE status='running'"
+                  " AND updated<? AND cancel_requested=1", (db.now(), cut))
+        c.execute("UPDATE jobs SET status='queued', worker=NULL WHERE status='running' AND updated<? AND attempts<?",
+                  (cut, MAX_ATTEMPTS))
+        c.execute("UPDATE jobs SET status='failed', error='worker lost twice', updated=? WHERE status='running'"
+                  " AND updated<?", (db.now(), cut))
 
 
 # ---- worker heartbeats: one `workers` row per worker thread, refreshed by its process every WORKER_BEAT_S ----------
@@ -506,7 +636,7 @@ def _after(jid: str, kind: str):
                                                 getattr(fn, "__name__", fn), jid, e)
 
 
-def _scrub(msg: str) -> str:
+def _scrub(msg: str, limit: int = 2000) -> str:
     """A failure reason as a customer may see it: the data directory, the code directory and other absolute paths
     are reduced to file names (the full traceback is in the server log)."""
     import re
@@ -515,8 +645,8 @@ def _scrub(msg: str) -> str:
     code = str(Path(__file__).resolve().parent.parent)
     for root in sorted({str(config.DATA_DIR), str(Path(config.DATA_DIR).resolve()), code}, key=len, reverse=True):
         out = out.replace(root + "/", "").replace(root, "")
-    out = re.sub(r"(?<![\w:/])/(?:[\w.@+-]+/)+[\w.@+-]*", lambda m: Path(m.group(0)).name or "<path>", out)
-    return out[:2000]
+    out = re.sub(r"(?<![\w:/])/(?!api/)(?:[\w.@+-]+/)+[\w.@+-]*", lambda m: Path(m.group(0)).name or "<path>", out)
+    return out[:limit]
 
 
 def _run(jid: str, kind: str, params: dict, worker: str | None = None):
@@ -527,7 +657,7 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
         with db.conn() as c:
             c.execute("UPDATE jobs SET status='failed', error=?, updated=? WHERE id=? AND status='running'"
                       + (" AND worker=?" if worker else ""),
-                      (f"{type(e).__name__}: {e}", db.now(), jid, *([worker] if worker else [])))
+                      (_scrub(f"{type(e).__name__}: {e}"), db.now(), jid, *([worker] if worker else [])))
         observability.job_finished(kind, "failed", time.time() - t0)
         return
     beat = _Heartbeat(ctx)
@@ -554,12 +684,17 @@ def _run(jid: str, kind: str, params: dict, worker: str | None = None):
             ctx.log("job finished")
         else:
             ctx.log("job finished here, but it was taken over by another worker: status not overwritten")
-    except InterruptedError:
+    except (InterruptedError, JobTimeout) as e:
+        timed_out = isinstance(e, JobTimeout) or ctx.timed_out
         for s in ctx.stages:
             if s["status"] == "running":
-                s["status"] = "cancelled"
+                s["status"] = "failed" if timed_out else "cancelled"
                 s["finished"] = db.now()
-        if ctx.finish(status="cancelled", error="cancelled by user", stages=db.j(ctx.stages)):
+        if timed_out:
+            if ctx.finish(status="failed", error=_timeout_reason(ctx.max_s), stages=db.j(ctx.stages)):
+                final = True
+                ctx.log("ERROR " + _timeout_reason(ctx.max_s))
+        elif ctx.finish(status="cancelled", error="cancelled by user", stages=db.j(ctx.stages)):
             final = True
             ctx.log("job cancelled")
     except Exception as e:                                     # noqa: BLE001 - every failure is reported to the UI
