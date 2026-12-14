@@ -38,7 +38,8 @@ db.init()
 with db.exclusive("bootstrap"):
     auth.bootstrap()
 
-INDEXES = ("jobs_org_created_i", "jobs_org_kind_created_i", "jobs_org_status_updated_i", "jobs_created_i",
+INDEXES = ("jobs_org_created_i", "jobs_org_kind_created_i", "jobs_org_status_updated_i", "jobs_status_updated_i",
+           "jobs_created_i",
            "jobs_kind_created_i", "jobs_claim_i", "jobs_project_i", "datasets_org_created_i", "projects_dataset_i",
            "projects_org_created_i", "hil_runs_org_created_i", "hil_runs_job_i", "hil_runs_queue_i",
            "sessions_expires_i", "users_org_i", "architectures_org_i")
@@ -52,7 +53,9 @@ def _plan(sql: str, args=()) -> str:
 # ---- indexes ---------------------------------------------------------------------------------------------------
 def test_scale_indexes_exist_and_migration_is_appended():
     with db.conn() as c:
-        have = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        q = ("SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()" if db.postgres()
+             else "SELECT name FROM sqlite_master WHERE type='index'")
+        have = {r[0] for r in c.execute(q)}
     assert set(INDEXES) <= have, set(INDEXES) - have
     assert db.version() == len(db.MIGRATIONS)
     assert "jobs_org_created_i" in db.MIGRATIONS[-1]          # a new migration, the old ones untouched
@@ -61,6 +64,7 @@ def test_scale_indexes_exist_and_migration_is_appended():
         assert db.ddl(stmt).startswith("CREATE INDEX IF NOT EXISTS")
 
 
+@pytest.mark.skipif(db.postgres(), reason="SQLite query plans; PostgreSQL plans depend on table statistics")
 def test_list_queries_use_the_indexes():
     """The per-organisation list pages were full table scans plus a sort (EXPLAIN ANALYZE with 200,000 jobs: 39 ms for
     50 jobs of one organisation, 42 ms for its packages; 0.6 and 1.7 ms with these indexes)."""
@@ -71,6 +75,8 @@ def test_list_queries_use_the_indexes():
     assert "hil_runs_org_created_i" in _plan(
         "SELECT id FROM hil_runs WHERE org_id=? ORDER BY created DESC LIMIT 30", ("o",))
     assert "sessions_expires_i" in _plan("DELETE FROM sessions WHERE expires<?", (0,))
+    assert "jobs_status_updated_i" in _plan(                     # the stale-running-job reaper of every worker
+        "UPDATE jobs SET status='queued' WHERE status='running' AND updated<? AND attempts<?", (0, 3))
     # the claim's partial index (status='queued', in claim order) is chosen by PostgreSQL's planner on a deep queue
     # (measured: 5.4 ms sort of 5,000 queued rows -> index scan); SQLite's planner without statistics may prefer
     # jobs_queue_i, so only its definition is checked here
@@ -81,13 +87,15 @@ def test_list_queries_use_the_indexes():
 
 # ---- 503 + Retry-After instead of 500 / a hang --------------------------------------------------------------------
 def _app_raising(exc_factory):
+    # the HTTP metrics are process-wide: the mini app uses paths that are real route templates of the app, so the
+    # exposition never carries a route label the app does not have (test_round18_observability checks that)
     mini = FastAPI()
 
-    @mini.get("/x")
+    @mini.get("/api/me")
     def x():
         raise exc_factory()
 
-    @mini.get("/ok")
+    @mini.get("/api/health")
     def ok():
         return {"ok": True}
     mini.add_middleware(observability.Middleware)
@@ -104,20 +112,20 @@ def _pool_timeout():
 def test_transient_database_errors_answer_503_with_retry_after(make):
     make()                                                    # skips without psycopg_pool
     c = _app_raising(make)
-    r = c.get("/x", headers={"X-Request-ID": "req-22"})
+    r = c.get("/api/me", headers={"X-Request-ID": "req-22"})
     assert r.status_code == 503
     assert r.headers["retry-after"] == str(config.DB_RETRY_AFTER_S)
     assert r.headers["x-request-id"] == "req-22"
     body = r.json()
     assert "try again" in body["detail"] and body["retry_after"] == config.DB_RETRY_AFTER_S
     assert "Traceback" not in r.text and "sqlite" not in r.text.lower()   # no internals
-    assert c.get("/ok").status_code == 200
+    assert c.get("/api/health").status_code == 200
 
 
 def test_other_errors_stay_500():
     for make in (lambda: sqlite3.OperationalError("no such table: nope"), lambda: ValueError("boom"),
                  lambda: sqlite3.IntegrityError("UNIQUE constraint failed")):
-        r = _app_raising(make).get("/x")
+        r = _app_raising(make).get("/api/me")
         assert r.status_code == 500 and "retry-after" not in r.headers
 
 

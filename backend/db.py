@@ -324,6 +324,7 @@ MIGRATIONS.append("""
     CREATE INDEX IF NOT EXISTS jobs_org_created_i ON jobs(org_id, created);
     CREATE INDEX IF NOT EXISTS jobs_org_kind_created_i ON jobs(org_id, kind, created);
     CREATE INDEX IF NOT EXISTS jobs_org_status_updated_i ON jobs(org_id, status, updated);
+    CREATE INDEX IF NOT EXISTS jobs_status_updated_i ON jobs(status, updated);
     CREATE INDEX IF NOT EXISTS jobs_created_i ON jobs(created);
     CREATE INDEX IF NOT EXISTS jobs_kind_created_i ON jobs(kind, created);
     CREATE INDEX IF NOT EXISTS jobs_claim_i ON jobs(priority DESC, created) WHERE status='queued';

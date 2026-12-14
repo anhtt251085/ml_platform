@@ -130,13 +130,13 @@ def datasets(template_id: str | None = None, org_id: str | None = None, limit: i
     if template_id:
         where.append("(CAST(body AS json) ->> 'template')=?" if db.postgres() else "json_extract(body, '$.template')=?")
         args.append(template_id)
-    q = ("SELECT body, created FROM datasets" + (" WHERE " + " AND ".join(where) if where else "")
+    q = ("SELECT id, body, created FROM datasets" + (" WHERE " + " AND ".join(where) if where else "")
          + " ORDER BY created DESC, id DESC")
     if limit is not None:
         q += " LIMIT ? OFFSET ?"
         args += [max(0, int(limit)), max(0, int(offset))]
     with db.conn() as c:
-        rows = [{**db.uj(r[0]), "created": r[1]} for r in c.execute(q, args)]
+        rows = [{"id": r[0], **(db.uj(r[1]) or {}), "created": r[2]} for r in c.execute(q, args)]
     for r in rows:
         r.pop("preview", None)
     return rows
