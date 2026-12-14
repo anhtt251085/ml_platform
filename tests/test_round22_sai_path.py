@@ -137,7 +137,8 @@ def test_file_size_cap_stops_a_runaway_writer(fake, monkeypatch, tmp_path):
 
 _GROW = ("import time\nkeep = []\nfor _ in range(60):\n    keep.append(b'x' * (20 << 20))\n    time.sleep(0.05)\n"
          "time.sleep(30)\n")
-_RESERVE = ("import mmap\nm = mmap.mmap(-1, 1 << 40, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | mmap.MAP_NORESERVE)\n"
+_RESERVE = ("import mmap\nnoreserve = getattr(mmap, 'MAP_NORESERVE', 0x4000)   # Linux value; Python < 3.12 lacks it\n"
+            "m = mmap.mmap(-1, 1 << 40, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | noreserve)\n"
             "m[0:1] = b'x'\nprint('reserved')\n")
 
 
@@ -169,6 +170,7 @@ def test_plain_host_programs_keep_the_address_space_cap(monkeypatch, tmp_path):
     (tmp_path / "reserve.py").write_text(_RESERVE)
     proc = sai_engine.run_bounded([sys.executable, str(tmp_path / "reserve.py")], 60)
     assert proc.returncode != 0 and "reserved" not in proc.stdout
+    assert "MemoryError" in proc.stderr or "Cannot allocate" in proc.stderr, proc.stderr     # refused by the cap
 
 
 def test_group_rss_counts_every_process_of_the_group():
