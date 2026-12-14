@@ -346,11 +346,15 @@ def test_agent_checks_the_package_checksum(tmp_path, monkeypatch):
                 a._fetch_package("hil_1", tmp_path / "bad")
 
 
-@pytest.mark.parametrize("rid", ["../../victim", "/etc", "hil_1\nloadfile /dev/x", "", None, "a" * 200])
+# NEVER use a real system directory (e.g. "/etc") as the hostile absolute id: run against unfixed code as root, the
+# agent's cleanup would delete it (this happened once). "<abs victim>" stands for an absolute path inside tmp_path.
+@pytest.mark.parametrize("rid", ["../../victim", "<abs victim>", "hil_1\nloadfile /dev/x", "", None, "a" * 200])
 def test_agent_ignores_unsafe_run_ids_from_the_server(tmp_path, monkeypatch, rid):
     victim = tmp_path / "victim"
     victim.mkdir()
     (victim / "keep").write_text("x")
+    if rid == "<abs victim>":
+        rid = str(victim)
     a = board_agent.Agent("http://server.invalid", "t", [{"id": "B1", "target": "md6605", "port": "qemu-virt-rv32",
                                                          "driver": "qemu"}], work=tmp_path / "w" / "x")
     monkeypatch.setattr(a, "_req", lambda *x, **k: pytest.fail("contacted the server for an unsafe run id"))
