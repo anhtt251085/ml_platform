@@ -432,6 +432,10 @@ ID_FIELD_REVIEWED = {
                                       "(test_round20_onboarding: test_org_admin_sees_only_their_organisation)",
     ("GET", "/api/admin/onboarding/export"): "org_id is honoured for platform admins only "
                                              "(test_round20_onboarding: test_org_admin_sees_only_their_organisation)",
+    ("GET", "/api/admin/users"): "org_id narrows the list for platform admins only; an org admin stays scoped to their "
+                                 "own organisation (test_round22_paging: test_admin_users_are_paged)",
+    ("GET", "/api/jobs"): "before_id is a paging cursor compared as a string inside the caller's organisation-scoped "
+                          "query; it never reads the job it names (test_round22_paging)",
     ("POST", "/api/admin/sso-domains/verify"): "platform admins only: marks a domain verified for any organisation "
                                                "(round 20, test_round20_security.py checks the refusal)",
 }
