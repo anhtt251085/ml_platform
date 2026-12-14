@@ -299,12 +299,14 @@ def test_rate_limit_waiters_of_one_key_hold_no_db_connection(monkeypatch):
     assert ratelimit._local(f"login:{key_subject}") is kl
     opened, real_conn = [], db.conn
 
+    ths = [threading.Thread(target=ratelimit.hit, args=("login", key_subject)) for _ in range(5)]
+
     def counting_conn():
-        opened.append(1)
+        if threading.current_thread() in ths:                 # only these waiters (other tests' background threads
+            opened.append(1)                                  # may use the database meanwhile)
         return real_conn()
     monkeypatch.setattr(db, "conn", counting_conn)
     kl.lock.acquire()                                         # the head of the queue is "busy"
-    ths = [threading.Thread(target=ratelimit.hit, args=("login", key_subject)) for _ in range(5)]
     try:
         for t in ths:
             t.start()
